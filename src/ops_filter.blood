@@ -1,0 +1,419 @@
+namespace app
+
+fn optimal_kernel_width_2d(radius_in: f64, sigma: f64) -> u32 {
+    if std.f64.is_nan(radius_in) || std.f64.is_nan(sigma) { return 3 }
+    if radius_in > 1.0e-12 {
+        let limit: f64 = 32767.0
+        return (2.0 * std.f64.min(std.f64.ceil(radius_in), limit) + 1.0).to_u32()
+    }
+    let gamma = std.f64.abs(sigma)
+    if gamma <= 1.0e-12 { return 3 }
+    if std.f64.is_infinite(gamma) { return 3 }
+    let alpha = 1.0 / (2.0 * gamma * gamma)
+    let width: u32 = 5
+    loop {
+        let j = ((width - 1) / 2).to_f64()
+        let normalize: f64 = 0.0
+        let v: i64 = -j.to_i64()
+        while v <= j.to_i64() {
+            let u: i64 = -j.to_i64()
+            while u <= j.to_i64() {
+                normalize += std.f64.exp(-((u * u + v * v).to_f64()) * alpha)
+                u += 1
+            }
+            v += 1
+        }
+        let term = std.f64.exp(-(j * j) * alpha)
+        let value = term / normalize
+        if value < (1.0 / 65535.0) || value < 1.0e-12 { break }
+        if width >= 65535 { return 65535 }
+        width += 2
+    }
+    width - 2
+}
+
+fn gaussian_kernel_2d(sigma: f64, width: u32) -> Vec<f64> {
+    let count = width.to_u64() * width.to_u64()
+    let kernel: Vec<f64> = Vec.filled(count, 0.0)
+    let span = kernel.slice_mut(0, kernel.len())
+    if sigma > 1.0e-12 {
+        let alpha = 1.0 / (2.0 * sigma * sigma)
+        let beta = 1.0 / (2.0 * std.f64.PI * sigma * sigma)
+        let half = ((width - 1) / 2).to_i64()
+        let v: i64 = -half
+        while v <= half {
+            let u: i64 = -half
+            while u <= half {
+                let r2 = (u * u + v * v).to_f64()
+                let idx = (v + half).to_u64() * width.to_u64() + (u + half).to_u64()
+                span[idx] = std.f64.exp(-r2 * alpha) * beta
+                u += 1
+            }
+            v += 1
+        }
+    } else {
+        span[(width.to_u64() * width.to_u64()) / 2] = 1.0
+    }
+    normalize_kernel(mut span)
+    kernel
+}
+
+fn convolve2d_image(img: view image.Image, kernel: [f64], width: u32) -> image.Image {
+    let w = img.w
+    let h = img.h
+    let taps = width.to_i64()
+    let radius = (taps - 1) / 2
+    let out_len = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(out_len, 0)
+    let dst = pixels.slice_mut(0, out_len)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let sum_r: f64 = 0.0
+            let sum_g: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_a: f64 = 0.0
+            let sum_aw: f64 = 0.0
+            let ky: i64 = 0
+            while ky < taps {
+                let sy = std.num.clamp(y.to_i64() + ky - radius, 0, h.to_i64() - 1).to_u32()
+                let kx: i64 = 0
+                while kx < taps {
+                    let sx = std.num.clamp(x.to_i64() + kx - radius, 0, w.to_i64() - 1).to_u32()
+                    let at = (sy.to_u64() * w.to_u64() + sx.to_u64()) * 4
+                    let weight = kernel[(ky * taps + kx).to_u64()]
+                    let alpha_q = img.pixels[at + 3].to_f64() * 257.0
+                    let aw = alpha_q * (1.0 / 65535.0) * weight
+                    sum_aw += aw
+                    sum_a += weight * alpha_q
+                    sum_r += aw * img.pixels[at].to_f64() * 257.0
+                    sum_g += aw * img.pixels[at + 1].to_f64() * 257.0
+                    sum_b += aw * img.pixels[at + 2].to_f64() * 257.0
+                    kx += 1
+                }
+                ky += 1
+            }
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let gamma = if std.f64.abs(sum_aw) < 1.0e-12 { 1.0 } else { 1.0 / sum_aw }
+            dst[di] = quantum_to_char(gamma * sum_r)
+            dst[di + 1] = quantum_to_char(gamma * sum_g)
+            dst[di + 2] = quantum_to_char(gamma * sum_b)
+            dst[di + 3] = quantum_to_char(sum_a)
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn apply_gaussian_blur(img: view image.Image, radius_in: f64, sigma: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if sigma <= 0.0 || !std.f64.is_finite(sigma) { fail .BadOption }
+    let width = optimal_kernel_width_2d(radius_in, sigma)
+    let kernel = gaussian_kernel_2d(sigma, width)
+    convolve2d_image(img, kernel.view_of(), width)
+}
+
+fn optimal_kernel_width(radius_in: f64, sigma: f64) -> u32 {
+    if std.f64.is_nan(radius_in) || std.f64.is_nan(sigma) { return 3 }
+    if radius_in > 1.0e-12 {
+        let limit: f64 = 32767.0
+        return (2.0 * std.f64.min(std.f64.ceil(radius_in), limit) + 1.0).to_u32()
+    }
+    let gamma = std.f64.abs(sigma)
+    if gamma <= 1.0e-12 { return 3 }
+    if std.f64.is_infinite(gamma) { return 3 }
+    let alpha = 1.0 / (2.0 * gamma * gamma)
+    let sum: f64 = 1.0 + 2.0 * std.f64.exp(-alpha)
+    let width: u32 = 5
+    loop {
+        let j = ((width - 1) / 2).to_f64()
+        let term = std.f64.exp(-(j * j) * alpha)
+        sum += 2.0 * term
+        let value = term / sum
+        if value < (1.0 / 65535.0) || value < 1.0e-12 { break }
+        if width >= 65535 { return 65535 }
+        width += 2
+    }
+    width - 2
+}
+
+fn normalize_kernel(mut kernel: [f64]) {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < kernel.len() {
+        sum += kernel[i]
+        i += 1
+    }
+    if sum != 0.0 && sum != 1.0 {
+        let inv = 1.0 / sum
+        let j: u64 = 0
+        while j < kernel.len() {
+            kernel[j] = kernel[j] * inv
+            j += 1
+        }
+    }
+}
+
+fn blur_kernel_1d(sigma: f64, width: u32) -> Vec<f64> {
+    let kernel: Vec<f64> = Vec.filled(width.to_u64(), 0.0)
+    let span = kernel.slice_mut(0, kernel.len())
+    if sigma > 1.0e-12 {
+        let rank: f64 = 3.0
+        let eff = sigma * rank
+        let alpha = 1.0 / (2.0 * eff * eff)
+        let beta = 1.0 / (std.f64.sqrt(2.0 * std.f64.PI) * eff)
+        let v = (width.to_i64() * 3 - 1) / 2
+        let u: i64 = -v
+        while u <= v {
+            let idx = ((u + v) / 3).to_u64()
+            let xf = u.to_f64()
+            span[idx] = span[idx] + std.f64.exp(-(xf * xf) * alpha) * beta
+            u += 1
+        }
+    } else {
+        span[((width - 1) / 2).to_u64()] = 1.0
+    }
+    normalize_kernel(mut span)
+    kernel
+}
+
+fn box_kernel_1d(radius: u32) -> Vec<f64> {
+    let count = radius.to_u64() * 2 + 1
+    let kernel: Vec<f64> = Vec.filled(count, 1.0 / count.to_f64())
+    kernel
+}
+
+fn quantum_round(value: f64) -> f32 {
+    if !(value > 0.0) { return 0.0 }
+    if value >= 65535.0 { return 65535.0 }
+    (value + 0.5).to_u32().to_f32()
+}
+
+fn convolve_horizontal(src: view image.Image, kernel: [f64]) -> Vec<f32> {
+    let w = src.w
+    let h = src.h
+    let taps = kernel.len().to_i64()
+    let radius = (taps - 1) / 2
+    let out_len = w.to_u64() * h.to_u64() * 4
+    let out: Vec<f32> = Vec.filled(out_len, 0.0)
+    let dst = out.slice_mut(0, out_len)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let sum_r: f64 = 0.0
+            let sum_g: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_a: f64 = 0.0
+            let sum_aw: f64 = 0.0
+            let k: i64 = 0
+            while k < taps {
+                let sx = std.num.clamp(x.to_i64() + k - radius, 0, w.to_i64() - 1).to_u32()
+                let at = (y.to_u64() * w.to_u64() + sx.to_u64()) * 4
+                let weight = kernel[k.to_u64()]
+                let alpha_q = src.pixels[at + 3].to_f64() * 257.0
+                let alpha_scale = alpha_q * (1.0 / 65535.0)
+                let aw = alpha_scale * weight
+                sum_aw += aw
+                sum_a += weight * alpha_q
+                sum_r += aw * src.pixels[at].to_f64() * 257.0
+                sum_g += aw * src.pixels[at + 1].to_f64() * 257.0
+                sum_b += aw * src.pixels[at + 2].to_f64() * 257.0
+                k += 1
+            }
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let gamma = if std.f64.abs(sum_aw) < 1.0e-12 { 1.0 } else { 1.0 / sum_aw }
+            dst[di] = quantum_round(gamma * sum_r)
+            dst[di + 1] = quantum_round(gamma * sum_g)
+            dst[di + 2] = quantum_round(gamma * sum_b)
+            dst[di + 3] = quantum_round(sum_a)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+fn convolve_vertical(src: [f32], w: u32, h: u32, kernel: [f64]) -> Vec<f32> {
+    let taps = kernel.len().to_i64()
+    let radius = (taps - 1) / 2
+    let out_len = w.to_u64() * h.to_u64() * 4
+    let out: Vec<f32> = Vec.filled(out_len, 0.0)
+    let dst = out.slice_mut(0, out_len)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let sum_r: f64 = 0.0
+            let sum_g: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_a: f64 = 0.0
+            let sum_aw: f64 = 0.0
+            let k: i64 = 0
+            while k < taps {
+                let sy = std.num.clamp(y.to_i64() + k - radius, 0, h.to_i64() - 1).to_u32()
+                let at = (sy.to_u64() * w.to_u64() + x.to_u64()) * 4
+                let weight = kernel[k.to_u64()]
+                let alpha_q = src[at + 3].to_f64()
+                let aw = alpha_q * (1.0 / 65535.0) * weight
+                sum_aw += aw
+                sum_a += weight * alpha_q
+                sum_r += aw * src[at].to_f64()
+                sum_g += aw * src[at + 1].to_f64()
+                sum_b += aw * src[at + 2].to_f64()
+                k += 1
+            }
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let gamma = if std.f64.abs(sum_aw) < 1.0e-12 { 1.0 } else { 1.0 / sum_aw }
+            dst[di] = quantum_round(gamma * sum_r)
+            dst[di + 1] = quantum_round(gamma * sum_g)
+            dst[di + 2] = quantum_round(gamma * sum_b)
+            dst[di + 3] = quantum_round(sum_a)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+fn quantum_to_char(quantum: f64) -> u8 {
+    let rounded: u32 = if !(quantum > 0.0) { 0 } else if quantum >= 65535.0 { 65535 } else { (quantum + 0.5).to_u32() }
+    (rounded / 257).to_u8()
+}
+
+fn convolve_image(img: view image.Image, kernel: [f64]) -> image.Image {
+    let mid = convolve_horizontal(img, kernel)
+    let fin = convolve_vertical(mid.view_of(), img.w, img.h, kernel)
+    let out_len = img.w.to_u64() * img.h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(out_len, 0)
+    let dst = pixels.slice_mut(0, out_len)
+    let i: u64 = 0
+    while i < out_len {
+        dst[i] = quantum_to_char(fin[i].to_f64())
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_blur(img: view image.Image, radius_in: f64, sigma: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if sigma <= 0.0 || !std.f64.is_finite(sigma) { fail .BadOption }
+    let width = optimal_kernel_width(radius_in, sigma)
+    let kernel = blur_kernel_1d(sigma, width)
+    convolve_image(img, kernel.view_of())
+}
+
+pub fn apply_box_blur(img: view image.Image, radius_in: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if radius_in <= 0.0 || !std.f64.is_finite(radius_in) { fail .BadOption }
+    let r: u32 = std.num.clamp(radius_in, 1.0, 256.0).to_u32()
+    let kernel = box_kernel_1d(r)
+    convolve_image(img, kernel.view_of())
+}
+
+pub fn apply_sharpen(img: view image.Image, radius: f64, sigma: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if sigma <= 0.0 || !std.f64.is_finite(sigma) { fail .BadOption }
+    let blurred = apply_blur(img, radius, sigma)?
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let a = img.pixels[i + 3]
+        let ra = img.pixels[i].to_f64()
+        let ga = img.pixels[i + 1].to_f64()
+        let ba = img.pixels[i + 2].to_f64()
+        let rb = blurred.pixels[i].to_f64()
+        let gb = blurred.pixels[i + 1].to_f64()
+        let bb = blurred.pixels[i + 2].to_f64()
+        dst[i] = clamp_channel(ra + 1.25 * (ra - rb))
+        dst[i + 1] = clamp_channel(ga + 1.25 * (ga - gb))
+        dst[i + 2] = clamp_channel(ba + 1.25 * (ba - bb))
+        dst[i + 3] = a
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn edge_luma(img: view image.Image, x: i64, y: i64) -> f64 {
+    let cx = std.num.clamp(x, 0, img.w.to_i64() - 1).to_u32()
+    let cy = std.num.clamp(y, 0, img.h.to_i64() - 1).to_u32()
+    luma(px(img, cx, cy), false)
+}
+
+pub fn apply_edge(img: view image.Image, amount: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let scale = if amount > 0.0 { amount } else { 1.0 }
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let xf = x.to_i64()
+            let yf = y.to_i64()
+            let tl = edge_luma(img, xf - 1, yf - 1)
+            let tc = edge_luma(img, xf, yf - 1)
+            let tr = edge_luma(img, xf + 1, yf - 1)
+            let ml = edge_luma(img, xf - 1, yf)
+            let mr = edge_luma(img, xf + 1, yf)
+            let bl = edge_luma(img, xf - 1, yf + 1)
+            let bc = edge_luma(img, xf, yf + 1)
+            let br = edge_luma(img, xf + 1, yf + 1)
+            let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)
+            let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)
+            let mag = clamp_channel(std.f64.sqrt(gx * gx + gy * gy) * scale)
+            let di = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            dst[di] = mag
+            dst[di + 1] = mag
+            dst[di + 2] = mag
+            dst[di + 3] = img.pixels[di + 3]
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_emboss(img: view image.Image, radius: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let gain = if radius > 0.0 { radius } else { 1.0 }
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let xf = x.to_i64()
+            let yf = y.to_i64()
+            let tl = edge_luma(img, xf - 1, yf - 1)
+            let tc = edge_luma(img, xf, yf - 1)
+            let ml = edge_luma(img, xf - 1, yf)
+            let mc = edge_luma(img, xf, yf)
+            let mr = edge_luma(img, xf + 1, yf)
+            let bc = edge_luma(img, xf, yf + 1)
+            let br = edge_luma(img, xf + 1, yf + 1)
+            let v = ((-2.0 * tl - tc - ml + mc + mr + bc + 2.0 * br) / gain) + 128.0
+            let out = clamp_channel(v)
+            let di = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            dst[di] = out
+            dst[di + 1] = out
+            dst[di + 2] = out
+            dst[di + 3] = img.pixels[di + 3]
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_charcoal(img: view image.Image, radius: f64, sigma: f64) -> image.Image fails { Error } {
+    let blurred = apply_blur(img, radius, sigma)?
+    let edges = apply_edge(blurred, 1.0)?
+    apply_negate(edges)
+}

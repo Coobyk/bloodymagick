@@ -1,0 +1,316 @@
+namespace app
+
+// BDF (Adobe Bitmap Distribution Format) font parser and text renderer.
+// Glyph bitmaps are stored as packed rows, MSB-first, as they appear in the BDF
+// BITMAP section. Drawing treats `y` as the text baseline (image coordinates,
+// y grows downward); descenders extend below it and accents above it.
+
+pub struct BdfGlyph {
+    pub encoding: u32
+    pub width: u32
+    pub height: u32
+    pub x_offset: i64
+    pub y_offset: i64
+    pub advance: u32
+    pub bits: Vec<u8>
+}
+
+pub struct BdfFont {
+    pub glyphs: Map<u32, BdfGlyph>
+    pub default_advance: u32
+    pub ascent: i64
+    pub descent: i64
+}
+
+fn bdf_token_split(line: str) -> (str, str) {
+    let at: u64 = 0
+    let n = line.len()
+    while at < n && line.byte(at) != 32 && line.byte(at) != 9 {
+        at += 1
+    }
+    let key = line[0..at]
+    let rest = if at < n { line[at..n].trim() } else { "" }
+    (key.clone(), rest.clone())
+}
+
+fn bdf_int_args(rest: str) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = Vec.new()
+    let at: u64 = 0
+    let n = rest.len()
+    while at < n {
+        let c = rest.byte(at)
+        if c == 32 || c == 9 || c == 13 {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < n && rest.byte(at) != 32 && rest.byte(at) != 9 && rest.byte(at) != 13 {
+            at += 1
+        }
+        let value = std.num.parse_i64(rest[start..at]) ?? fail .Malformed
+        out.push(value)
+    }
+    out
+}
+
+fn bdf_hex_digit(line: str, at: u64) -> u8 fails { Error } {
+    if at >= line.len() { return 0 }
+    let c = line.byte(at)
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    fail .Malformed
+}
+
+fn bdf_checked_u32(v: i64) -> u32 fails { Error } {
+    if v < 0 || v > 0xFFFF_FFFF { fail .Malformed }
+    v.to_u32()
+}
+
+pub fn load_bdf(data: Vec<u8>) -> BdfFont fails { Error } {
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let lines = text.lines()
+    let glyphs: Map<u32, BdfGlyph> = Map.new<u32, BdfGlyph>()
+    let seen_start = false
+    let have_bbox = false
+    let font_w: u32 = 0
+    let ascent: i64 = 0
+    let descent: i64 = 0
+    let active = false
+    let enc_set = false
+    let dwidth_set = false
+    let bbx_set = false
+    let dwidth: u32 = 0
+    let enc: u32 = 0
+    let bbx_w: u32 = 0
+    let bbx_h: u32 = 0
+    let bbx_x: i64 = 0
+    let bbx_y: i64 = 0
+    let in_bitmap = false
+    let bitmap_row: u64 = 0
+    let bits: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1
+        if line.is_empty() { continue }
+        if in_bitmap {
+            if line == "ENDCHAR" {
+                if active && enc_set && bbx_set {
+                    let advance = if dwidth_set { dwidth } else { font_w }
+                    let g = BdfGlyph {
+                        encoding: enc,
+                        width: bbx_w,
+                        height: bbx_h,
+                        x_offset: bbx_x,
+                        y_offset: bbx_y,
+                        advance: advance,
+                        bits: move bits,
+                    }
+                    glyphs.insert(enc, move g)
+                }
+                bits = Vec.new<u8>()
+                active = false
+                enc_set = false
+                dwidth_set = false
+                bbx_set = false
+                in_bitmap = false
+                bitmap_row = 0
+                continue
+            }
+            if active && bbx_set && bitmap_row < bbx_h.to_u64() {
+                let row_bytes = (bbx_w.to_u64() + 7) / 8
+                let at: u64 = 0
+                let b: u64 = 0
+                while b < row_bytes {
+                    let hi = bdf_hex_digit(line, at)?
+                    let lo = bdf_hex_digit(line, at + 1)?
+                    bits[bitmap_row * row_bytes + b] = (hi << 4) | lo
+                    at += 2
+                    b += 1
+                }
+            }
+            bitmap_row += 1
+            continue
+        }
+        let (key, rest) = bdf_token_split(line)
+        if key == "STARTFONT" {
+            seen_start = true
+        } else if key == "FONTBOUNDINGBOX" {
+            let v = bdf_int_args(rest)?
+            if v.len() < 4 { fail .Malformed }
+            let h = bdf_checked_u32(v[1])?
+            if h == 0 { fail .Malformed }
+            font_w = bdf_checked_u32(v[0])?
+            ascent = v[1] + v[3]
+            descent = -v[3]
+            have_bbox = true
+        } else if key == "STARTCHAR" {
+            if active { fail .Malformed }
+            active = true
+            enc_set = false
+            dwidth_set = false
+            bbx_set = false
+        } else if key == "ENCODING" {
+            if active {
+                let v = bdf_int_args(rest)?
+                if v.len() >= 1 && v[0] >= 0 && v[0] <= 0x10FFFF {
+                    enc = v[0].to_u32()
+                    enc_set = true
+                } else {
+                    enc_set = false
+                }
+            }
+        } else if key == "DWIDTH" {
+            if active {
+                let v = bdf_int_args(rest)?
+                if v.len() >= 1 {
+                    dwidth = if v[0] <= 0 { 0 } else { bdf_checked_u32(v[0])? }
+                    dwidth_set = true
+                }
+            }
+        } else if key == "BBX" {
+            if active {
+                let v = bdf_int_args(rest)?
+                if v.len() < 4 { fail .Malformed }
+                bbx_w = bdf_checked_u32(v[0])?
+                bbx_h = bdf_checked_u32(v[1])?
+                if bbx_w > 8192 || bbx_h > 8192 { fail .Malformed }
+                bbx_x = v[2]
+                bbx_y = v[3]
+                let row_bytes = (bbx_w.to_u64() + 7) / 8
+                bits = Vec.filled(row_bytes * bbx_h.to_u64(), 0)
+                bitmap_row = 0
+                bbx_set = true
+            }
+        } else if key == "BITMAP" {
+            if !active || !bbx_set { fail .Malformed }
+            in_bitmap = true
+            bitmap_row = 0
+        } else if key == "ENDFONT" {
+            break
+        }
+    }
+    if !seen_start || !have_bbox { fail .Malformed }
+    if active { fail .Malformed }
+    let default_advance = font_w
+    if glyphs.get_view(32) is .Some(space) {
+        if space.advance > 0 { default_advance = space.advance }
+    }
+    BdfFont {
+        glyphs: move glyphs,
+        default_advance: default_advance,
+        ascent: ascent,
+        descent: descent,
+    }
+}
+
+fn bdf_blend_pixel(mut dst: [u8], w: u32, h: u32, x: i64, y: i64, color: Rgba) {
+    if x < 0 || y < 0 || color.a == 0 { return }
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    if x0 >= w.to_u64() || y0 >= h.to_u64() { return }
+    let idx = (y0 * w.to_u64() + x0) * 4
+    let sa = color.a.to_f64() / 255.0
+    let da = dst[idx + 3].to_f64() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 {
+        dst[idx] = 0
+        dst[idx + 1] = 0
+        dst[idx + 2] = 0
+        dst[idx + 3] = 0
+        return
+    }
+    let rr = (color.r.to_f64() * sa + dst[idx].to_f64() * da * (1.0 - sa)) / out_a
+    let rg = (color.g.to_f64() * sa + dst[idx + 1].to_f64() * da * (1.0 - sa)) / out_a
+    let rb = (color.b.to_f64() * sa + dst[idx + 2].to_f64() * da * (1.0 - sa)) / out_a
+    dst[idx] = clamp_channel(rr)
+    dst[idx + 1] = clamp_channel(rg)
+    dst[idx + 2] = clamp_channel(rb)
+    dst[idx + 3] = clamp_channel(out_a * 255.0)
+}
+
+fn bdf_draw_glyph(mut dst: [u8], w: u32, h: u32, g: view BdfGlyph, pen_x: i64, baseline: i64, scale: u32, color: Rgba) {
+    if g.width == 0 || g.height == 0 { return }
+    let row_bytes = (g.width.to_u64() + 7) / 8
+    let s = scale.to_i64()
+    let left = pen_x + g.x_offset * s
+    let top = baseline - (g.y_offset + g.height.to_i64()) * s
+    let row: u32 = 0
+    while row < g.height {
+        let col: u32 = 0
+        while col < g.width {
+            let byte = g.bits[row.to_u64() * row_bytes + col.to_u64() / 8]
+            let shift = (7 - (col % 8)).to_u8()
+            let bit = (byte >> shift) & 1
+            if bit == 1 {
+                let dy: u32 = 0
+                while dy < scale {
+                    let dx: u32 = 0
+                    while dx < scale {
+                        let gx = left + col.to_i64() * s + dx.to_i64()
+                        let gy = top + row.to_i64() * s + dy.to_i64()
+                        bdf_blend_pixel(mut dst, w, h, gx, gy, color)
+                        dx += 1
+                    }
+                    dy += 1
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+pub fn draw_bdf_text(img: view image.Image, font: view BdfFont, text: str, x: i64, y: i64, scale: u32, fill: Rgba) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = img.pixels.clone()
+    let dst = pixels.slice_mut(0, count)
+    let s = if scale == 0 { 1 } else { scale }
+    let raw_step = (font.ascent + font.descent) * s.to_i64()
+    let step = if raw_step > 0 { raw_step } else { s.to_i64() }
+    let pen_x = x
+    let baseline = y
+    for ch in text.chars() {
+        if ch == 10 {
+            pen_x = x
+            baseline += step
+            continue
+        }
+        if ch == 13 { continue }
+        if font.glyphs.get_view(ch) is .Some(g) {
+            bdf_draw_glyph(mut dst, img.w, img.h, g, pen_x, baseline, s, fill)
+            pen_x += g.advance.to_i64() * s.to_i64()
+        } else {
+            pen_x += font.default_advance.to_i64() * s.to_i64()
+        }
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+priv fn measure_bdf_text(font: view BdfFont, text: str) -> (u32, u32) {
+    if text.is_empty() { return (0, 0) }
+    let raw_step = font.ascent + font.descent
+    let step = if raw_step > 0 { raw_step } else { 1 }
+    let max_w: i64 = 0
+    let cur_w: i64 = 0
+    let line_count: i64 = 1
+    for ch in text.chars() {
+        if ch == 10 {
+            if cur_w > max_w { max_w = cur_w }
+            cur_w = 0
+            line_count += 1
+            continue
+        }
+        if ch == 13 { continue }
+        if font.glyphs.get_view(ch) is .Some(g) {
+            cur_w += g.advance.to_i64()
+        } else {
+            cur_w += font.default_advance.to_i64()
+        }
+    }
+    if cur_w > max_w { max_w = cur_w }
+    let width = if max_w <= 0 { 0 } else { max_w.to_u32() }
+    let height = line_count * step
+    (width, if height <= 0 { 0 } else { height.to_u32() })
+}

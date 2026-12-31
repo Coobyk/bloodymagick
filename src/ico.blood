@@ -1,0 +1,187 @@
+namespace app
+
+fn ico_stride(w: u32, bpp: u32) -> u64 {
+    (w.to_u64() * bpp.to_u64() + 31) / 32 * 4
+}
+
+pub fn encode_ico(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let alpha = image_has_alpha(img)
+    let (too_many, colors, indexes) = bmp_palette(img)
+    let palette = !alpha && !too_many
+    let bpp: u32 = if palette { bmp_bpp(colors.len()) } else { 32 }
+    let palette_count: u64 = if palette { 1u64 << bpp.to_u64() } else { 0 }
+    let palette_bytes = palette_count * 4
+    let row_bytes = ico_stride(img.w, bpp)
+    let xor_bytes = row_bytes * img.h.to_u64()
+    let mask_row = ((img.w.to_u64() + 31) / 32) * 4
+    let mask_bytes = mask_row * img.h.to_u64()
+    let image_bytes = 40 + palette_bytes + xor_bytes + mask_bytes
+    let out = std.bytes.Bytes.with_capacity(22 + image_bytes)
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_byte(if img.w >= 256 { 0 } else { img.w.to_u8() })
+    out.push_byte(if img.h >= 256 { 0 } else { img.h.to_u8() })
+    out.push_byte(palette_count.to_u8())
+    out.push_byte(0)
+    out.push_u16_le(1)
+    out.push_u16_le(bpp.to_u16())
+    out.push_u32_le(image_bytes.to_u32())
+    out.push_u32_le(22)
+    out.push_u32_le(40)
+    out.push_u32_le(img.w)
+    out.push_u32_le(img.h * 2)
+    out.push_u16_le(1)
+    out.push_u16_le(bpp.to_u16())
+    out.push_u32_le(0)
+    out.push_u32_le(xor_bytes.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(palette_count.to_u32())
+    out.push_u32_le(palette_count.to_u32())
+    if palette {
+        for i in 0..palette_count {
+            if i < colors.len() {
+                let c = colors[i]
+                out.push_byte(c.b)
+                out.push_byte(c.g)
+                out.push_byte(c.r)
+                out.push_byte(0)
+            } else {
+                out.push_u32_le(0)
+            }
+        }
+    }
+    let xor: Vec<u8> = Vec.filled(xor_bytes, 0)
+    let xdst = xor.slice_mut(0, xor.len())
+    let mask: Vec<u8> = Vec.filled(mask_bytes, 0)
+    let mdst = mask.slice_mut(0, mask.len())
+    let y: u32 = 0
+    while y < img.h {
+        let row = img.h.to_u64() - 1 - y.to_u64()
+        let x: u32 = 0
+        while x < img.w {
+            let base = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            if palette {
+                let idx = indexes[y.to_u64() * img.w.to_u64() + x.to_u64()].to_u32()
+                if bpp == 1 {
+                    if (idx & 1) != 0 {
+                        xdst[row * row_bytes + x.to_u64() / 8] = xdst[row * row_bytes + x.to_u64() / 8] | (128 >> (x % 8)).to_u8()
+                    }
+                } else if bpp == 4 {
+                    let pos = row * row_bytes + x.to_u64() / 2
+                    if x % 2 == 0 { xdst[pos] = xdst[pos] | ((idx & 15) << 4).to_u8() }
+                    else { xdst[pos] = xdst[pos] | (idx & 15).to_u8() }
+                } else {
+                    xdst[row * row_bytes + x.to_u64()] = idx.to_u8()
+                }
+            } else {
+                let pos = row * row_bytes + x.to_u64() * 4
+                xdst[pos] = img.pixels[base + 2]
+                xdst[pos + 1] = img.pixels[base + 1]
+                xdst[pos + 2] = img.pixels[base]
+                xdst[pos + 3] = img.pixels[base + 3]
+            }
+            if img.pixels[base + 3] == 0 {
+                mdst[row * mask_row + x.to_u64() / 8] = mdst[row * mask_row + x.to_u64() / 8] | (128 >> (x % 8)).to_u8()
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out.push_bytes(xor)
+    out.push_bytes(mask)
+    out.into_vec()
+}
+
+fn ico_u16(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+fn ico_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+fn decode_ico_image(bytes: [u8], offset: u64, size: u64) -> image.Image fails { Error } {
+    if offset + size > bytes.len() || size < 8 { fail .Malformed }
+    if size >= 8 && bytes[offset] == 0x89 && bytes[offset + 1] == 0x50 {
+        return image.decode(bytes[offset..offset + size], image.Caps.default()) catch { _ => fail .Malformed }
+    }
+    if size < 40 { fail .Malformed }
+    if ico_u32(bytes, offset) < 40 { fail .UnsupportedFormat }
+    let limit = offset + size
+    let w = ico_u32(bytes, offset + 4)
+    let double_h = ico_u32(bytes, offset + 8)
+    if w == 0 || double_h == 0 || (double_h & 1) != 0 { fail .Malformed }
+    let h = double_h / 2
+    let bpp = ico_u16(bytes, offset + 14).to_u32()
+    let compression = ico_u32(bytes, offset + 16)
+    let used = ico_u32(bytes, offset + 32).to_u64()
+    if compression != 0 { fail .UnsupportedFormat }
+    if bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32 { fail .UnsupportedFormat }
+    let palette_entries: u64 = if bpp <= 8 {
+        if used == 0 { 1u64 << bpp.to_u64() } else { used }
+    } else { 0 }
+    let palette_at = offset + 40
+    let xor_at = palette_at + palette_entries * 4
+    let row_bytes = ico_stride(w, bpp)
+    let xor_bytes = row_bytes * h.to_u64()
+    let mask_row = ((w.to_u64() + 31) / 32) * 4
+    let mask_at = xor_at + xor_bytes
+    if mask_at + mask_row * h.to_u64() > limit { fail .Malformed }
+    let total = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let y: u32 = 0
+    while y < h {
+        let row = h.to_u64() - 1 - y.to_u64()
+        let x: u32 = 0
+        while x < w {
+            let mbyte: u32 = bytes[mask_at + row * mask_row + x.to_u64() / 8].to_u32()
+            let transparent: bool = ((mbyte >> (7 - (x % 8))) & 1) != 0
+            let c: Rgba = if bpp <= 8 {
+                let pos = xor_at + row * row_bytes + x.to_u64() * bpp.to_u64() / 8
+                let shift = 8 - bpp - ((x.to_u64() * bpp.to_u64()) % 8).to_u32()
+                let mask = (1u32 << bpp) - 1
+                let idx = ((bytes[pos].to_u32() >> shift) & mask).to_u64()
+                let p = palette_at + idx * 4
+                Rgba { r: bytes[p + 2], g: bytes[p + 1], b: bytes[p], a: if transparent { 0 } else { 255 } }
+            } else if bpp == 24 {
+                let pos = xor_at + row * row_bytes + x.to_u64() * 3
+                Rgba { r: bytes[pos + 2], g: bytes[pos + 1], b: bytes[pos], a: if transparent { 0 } else { 255 } }
+            } else {
+                let pos = xor_at + row * row_bytes + x.to_u64() * 4
+                let a: u8 = if bytes[pos + 3] == 0 && transparent { 0 } else { bytes[pos + 3] }
+                Rgba { r: bytes[pos + 2], g: bytes[pos + 1], b: bytes[pos], a: a }
+            }
+            set_px(mut dst, x, y, w, c)
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn decode_ico_frames(bytes: [u8]) -> Vec<image.Image> fails { Error } {
+    if bytes.len() < 6 || ico_u16(bytes, 0) != 0 || ico_u16(bytes, 2) != 1 { fail .Malformed }
+    let count = ico_u16(bytes, 4).to_u64()
+    if count == 0 || 6 + count * 16 > bytes.len() { fail .Malformed }
+    let frames: Vec<image.Image> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let entry = 6 + i * 16
+        let size = ico_u32(bytes, entry + 8).to_u64()
+        let offset = ico_u32(bytes, entry + 12).to_u64()
+        if size == 0 || offset + size > bytes.len() { fail .Malformed }
+        frames.push(decode_ico_image(bytes, offset, size)?)
+        i += 1
+    }
+    frames
+}
+
+pub fn decode_ico(bytes: [u8]) -> image.Image fails { Error } {
+    let frames = decode_ico_frames(bytes)?
+    for img in move frames { return img }
+    fail .Malformed
+}

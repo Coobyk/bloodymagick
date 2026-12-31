@@ -1,0 +1,1210 @@
+namespace app
+
+fn image16_ops_copy(img: view Image16) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = img.samples[i]
+        i += 1
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_set_px(mut samples: [u16], w: u32, x: u32, y: u32, c: Rgba16) {
+    let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    samples[i] = c.r
+    samples[i + 1] = c.g
+    samples[i + 2] = c.b
+    samples[i + 3] = c.a
+}
+
+fn image16_ops_from_rgba(c: Rgba) -> Rgba16 {
+    Rgba16 {
+        r: scale_quantum_to_short(c.r),
+        g: scale_quantum_to_short(c.g),
+        b: scale_quantum_to_short(c.b),
+        a: scale_quantum_to_short(c.a),
+    }
+}
+
+fn image16_ops_fuzz_quantum(fuzz: f64) -> u32 {
+    let clamped = std.f64.clamp(fuzz, 0.0, 100.0)
+    (clamped * 655.35 + 0.5).to_u32()
+}
+
+fn image16_ops_channel_delta(a: Rgba16, b: Rgba16) -> u32 {
+    let dr = if a.r > b.r { a.r - b.r } else { b.r - a.r }
+    let dg = if a.g > b.g { a.g - b.g } else { b.g - a.g }
+    let db = if a.b > b.b { a.b - b.b } else { b.b - a.b }
+    let da = if a.a > b.a { a.a - b.a } else { b.a - a.a }
+    let m1 = if dr > dg { dr } else { dg }
+    let m2 = if db > da { db } else { da }
+    if m1 > m2 { m1.to_u32() } else { m2.to_u32() }
+}
+
+fn image16_ops_within_fuzz(a: Rgba16, b: Rgba16, fuzz: f64) -> bool {
+    image16_ops_channel_delta(a, b) <= image16_ops_fuzz_quantum(fuzz)
+}
+
+fn image16_ops_mix(a: Rgba16, b: Rgba16, t: f64) -> Rgba16 {
+    let u = std.f64.clamp(t, 0.0, 1.0)
+    Rgba16 {
+        r: image16_round(a.r.to_f64() * (1.0 - u) + b.r.to_f64() * u),
+        g: image16_round(a.g.to_f64() * (1.0 - u) + b.g.to_f64() * u),
+        b: image16_round(a.b.to_f64() * (1.0 - u) + b.b.to_f64() * u),
+        a: image16_round(a.a.to_f64() * (1.0 - u) + b.a.to_f64() * u),
+    }
+}
+
+fn image16_ops_channel_byte(mut dst: [u16], at: u64, value: f64) {
+    dst[at] = image16_round(value)
+}
+
+pub fn image16_resize_nearest(img: view Image16, tw: u32, th: u32) -> Image16 {
+    if tw == 0 || th == 0 { return Image16 { w: 0, h: 0, samples: Vec.new() } }
+    let count = tw.to_u64() * th.to_u64() * 4
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let eps = 1.0e-7
+    let y: u32 = 0
+    while y < th {
+        let sy_u = (((y.to_f64() + 0.5 - eps) * img.h.to_f64() / th.to_f64()).to_i64()).to_u32()
+        let sy: u32 = if sy_u >= img.h { img.h - 1 } else { sy_u }
+        let x: u32 = 0
+        while x < tw {
+            let sx_u = (((x.to_f64() + 0.5 - eps) * img.w.to_f64() / tw.to_f64()).to_i64()).to_u32()
+            let sx: u32 = if sx_u >= img.w { img.w - 1 } else { sx_u }
+            let si = (sy.to_u64() * img.w.to_u64() + sx.to_u64()) * 4
+            let di = (y.to_u64() * tw.to_u64() + x.to_u64()) * 4
+            dst[di] = img.samples[si]
+            dst[di + 1] = img.samples[si + 1]
+            dst[di + 2] = img.samples[si + 2]
+            dst[di + 3] = img.samples[si + 3]
+            x += 1
+        }
+        y += 1
+    }
+    Image16 { w: tw, h: th, samples: move samples }
+}
+
+pub fn image16_im_resize(img: view Image16, tw: u32, th: u32, filter: ResizeFilter) -> Image16 {
+    let src_f: Vec<f32> = Vec.with_capacity(img.samples.len())
+    let at: u64 = 0
+    while at < img.samples.len() {
+        src_f.push(img.samples[at].to_f32())
+        src_f.push(img.samples[at + 1].to_f32())
+        src_f.push(img.samples[at + 2].to_f32())
+        src_f.push(img.samples[at + 3].to_f32())
+        at += 4
+    }
+    let x_factor = tw.to_f64() / img.w.to_f64()
+    let y_factor = th.to_f64() / img.h.to_f64()
+    let mitchell = image16_has_alpha(img) || (x_factor * y_factor) > 1.0
+    let filter_support = match filter {
+        .Auto => if mitchell { 2.0 } else { 3.0 },
+        _ => resize_filter_effective_support(filter),
+    }
+    let (x_starts, x_windows) = im_resize_windows(img.w, tw, x_factor, filter_support, filter, mitchell)
+    let (y_starts, y_windows) = im_resize_windows(img.h, th, y_factor, filter_support, filter, mitchell)
+    let vertical_first = !(x_factor > 1.15 * y_factor)
+    let out_len = tw.to_u64() * th.to_u64() * 4
+    let samples: Vec<u16> = Vec.filled(out_len, 0)
+    let dst = samples.slice_mut(0, out_len)
+    if vertical_first {
+        let mid: Vec<f32> = Vec.filled(img.w.to_u64() * th.to_u64() * 4, 0.0)
+        let mid_mut = mid.slice_mut(0, mid.len())
+        im_resize_vertical(src_f.view_of(), img.w, img.h, th, mut mid_mut, y_starts.view_of(), y_windows.view_of())
+        let fin: Vec<f32> = Vec.filled(out_len, 0.0)
+        let fin_mut = fin.slice_mut(0, fin.len())
+        im_resize_horizontal(mid.view_of(), img.w, th, tw, mut fin_mut, x_starts.view_of(), x_windows.view_of())
+        let i: u64 = 0
+        while i < out_len {
+            dst[i] = image16_round(fin[i].to_f64())
+            i += 1
+        }
+    } else {
+        let mid: Vec<f32> = Vec.filled(tw.to_u64() * img.h.to_u64() * 4, 0.0)
+        let mid_mut = mid.slice_mut(0, mid.len())
+        im_resize_horizontal(src_f.view_of(), img.w, img.h, tw, mut mid_mut, x_starts.view_of(), x_windows.view_of())
+        let fin: Vec<f32> = Vec.filled(out_len, 0.0)
+        let fin_mut = fin.slice_mut(0, fin.len())
+        im_resize_vertical(mid.view_of(), tw, img.h, th, mut fin_mut, y_starts.view_of(), y_windows.view_of())
+        let i: u64 = 0
+        while i < out_len {
+            dst[i] = image16_round(fin[i].to_f64())
+            i += 1
+        }
+    }
+    Image16 { w: tw, h: th, samples: move samples }
+}
+
+pub fn image16_resize_spec(img: view Image16, spec: ResizeSpec, filter: ResizeFilter) -> Image16 {
+    let (tw, th) = image16_resize_target(img.w, img.h, spec)
+    if spec.only_shrink && tw >= img.w && th >= img.h { return image16_ops_copy(img) }
+    if spec.only_enlarge && tw <= img.w && th <= img.h { return image16_ops_copy(img) }
+    if tw == img.w && th == img.h { return image16_ops_copy(img) }
+    if filter == .Point { Image16.resize_nearest(img, tw, th) }
+    else { image16_im_resize(img, tw, th, filter) }
+}
+
+pub fn image16_sample_spec(img: view Image16, spec: ResizeSpec) -> Image16 {
+    let (tw, th) = image16_resize_target(img.w, img.h, spec)
+    if spec.only_shrink && tw >= img.w && th >= img.h { return image16_ops_copy(img) }
+    if spec.only_enlarge && tw <= img.w && th <= img.h { return image16_ops_copy(img) }
+    if tw == img.w && th == img.h { return image16_ops_copy(img) }
+    image16_resize_nearest(img, tw, th)
+}
+
+pub fn image16_transpose(img: view Image16) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let y: u32 = 0
+    while y < img.w {
+        let x: u32 = 0
+        while x < img.h {
+            let c = image16_px(img, y, x)
+            image16_ops_set_px(mut dst, img.h, x, y, c)
+            x += 1
+        }
+        y += 1
+    }
+    Image16 { w: img.h, h: img.w, samples: move samples }
+}
+
+pub fn image16_transverse(img: view Image16) -> Image16 {
+    let t = image16_transpose(img)
+    let count = t.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let y: u32 = 0
+    while y < t.h {
+        let x: u32 = 0
+        while x < t.w {
+            image16_ops_set_px(mut dst, t.w, x, y, image16_px(t, t.w - 1 - x, t.h - 1 - y))
+            x += 1
+        }
+        y += 1
+    }
+    Image16 { w: t.w, h: t.h, samples: move samples }
+}
+
+pub fn image16_shave(img: view Image16, sx: u32, sy: u32) -> Image16 fails { Error } {
+    if sx * 2 >= img.w || sy * 2 >= img.h { fail .BadGeometry }
+    Image16.crop(img, CropSpec { w: img.w - sx * 2, h: img.h - sy * 2, x: sx.to_i64(), y: sy.to_i64() }, .NorthWest)?
+}
+
+fn image16_mod_i64(value: i64, modulus: i64) -> i64 {
+    let r = value % modulus
+    if r < 0 { r + modulus } else { r }
+}
+
+pub fn image16_roll(img: view Image16, dx: i64, dy: i64) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let sx = image16_mod_i64(x.to_i64() - dx, img.w.to_i64()).to_u32()
+            let sy = image16_mod_i64(y.to_i64() - dy, img.h.to_i64()).to_u32()
+            image16_ops_set_px(mut dst, img.w, x, y, image16_px(img, sx, sy))
+            x += 1
+        }
+        y += 1
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_trim(img: view Image16, fuzz: f64) -> Image16 fails { Error } {
+    image16_validate(img)?
+    let corner = image16_px(img, 0, 0)
+    let min_x: u32 = img.w
+    let min_y: u32 = img.h
+    let max_x: u32 = 0
+    let max_y: u32 = 0
+    let found = false
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            if !image16_ops_within_fuzz(image16_px(img, x, y), corner, fuzz) {
+                found = true
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if !found { fail .BadGeometry }
+    Image16.crop(img, CropSpec { w: max_x - min_x + 1, h: max_y - min_y + 1, x: min_x.to_i64(), y: min_y.to_i64() }, .NorthWest)?
+}
+
+pub fn image16_border(img: view Image16, bx: u32, by: u32, color: Rgba16) -> Image16 fails { Error } {
+    let nw = img.w.to_u64() + bx.to_u64() * 2
+    let nh = img.h.to_u64() + by.to_u64() * 2
+    if nw > 4_294_967_295 || nh > 4_294_967_295 { fail .PixelLimit }
+    Image16.extent(img, nw.to_u32(), nh.to_u32(), bx.to_i64(), by.to_i64(), .NorthWest, color)?
+}
+
+pub fn image16_chop(img: view Image16, w: u32, h: u32, x: i64, y: i64) -> Image16 fails { Error } {
+    image16_validate(img)?
+    let cw = w.to_i64()
+    let ch = h.to_i64()
+    let cx = x
+    let cy = y
+    if cw == 0 { cx = 0 }
+    if ch == 0 { cy = 0 }
+    if cx < 0 {
+        if cw <= -(cx + 1) { fail .BadGeometry }
+        cw -= (-(cx + 1)) + 1
+        cx = 0
+    }
+    if cy < 0 {
+        if ch <= -(cy + 1) { fail .BadGeometry }
+        ch -= (-(cy + 1)) + 1
+        cy = 0
+    }
+    if cx > img.w.to_i64() || cy > img.h.to_i64() { fail .BadGeometry }
+    if cw > img.w.to_i64() - cx { cw = img.w.to_i64() - cx }
+    if ch > img.h.to_i64() - cy { ch = img.h.to_i64() - cy }
+    if cw >= img.w.to_i64() || ch >= img.h.to_i64() { fail .BadGeometry }
+    let ow = img.w.to_i64() - cw
+    let oh = img.h.to_i64() - ch
+    let count = ow.to_u64() * oh.to_u64() * 4
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let oy: i64 = 0
+    while oy < oh {
+        let sy = if oy < cy { oy } else { oy + ch }
+        let ox: i64 = 0
+        while ox < ow {
+            let sx = if ox < cx { ox } else { ox + cw }
+            image16_ops_set_px(mut dst, ow.to_u32(), ox.to_u32(), oy.to_u32(), image16_px(img, sx.to_u32(), sy.to_u32()))
+            ox += 1
+        }
+        oy += 1
+    }
+    Image16 { w: ow.to_u32(), h: oh.to_u32(), samples: move samples }
+}
+
+pub fn image16_splice(img: view Image16, w: u32, h: u32, x: i64, y: i64, bg: Rgba16) -> Image16 {
+    let out_w = img.w.to_u64() + w.to_u64()
+    let out_h = img.h.to_u64() + h.to_u64()
+    let ow = out_w.to_u32()
+    let oh = out_h.to_u32()
+    let out = image16_blank(ow, oh, bg)
+    let samples = out.samples
+    let dst = samples.slice_mut(0, samples.len())
+    let oy: i64 = 0
+    while oy < oh.to_i64() {
+        let sy = if oy < y { oy } else if oy >= y + h.to_i64() { oy - h.to_i64() } else { -1 }
+        if sy >= 0 && sy < img.h.to_i64() {
+            let ox: i64 = 0
+            while ox < ow.to_i64() {
+                let sx = if ox < x { ox } else if ox >= x + w.to_i64() { ox - w.to_i64() } else { -1 }
+                if sx >= 0 && sx < img.w.to_i64() {
+                    image16_ops_set_px(mut dst, ow, ox.to_u32(), oy.to_u32(), image16_px(img, sx.to_u32(), sy.to_u32()))
+                }
+                ox += 1
+            }
+        }
+        oy += 1
+    }
+    Image16 { w: ow, h: oh, samples: move samples }
+}
+
+pub fn image16_apply_colorspace(img: view Image16, space: str) -> Image16 fails { Error } {
+    let mode = cs_parse_mode(space)?
+    if mode == .Srgb { return image16_ops_copy(img) }
+    if mode == .Gray { return Image16.grayscale(img, "Rec709Luma") }
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.samples[i].to_f64() / 65535.0
+        let g = img.samples[i + 1].to_f64() / 65535.0
+        let b = img.samples[i + 2].to_f64() / 65535.0
+        if mode == .Cmyk {
+            let (c, m, y, k) = cs_rgb_to_cmyk(r, g, b)
+            image16_ops_channel_byte(mut dst, i, c * 65535.0)
+            image16_ops_channel_byte(mut dst, i + 1, m * 65535.0)
+            image16_ops_channel_byte(mut dst, i + 2, y * 65535.0)
+            image16_ops_channel_byte(mut dst, i + 3, k * 65535.0)
+        } else {
+            let (x, y, z) = match mode {
+                .Hsl => cs_rgb_to_hsl(r, g, b),
+                .Hsb => cs_rgb_to_hsb(r, g, b),
+                .YCbCr => cs_rgb_to_ycbcr(r, g, b),
+                .YCbCrJpeg => cs_rgb_to_ycbcr_jpeg(r, g, b),
+                .Xyz => cs_rgb_to_xyz(r, g, b),
+                .Lab => cs_rgb_to_lab(r, g, b),
+                _ => (r, g, b),
+            }
+            image16_ops_channel_byte(mut dst, i, x * 65535.0)
+            image16_ops_channel_byte(mut dst, i + 1, y * 65535.0)
+            image16_ops_channel_byte(mut dst, i + 2, z * 65535.0)
+            dst[i + 3] = img.samples[i + 3]
+        }
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_sepia_tone(img: view Image16, intensity: f64) -> Image16 {
+    let threshold = std.f64.clamp(intensity, 0.0, 100.0) * 65536.0 / 100.0
+    let n = img.w.to_u64() * img.h.to_u64()
+    let red: Vec<f64> = Vec.filled(n, 0.0)
+    let green: Vec<f64> = Vec.filled(n, 0.0)
+    let blue: Vec<f64> = Vec.filled(n, 0.0)
+    let alpha: Vec<f64> = Vec.filled(n, 0.0)
+    let g_limit = 7.0 * threshold / 6.0
+    let b_limit = threshold / 6.0
+    let floor = threshold / 7.0
+    let i: u64 = 0
+    while i < n {
+        let at = i * 4
+        let pr = img.samples[at].to_f64()
+        let pg = img.samples[at + 1].to_f64()
+        let pb = img.samples[at + 2].to_f64()
+        let intensity_value = 0.212656 * pr + 0.715158 * pg + 0.072186 * pb
+        let r_tone = if intensity_value > threshold { 65535.0 } else { intensity_value + 65535.0 - threshold }
+        let g_tone = if intensity_value > g_limit { 65535.0 } else { intensity_value + 65535.0 - g_limit }
+        let b_tone = if intensity_value < b_limit { 0.0 } else { intensity_value - b_limit }
+        red[i] = r_tone
+        green[i] = if g_tone < floor { floor } else { g_tone }
+        blue[i] = if b_tone < floor { floor } else { b_tone }
+        alpha[i] = img.samples[at + 3].to_f64()
+        i += 1
+    }
+    let hist: Vec<f64> = Vec.filled(65536, 0.0)
+    i = 0
+    while i < n {
+        let intensity_value = 0.212656 * red[i] + 0.715158 * green[i] + 0.072186 * blue[i]
+        let bin = if intensity_value >= 65535.0 { 65535 } else if !(intensity_value > 0.0) { 0 } else { (intensity_value + 0.5).to_u32().to_u64() }
+        hist[bin] = hist[bin] + 1.0
+        i += 1
+    }
+    let black_point = 0.02 * n.to_f64()
+    let white_point = 0.99 * n.to_f64()
+    let black: u64 = 0
+    let cum: f64 = 0.0
+    let j: u64 = 0
+    while j <= 65535 {
+        cum += hist[j]
+        if cum > black_point { break }
+        j += 1
+    }
+    black = j
+    let white: u64 = 0
+    cum = 0.0
+    j = 65535
+    while j != 0 {
+        cum += hist[j]
+        if cum > n.to_f64() - white_point { break }
+        j -= 1
+    }
+    white = j
+    if black != white {
+        let stretch: Vec<f64> = Vec.filled(65536, 0.0)
+        let gamma = safe_reciprocal((white - black).to_f64())
+        j = 0
+        while j <= 65535 {
+            if j < black {
+                stretch[j] = 0.0
+            } else if j > white {
+                stretch[j] = 65535.0
+            } else {
+                let value = 65535.0 * gamma * (j.to_f64() - black.to_f64())
+                stretch[j] = std.f64.clamp(value, 0.0, 65535.0)
+            }
+            j += 1
+        }
+        i = 0
+        while i < n {
+            let rb = image16_ops_scale_map(red[i])
+            let gb = image16_ops_scale_map(green[i])
+            let bb = image16_ops_scale_map(blue[i])
+            let ab = image16_ops_scale_map(alpha[i])
+            red[i] = stretch[rb]
+            green[i] = stretch[gb]
+            blue[i] = stretch[bb]
+            alpha[i] = stretch[ab]
+            i += 1
+        }
+    }
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    i = 0
+    while i < n {
+        let (hue, saturation, brightness) = rgb_to_hsb(red[i], green[i], blue[i])
+        let adjusted = std.f64.clamp(brightness + 0.5 * (0.5 * (std.f64.sin(std.f64.PI * (brightness - 0.5)) + 1.0) - brightness), 0.0, 1.0)
+        let (rr, gg, bb) = hsb_to_rgb(hue, saturation, adjusted)
+        let at = i * 4
+        dst[at] = image16_round(rr)
+        dst[at + 1] = image16_round(gg)
+        dst[at + 2] = image16_round(bb)
+        dst[at + 3] = image16_round(alpha[i])
+        i += 1
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_scale_map(value: f64) -> u64 {
+    if value >= 65535.0 { return 65535 }
+    if !(value > 0.0) { return 0 }
+    (value + 0.5).to_u32().to_u64()
+}
+
+pub fn image16_apply_modulate(img: view Image16, brightness: f64, saturation: f64, hue: f64) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let (h0, s0, l0) = rgb_q16_to_hsl(img.samples[i].to_f64(), img.samples[i + 1].to_f64(), img.samples[i + 2].to_f64())
+        let hue_shift = hue - 100.0
+        let hue_delta = (hue_shift - 200.0 * (hue_shift / 200.0).to_i64().to_f64()) / 200.0
+        let (rr, gg, bb) = hsl_q16_to_rgb(h0 + hue_delta, s0 * (0.01 * saturation), l0 * (0.01 * brightness))
+        dst[i] = image16_round(rr)
+        dst[i + 1] = image16_round(gg)
+        dst[i + 2] = image16_round(bb)
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_solarize(img: view Image16, threshold_q16: f64) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = if img.samples[i].to_f64() >= threshold_q16 { 65535 - img.samples[i] } else { img.samples[i] }
+        dst[i + 1] = if img.samples[i + 1].to_f64() >= threshold_q16 { 65535 - img.samples[i + 1] } else { img.samples[i + 1] }
+        dst[i + 2] = if img.samples[i + 2].to_f64() >= threshold_q16 { 65535 - img.samples[i + 2] } else { img.samples[i + 2] }
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_colorize(img: view Image16, amount_percent: f64, fill: Rgba16) -> Image16 {
+    let t = std.f64.clamp(amount_percent / 100.0, 0.0, 1.0)
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba16 { r: img.samples[i], g: img.samples[i + 1], b: img.samples[i + 2], a: img.samples[i + 3] }
+        let out = image16_ops_mix(c, Rgba16 { r: fill.r, g: fill.g, b: fill.b, a: c.a }, t)
+        dst[i] = out.r
+        dst[i + 1] = out.g
+        dst[i + 2] = out.b
+        dst[i + 3] = out.a
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_opaque(img: view Image16, target: Rgba16, fill: Rgba16, fuzz: f64, invert: bool) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba16 { r: img.samples[i], g: img.samples[i + 1], b: img.samples[i + 2], a: img.samples[i + 3] }
+        let matched = image16_ops_within_fuzz(c, target, fuzz)
+        if matched != invert {
+            dst[i] = fill.r
+            dst[i + 1] = fill.g
+            dst[i + 2] = fill.b
+            dst[i + 3] = fill.a
+        } else {
+            dst[i] = c.r
+            dst[i + 1] = c.g
+            dst[i + 2] = c.b
+            dst[i + 3] = c.a
+        }
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_transparent(img: view Image16, target: Rgba16, fuzz: f64, invert: bool) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba16 { r: img.samples[i], g: img.samples[i + 1], b: img.samples[i + 2], a: img.samples[i + 3] }
+        let matched = image16_ops_within_fuzz(c, target, fuzz)
+        let clear = if invert { !matched } else { matched }
+        dst[i] = c.r
+        dst[i + 1] = c.g
+        dst[i + 2] = c.b
+        dst[i + 3] = if clear { 0 } else { c.a }
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_colors(img: view Image16, colors: u32) -> Image16 {
+    let target = std.num.max(colors, 2)
+    let root = std.f64.cbrt(target.to_f64())
+    let levels = std.num.clamp(std.f64.floor(root + 0.0001).to_u32(), 2, 256)
+    let lf = (levels - 1).to_f64()
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = image16_round(std.f64.round(img.samples[i].to_f64() / 65535.0 * lf) / lf * 65535.0)
+        dst[i + 1] = image16_round(std.f64.round(img.samples[i + 1].to_f64() / 65535.0 * lf) / lf * 65535.0)
+        dst[i + 2] = image16_round(std.f64.round(img.samples[i + 2].to_f64() / 65535.0 * lf) / lf * 65535.0)
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_alpha_mode(img: view Image16, mode: str, bg: Rgba16) -> Image16 fails { Error } {
+    let lower = std.text.ascii_lower_str(mode.trim())
+    if lower == "extract" {
+        let count = img.samples.len()
+        let samples: Vec<u16> = Vec.filled(count, 0)
+        let dst = samples.slice_mut(0, count)
+        let i: u64 = 0
+        while i < count {
+            let a = img.samples[i + 3]
+            dst[i] = a
+            dst[i + 1] = a
+            dst[i + 2] = a
+            dst[i + 3] = 65535
+            i += 4
+        }
+        return Image16 { w: img.w, h: img.h, samples: move samples }
+    }
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba16 { r: img.samples[i], g: img.samples[i + 1], b: img.samples[i + 2], a: img.samples[i + 3] }
+        let out = if lower == "off" || lower == "opaque" || lower == "set" || lower == "on" || lower == "activate" {
+            Rgba16 { r: c.r, g: c.g, b: c.b, a: 65535 }
+        } else if lower == "transparent" {
+            Rgba16 { r: c.r, g: c.g, b: c.b, a: 0 }
+        } else if lower == "remove" || lower == "deactivate" {
+            image16_ops_mix(bg, c, c.a.to_f64() / 65535.0)
+        } else if lower == "copy" {
+            c
+        } else {
+            fail .BadOption
+        }
+        dst[i] = out.r
+        dst[i + 1] = out.g
+        dst[i + 2] = out.b
+        dst[i + 3] = out.a
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_sigmoidal_contrast(img: view Image16, sharpness: f64, midpoint: f64, channel: u8) -> Image16 {
+    if !(sharpness >= 1.0e-12) { return image16_ops_copy(img) }
+    let mask = if channel == 0 { SIGMOIDAL_CHANNEL_RGB } else { channel }
+    let mid = midpoint / 255.0
+    let r_on = (mask & SIGMOIDAL_CHANNEL_R) != 0
+    let g_on = (mask & SIGMOIDAL_CHANNEL_G) != 0
+    let b_on = (mask & SIGMOIDAL_CHANNEL_B) != 0
+    let a_on = (mask & SIGMOIDAL_CHANNEL_A) != 0
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = if r_on { image16_round(65535.0 * sigmoidal_scaled(sharpness, mid, img.samples[i].to_f64() / 65535.0)) } else { img.samples[i] }
+        dst[i + 1] = if g_on { image16_round(65535.0 * sigmoidal_scaled(sharpness, mid, img.samples[i + 1].to_f64() / 65535.0)) } else { img.samples[i + 1] }
+        dst[i + 2] = if b_on { image16_round(65535.0 * sigmoidal_scaled(sharpness, mid, img.samples[i + 2].to_f64() / 65535.0)) } else { img.samples[i + 2] }
+        dst[i + 3] = if a_on { image16_round(65535.0 * sigmoidal_scaled(sharpness, mid, img.samples[i + 3].to_f64() / 65535.0)) } else { img.samples[i + 3] }
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_contrast_stretch(img: view Image16, black: f64, white: f64) -> Image16 {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return image16_ops_copy(img) }
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let hist: Vec<u64> = Vec.filled(65536, 0)
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let v = image16_luma(img.samples[base].to_f64(), img.samples[base + 1].to_f64(), img.samples[base + 2].to_f64(), true)
+        let bin = image16_ops_scale_map(v)
+        hist[bin] = hist[bin] + 1
+        p += 1
+    }
+    let black_point = std.f64.max(black, 0.0)
+    let white_count = std.f64.max(white, 0.0)
+    let black_level: u64 = 0
+    let cum: f64 = 0.0
+    let j: u64 = 0
+    while j < 65536 {
+        cum += hist[j].to_f64()
+        if cum > black_point { break }
+        j += 1
+    }
+    black_level = if j < 65536 { j } else { 65535 }
+    let white_level: u64 = 0
+    cum = 0.0
+    j = 65535
+    while j > 0 {
+        cum += hist[j].to_f64()
+        if cum > white_count { break }
+        j -= 1
+    }
+    white_level = j
+    let dst = samples.slice_mut(0, count)
+    let black_f = black_level.to_f64()
+    let white_f = white_level.to_f64()
+    let i: u64 = 0
+    while i < count {
+        dst[i] = image16_ops_stretch_value(img.samples[i], black_f, white_f)
+        dst[i + 1] = image16_ops_stretch_value(img.samples[i + 1], black_f, white_f)
+        dst[i + 2] = image16_ops_stretch_value(img.samples[i + 2], black_f, white_f)
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_stretch_value(v: u16, black: f64, white: f64) -> u16 {
+    if black == white { return v }
+    let j = v.to_f64()
+    if j < black { return 0 }
+    if j > white { return 65535 }
+    image16_round(65535.0 * (j - black) / (white - black))
+}
+
+pub fn image16_apply_level_colors(img: view Image16, black: Rgba16, white: Rgba16) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = image16_ops_level_color_channel(img.samples[i], black.r, white.r)
+        dst[i + 1] = image16_ops_level_color_channel(img.samples[i + 1], black.g, white.g)
+        dst[i + 2] = image16_ops_level_color_channel(img.samples[i + 2], black.b, white.b)
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_level_color_channel(value: u16, black: u16, white: u16) -> u16 {
+    let span = white.to_f64() - black.to_f64()
+    if std.f64.abs(span) < 1.0e-12 {
+        return if value.to_f64() >= white.to_f64() { 65535 } else { 0 }
+    }
+    image16_round(65535.0 * (value.to_f64() - black.to_f64()) / span)
+}
+
+pub fn image16_apply_black_threshold(img: view Image16, threshold_q16: f64) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let l = image16_luma(img.samples[i].to_f64(), img.samples[i + 1].to_f64(), img.samples[i + 2].to_f64(), true)
+        let dark = l < threshold_q16
+        dst[i] = if dark { 0 } else { img.samples[i] }
+        dst[i + 1] = if dark { 0 } else { img.samples[i + 1] }
+        dst[i + 2] = if dark { 0 } else { img.samples[i + 2] }
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_white_threshold(img: view Image16, threshold_q16: f64) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let l = image16_luma(img.samples[i].to_f64(), img.samples[i + 1].to_f64(), img.samples[i + 2].to_f64(), true)
+        let bright = l > threshold_q16
+        dst[i] = if bright { 65535 } else { img.samples[i] }
+        dst[i + 1] = if bright { 65535 } else { img.samples[i + 1] }
+        dst[i + 2] = if bright { 65535 } else { img.samples[i + 2] }
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_auto_gamma(img: view Image16) -> Image16 {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return image16_ops_copy(img) }
+    let sum: f64 = 0.0
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        sum += image16_luma(img.samples[base].to_f64(), img.samples[base + 1].to_f64(), img.samples[base + 2].to_f64(), true) / 65535.0
+        p += 1
+    }
+    let mean = sum / total.to_f64()
+    if !(mean > 0.0) || !(mean < 1.0) { return image16_ops_copy(img) }
+    if !std.f64.is_finite(mean) { return image16_ops_copy(img) }
+    let gamma = std.f64.ln(mean) / std.f64.ln(0.5)
+    if !(gamma > 1.0e-12) { return image16_ops_copy(img) }
+    Image16.gamma(img, gamma)
+}
+
+pub fn image16_apply_clamp(img: view Image16) -> Image16 {
+    image16_ops_copy(img)
+}
+
+pub fn image16_apply_equalize(img: view Image16) -> Image16 {
+    let count = img.samples.len()
+    if count == 0 { return image16_ops_copy(img) }
+    let hr: Vec<u64> = Vec.filled(65536, 0)
+    let hg: Vec<u64> = Vec.filled(65536, 0)
+    let hb: Vec<u64> = Vec.filled(65536, 0)
+    let i: u64 = 0
+    while i < count {
+        hr[img.samples[i].to_u64()] = hr[img.samples[i].to_u64()] + 1
+        hg[img.samples[i + 1].to_u64()] = hg[img.samples[i + 1].to_u64()] + 1
+        hb[img.samples[i + 2].to_u64()] = hb[img.samples[i + 2].to_u64()] + 1
+        i += 4
+    }
+    let mr = image16_ops_equalize_map(hr)
+    let mg = image16_ops_equalize_map(hg)
+    let mb = image16_ops_equalize_map(hb)
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    i = 0
+    while i < count {
+        dst[i] = mr[img.samples[i].to_u64()]
+        dst[i + 1] = mg[img.samples[i + 1].to_u64()]
+        dst[i + 2] = mb[img.samples[i + 2].to_u64()]
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_equalize_map(hist: [u64]) -> Vec<u16> {
+    let cum: Vec<u64> = Vec.filled(65536, 0)
+    let cum_mut = cum.slice_mut(0, 65536)
+    let running: u64 = 0
+    let j: u64 = 0
+    while j < 65536 {
+        running += hist[j]
+        cum_mut[j] = running
+        j += 1
+    }
+    let map: Vec<u16> = Vec.filled(65536, 0)
+    let map_mut = map.slice_mut(0, 65536)
+    let black = cum[0]
+    let white = cum[65535]
+    let k: u64 = 0
+    while k < 65536 {
+        if white == black {
+            map_mut[k] = k.to_u16()
+        } else {
+            map_mut[k] = image16_round(65535.0 * (cum[k] - black).to_f64() / (white - black).to_f64())
+        }
+        k += 1
+    }
+    map
+}
+
+pub fn image16_apply_linear_stretch(img: view Image16, black: f64, white: f64) -> Image16 {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return image16_ops_copy(img) }
+    let black_count = std.f64.max(black, 0.0)
+    let white_count = std.f64.max(white, 0.0)
+    let hist: Vec<u64> = Vec.filled(65536, 0)
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let v = image16_luma(img.samples[base].to_f64(), img.samples[base + 1].to_f64(), img.samples[base + 2].to_f64(), true)
+        let bin = image16_ops_scale_map(v)
+        hist[bin] = hist[bin] + 1
+        p += 1
+    }
+    let black_level: u64 = 0
+    let cum: f64 = 0.0
+    let j: u64 = 0
+    while j < 65536 {
+        cum += hist[j].to_f64()
+        if cum > black_count { break }
+        j += 1
+    }
+    black_level = if j < 65536 { j } else { 65535 }
+    let white_level: u64 = 0
+    cum = 0.0
+    j = 65535
+    while j > 0 {
+        cum += hist[j].to_f64()
+        if cum > white_count { break }
+        j -= 1
+    }
+    white_level = j
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = image16_ops_stretch_value(img.samples[i], black_level.to_f64(), white_level.to_f64())
+        dst[i + 1] = image16_ops_stretch_value(img.samples[i + 1], black_level.to_f64(), white_level.to_f64())
+        dst[i + 2] = image16_ops_stretch_value(img.samples[i + 2], black_level.to_f64(), white_level.to_f64())
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_contrast(img: view Image16, amount: f64) -> Image16 {
+    let scale = 1.0 + amount / 100.0
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = image16_round((img.samples[i].to_f64() - 32767.5) * scale + 32767.5)
+        dst[i + 1] = image16_round((img.samples[i + 1].to_f64() - 32767.5) * scale + 32767.5)
+        dst[i + 2] = image16_round((img.samples[i + 2].to_f64() - 32767.5) * scale + 32767.5)
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_tint(img: view Image16, color: Rgba16) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let l = image16_luma(img.samples[i].to_f64(), img.samples[i + 1].to_f64(), img.samples[i + 2].to_f64(), true) / 65535.0
+        dst[i] = image16_round(color.r.to_f64() * l)
+        dst[i + 1] = image16_round(color.g.to_f64() * l)
+        dst[i + 2] = image16_round(color.b.to_f64() * l)
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_tritone(lum: f64, light: Rgba16, mid: Rgba16, dark: Rgba16) -> Rgba16 {
+    if lum < 0.5 {
+        let t = lum * 2.0
+        Rgba16 {
+            r: image16_round(dark.r.to_f64() * (1.0 - t) + mid.r.to_f64() * t),
+            g: image16_round(dark.g.to_f64() * (1.0 - t) + mid.g.to_f64() * t),
+            b: image16_round(dark.b.to_f64() * (1.0 - t) + mid.b.to_f64() * t),
+            a: 65535,
+        }
+    } else {
+        let t = (lum - 0.5) * 2.0
+        Rgba16 {
+            r: image16_round(mid.r.to_f64() * (1.0 - t) + light.r.to_f64() * t),
+            g: image16_round(mid.g.to_f64() * (1.0 - t) + light.g.to_f64() * t),
+            b: image16_round(mid.b.to_f64() * (1.0 - t) + light.b.to_f64() * t),
+            a: 65535,
+        }
+    }
+}
+
+pub fn image16_apply_tritone(img: view Image16, light: Rgba16, mid: Rgba16, dark: Rgba16) -> Image16 {
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let lum = image16_luma(img.samples[i].to_f64(), img.samples[i + 1].to_f64(), img.samples[i + 2].to_f64(), true) / 65535.0
+        let out = image16_ops_tritone(lum, light, mid, dark)
+        dst[i] = out.r
+        dst[i + 1] = out.g
+        dst[i + 2] = out.b
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_color_matrix(img: view Image16, matrix: [f64]) -> Image16 fails { Error } {
+    image16_validate(img)?
+    let len = matrix.len()
+    let n: u32 = if len == 9 { 3 } else if len == 16 { 4 } else if len == 25 { 5 } else { fail .BadGeometry }
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.samples[i].to_f64()
+        let g = img.samples[i + 1].to_f64()
+        let b = img.samples[i + 2].to_f64()
+        let a = img.samples[i + 3].to_f64()
+        let (rr, gg, bb, aa): (f64, f64, f64, f64) = if n == 3 {
+            (
+                matrix[0] * r + matrix[1] * g + matrix[2] * b,
+                matrix[3] * r + matrix[4] * g + matrix[5] * b,
+                matrix[6] * r + matrix[7] * g + matrix[8] * b,
+                a,
+            )
+        } else if n == 4 {
+            (
+                matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a,
+                matrix[4] * r + matrix[5] * g + matrix[6] * b + matrix[7] * a,
+                matrix[8] * r + matrix[9] * g + matrix[10] * b + matrix[11] * a,
+                matrix[12] * r + matrix[13] * g + matrix[14] * b + matrix[15] * a,
+            )
+        } else {
+            (
+                matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a + matrix[4] * 65535.0,
+                matrix[5] * r + matrix[6] * g + matrix[7] * b + matrix[8] * a + matrix[9] * 65535.0,
+                matrix[10] * r + matrix[11] * g + matrix[12] * b + matrix[13] * a + matrix[14] * 65535.0,
+                matrix[15] * r + matrix[16] * g + matrix[17] * b + matrix[18] * a + matrix[19] * 65535.0,
+            )
+        }
+        dst[i] = image16_round(rr)
+        dst[i + 1] = image16_round(gg)
+        dst[i + 2] = image16_round(bb)
+        dst[i + 3] = image16_round(aa)
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_clut(img: view Image16, clut: view Image16) -> Image16 fails { Error } {
+    image16_validate(img)?
+    image16_validate(clut)?
+    let map_size: u64 = 65536 * 4
+    let map: Vec<u16> = Vec.filled(map_size, 0)
+    let table = map.slice_mut(0, map_size)
+    let v: u32 = 0
+    while v < 65536 {
+        let t = v.to_f64() / 65535.0
+        let cx = std.num.min((t * (clut.w.to_f64() - 1.0) + 0.5).to_u32(), clut.w - 1)
+        let cy = std.num.min((t * (clut.h.to_f64() - 1.0) + 0.5).to_u32(), clut.h - 1)
+        let c = image16_px(clut, cx, cy)
+        let base = v.to_u64() * 4
+        table[base] = c.r
+        table[base + 1] = c.g
+        table[base + 2] = c.b
+        table[base + 3] = c.a
+        v += 1
+    }
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.samples[i].to_u64() * 4
+        let g = img.samples[i + 1].to_u64() * 4
+        let b = img.samples[i + 2].to_u64() * 4
+        let a = img.samples[i + 3].to_u64() * 4
+        dst[i] = table[r]
+        dst[i + 1] = table[g + 1]
+        dst[i + 2] = table[b + 2]
+        dst[i + 3] = table[a + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_evaluate_channel(op: EvaluateOperator, channel: f64, value: f64) -> f64 {
+    let q = 257.0
+    match op {
+        .Add => channel + value * q,
+        .Subtract => channel - value * q,
+        .Multiply => channel * value,
+        .Divide => if value == 0.0 { channel } else { channel / value },
+        .Set => value * q,
+        .Min => std.f64.min(channel, value * q),
+        .Max => std.f64.max(channel, value * q),
+        .Pow => {
+            if std.f64.abs(value) <= 0.000000000001 {
+                0.0
+            } else {
+                65535.0 * std.f64.pow(channel / 65535.0, value)
+            }
+        }
+        .Threshold => if channel <= value * q { 0.0 } else { 65535.0 },
+        .Modulus => {
+            if value <= 0.000000000001 {
+                channel
+            } else {
+                let mod = value * q
+                channel - std.f64.floor(channel / mod) * mod
+            }
+        }
+        .Abs => std.f64.abs(channel + value * q),
+    }
+}
+
+pub fn image16_apply_evaluate(img: view Image16, operator: str, value: f64) -> Image16 fails { Error } {
+    image16_validate(img)?
+    if !std.f64.is_finite(value) { fail .BadOption }
+    let op = parse_evaluate_operator(operator)?
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = image16_round(image16_ops_evaluate_channel(op, img.samples[i].to_f64(), value))
+        dst[i + 1] = image16_round(image16_ops_evaluate_channel(op, img.samples[i + 1].to_f64(), value))
+        dst[i + 2] = image16_round(image16_ops_evaluate_channel(op, img.samples[i + 2].to_f64(), value))
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+fn image16_ops_function_channel(kind: FunctionKind, params: [f64], channel: f64) -> f64 {
+    let x = channel / 65535.0
+    match kind {
+        .Polynomial => {
+            let result: f64 = 0.0
+            let i: u64 = 0
+            while i < params.len() {
+                result = result * x + params[i]
+                i += 1
+            }
+            result * 65535.0
+        }
+        .Sinusoid => {
+            let frequency = function_param(params, 0, 1.0)
+            let phase = function_param(params, 1, 0.0)
+            let amplitude = function_param(params, 2, 0.5)
+            let bias = function_param(params, 3, 0.5)
+            65535.0 * (amplitude * std.f64.sin(2.0 * std.f64.PI * (frequency * x + phase / 360.0)) + bias)
+        }
+        .Arcsin => {
+            let width = function_param(params, 0, 1.0)
+            let center = function_param(params, 1, 0.5)
+            let range = function_param(params, 2, 1.0)
+            let bias = function_param(params, 3, 0.5)
+            let v = if std.f64.abs(width) <= 0.000000000001 {
+                0.0
+            } else {
+                2.0 * (x - center) / width
+            }
+            let result = if v <= -1.0 {
+                bias - range / 2.0
+            } else if v >= 1.0 {
+                bias + range / 2.0
+            } else {
+                range / std.f64.PI * std.f64.asin(v) + bias
+            }
+            result * 65535.0
+        }
+        .Arctan => {
+            let slope = function_param(params, 0, 1.0)
+            let center = function_param(params, 1, 0.5)
+            let range = function_param(params, 2, 1.0)
+            let bias = function_param(params, 3, 0.5)
+            let v = std.f64.PI * slope * (x - center)
+            65535.0 * (range / std.f64.PI * std.f64.atan(v) + bias)
+        }
+    }
+}
+
+pub fn image16_apply_function(img: view Image16, name: str, params: [f64]) -> Image16 fails { Error } {
+    image16_validate(img)?
+    let kind = parse_function_kind(name)?
+    if kind is .Polynomial && params.len() == 0 { fail .BadOption }
+    let i: u64 = 0
+    while i < params.len() {
+        if !std.f64.is_finite(params[i]) { fail .BadOption }
+        i += 1
+    }
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let at: u64 = 0
+    while at < count {
+        dst[at] = image16_round(image16_ops_function_channel(kind, params, img.samples[at].to_f64()))
+        dst[at + 1] = image16_round(image16_ops_function_channel(kind, params, img.samples[at + 1].to_f64()))
+        dst[at + 2] = image16_round(image16_ops_function_channel(kind, params, img.samples[at + 2].to_f64()))
+        dst[at + 3] = img.samples[at + 3]
+        at += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_white_balance(img: view Image16) -> Image16 {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return image16_ops_copy(img) }
+    let labs: Vec<f64> = Vec.with_capacity(total * 3)
+    let a_mean: f64 = 0.0
+    let b_mean: f64 = 0.0
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let (l, a, b) = cs_rgb_to_lab(
+            img.samples[base].to_f64() / 65535.0,
+            img.samples[base + 1].to_f64() / 65535.0,
+            img.samples[base + 2].to_f64() / 65535.0,
+        )
+        labs.push(l)
+        labs.push(a)
+        labs.push(b)
+        a_mean += a - 0.5
+        b_mean += b - 0.5
+        p += 1
+    }
+    a_mean /= total.to_f64()
+    b_mean /= total.to_f64()
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < total {
+        let l = labs[i * 3]
+        let a = std.f64.clamp(labs[i * 3 + 1] - 1.1 * l * a_mean, 0.0, 1.0)
+        let b = std.f64.clamp(labs[i * 3 + 2] - 1.1 * l * b_mean, 0.0, 1.0)
+        let (r, g, bb) = cs_lab_to_rgb(l, a, b)
+        let at = i * 4
+        dst[at] = image16_round(r * 65535.0)
+        dst[at + 1] = image16_round(g * 65535.0)
+        dst[at + 2] = image16_round(bb * 65535.0)
+        dst[at + 3] = img.samples[at + 3]
+        i += 1
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+pub fn image16_apply_posterize(img: view Image16, levels: u32) -> Image16 {
+    let lf = levels.to_f64() - 1.0
+    let denom = std.f64.max(lf, 1.0)
+    let count = img.samples.len()
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = image16_round(65535.0 * std.f64.round(img.samples[i].to_f64() / 65535.0 * lf) / denom)
+        dst[i + 1] = image16_round(65535.0 * std.f64.round(img.samples[i + 1].to_f64() / 65535.0 * lf) / denom)
+        dst[i + 2] = image16_round(65535.0 * std.f64.round(img.samples[i + 2].to_f64() / 65535.0 * lf) / denom)
+        dst[i + 3] = img.samples[i + 3]
+        i += 4
+    }
+    Image16 { w: img.w, h: img.h, samples: move samples }
+}
+
+

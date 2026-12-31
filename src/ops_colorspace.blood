@@ -1,0 +1,416 @@
+namespace app
+
+//
+// ImageMagick-compatible colorspace conversions (MagickCore/colorspace.c and
+// MagickCore/colorspace-private.h).
+//
+// `apply_colorspace` converts an sRGB image into the requested colorspace and
+// stores each component in a byte channel, exactly like ImageMagick's
+// `sRGBTransformImage()` followed by `ScaleMapToQuantum()`:
+//
+//   HSL/HSB/YCbCr/XYZ/Lab   R=component0, G=component1, B=component2
+//   CMYK                    R=C, G=M, B=Y, A=K (the image only has 4 channels)
+//
+// `apply_colorspace_to_srgb` performs the inverse transform so that packed
+// colorspace images can be brought back to sRGB.
+//
+
+@derive(Eq, Copy)
+enum CsMode {
+    Srgb
+    Gray
+    Hsl
+    Hsb
+    YCbCr
+    YCbCrJpeg
+    Xyz
+    Lab
+    Cmyk
+}
+
+fn cs_parse_mode(space: str) -> CsMode fails { Error } {
+    let lower = std.text.ascii_lower_str(space.trim())
+    match lower {
+        "srgb" | "rgb" => .Srgb,
+        "gray" | "grey" => .Gray,
+        "hsl" => .Hsl,
+        "hsb" | "hsv" => .Hsb,
+        "ycbcr" | "rec601ycbcr" => .YCbCr,
+        "ycbcr (jpeg)" | "ycbcr(jpeg)" | "ycbcr-jpeg" | "ycbcr_jpeg" | "ycbcrjpeg" | "jpeg" | "jfif" => .YCbCrJpeg,
+        "xyz" => .Xyz,
+        "lab" | "cielab" => .Lab,
+        "cmyk" => .Cmyk,
+        _ => fail .BadOption,
+    }
+}
+
+fn cs_copy_image(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = img.pixels[i]
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn cs_clamp_unit(v: f64) -> f64 {
+    std.f64.clamp(v, 0.0, 1.0)
+}
+
+fn cs_byte(v: f64) -> u8 {
+    if !(v > 0.0) { return 0 }
+    if v >= 1.0 { return 255 }
+    (v * 255.0 + 0.5).to_u32().to_u8()
+}
+
+fn cs_reciprocal(value: f64) -> f64 {
+    let sign = if value < 0.0 { -1.0 } else { 1.0 }
+    if sign * value < 1.0e-12 { return sign / 1.0e-12 }
+    1.0 / value
+}
+
+fn cs_decode_gamma(v: f64) -> f64 {
+    if v <= 0.0404482362771076 { return v / 12.92 }
+    std.f64.pow((v + 0.055) / 1.055, 2.4)
+}
+
+fn cs_encode_gamma(v: f64) -> f64 {
+    if !(v > 0.0) { return 0.0 }
+    if v <= 0.0031306684425005883 { return v * 12.92 }
+    cs_clamp_unit(1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055)
+}
+
+fn cs_rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    let chroma = mx - mn
+    let lightness = (mx + mn) / 2.0
+    if chroma <= 0.0 { return (0.0, 0.0, lightness) }
+    let hue: f64 = 0.0
+    if std.f64.abs(mx - r) < 1.0e-12 {
+        hue = (g - b) / chroma
+        if g < b { hue += 6.0 }
+    } else if std.f64.abs(mx - g) < 1.0e-12 {
+        hue = 2.0 + (b - r) / chroma
+    } else {
+        hue = 4.0 + (r - g) / chroma
+    }
+    hue *= 60.0 / 360.0
+    let saturation = if lightness <= 0.5 {
+        chroma * cs_reciprocal(2.0 * lightness)
+    } else {
+        chroma * cs_reciprocal(2.0 - 2.0 * lightness)
+    }
+    (hue, saturation, lightness)
+}
+
+fn cs_hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> (f64, f64, f64) {
+    let chroma = if lightness <= 0.5 {
+        2.0 * lightness * saturation
+    } else {
+        (2.0 - 2.0 * lightness) * saturation
+    }
+    let mn = lightness - 0.5 * chroma
+    let h0 = hue * 360.0
+    let h1 = h0 - 360.0 * std.f64.floor(h0 / 360.0)
+    let h2 = h1 / 60.0
+    let x = chroma * (1.0 - std.f64.abs(h2 - 2.0 * std.f64.floor(h2 / 2.0) - 1.0))
+    let sector = std.f64.floor(h2).to_i64()
+    let (rr, gg, bb) = if sector == 0 {
+        (mn + chroma, mn + x, mn)
+    } else if sector == 1 {
+        (mn + x, mn + chroma, mn)
+    } else if sector == 2 {
+        (mn, mn + chroma, mn + x)
+    } else if sector == 3 {
+        (mn, mn + x, mn + chroma)
+    } else if sector == 4 {
+        (mn + x, mn, mn + chroma)
+    } else {
+        (mn + chroma, mn, mn + x)
+    }
+    (cs_clamp_unit(rr), cs_clamp_unit(gg), cs_clamp_unit(bb))
+}
+
+fn cs_rgb_to_hsb(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    if std.f64.abs(mx) < 1.0e-12 { return (0.0, 0.0, 0.0) }
+    let delta = mx - mn
+    let saturation = delta / mx
+    let brightness = mx
+    if std.f64.abs(delta) < 1.0e-12 { return (0.0, saturation, brightness) }
+    let hue: f64 = 0.0
+    if std.f64.abs(r - mx) < 1.0e-12 {
+        hue = (g - b) / delta
+    } else if std.f64.abs(g - mx) < 1.0e-12 {
+        hue = 2.0 + (b - r) / delta
+    } else {
+        hue = 4.0 + (r - g) / delta
+    }
+    hue /= 6.0
+    if hue < 0.0 { hue += 1.0 }
+    (hue, saturation, brightness)
+}
+
+fn cs_hsb_to_rgb(hue: f64, saturation: f64, brightness: f64) -> (f64, f64, f64) {
+    if std.f64.abs(saturation) < 1.0e-12 {
+        let value = cs_clamp_unit(brightness)
+        return (value, value, value)
+    }
+    let h0 = 6.0 * (hue - std.f64.floor(hue))
+    let f = h0 - std.f64.floor(h0)
+    let p = brightness * (1.0 - saturation)
+    let q = brightness * (1.0 - saturation * f)
+    let t = brightness * (1.0 - (saturation * (1.0 - f)))
+    let sector = h0.to_i64()
+    let (rr, gg, bb) = if sector == 0 {
+        (brightness, t, p)
+    } else if sector == 1 {
+        (q, brightness, p)
+    } else if sector == 2 {
+        (p, brightness, t)
+    } else if sector == 3 {
+        (p, q, brightness)
+    } else if sector == 4 {
+        (t, p, brightness)
+    } else {
+        (brightness, p, q)
+    }
+    (cs_clamp_unit(rr), cs_clamp_unit(gg), cs_clamp_unit(bb))
+}
+
+fn cs_rgb_to_ycbcr(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let y = 0.298839 * r + 0.586811 * g + 0.114350 * b
+    let cb = -0.1687367 * r - 0.331264 * g + 0.5 * b + 0.5
+    let cr = 0.5 * r - 0.418688 * g - 0.081312 * b + 0.5
+    (y, cb, cr)
+}
+
+fn cs_ycbcr_to_rgb(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
+    let pb = cb - 0.5
+    let pr = cr - 0.5
+    let r = 0.99999999999914679361 * y - 1.2188941887145875e-06 * pb + 1.4019995886561440468 * pr
+    let g = 0.99999975910502514331 * y - 0.34413567816504303521 * pb - 0.71413649331646789076 * pr
+    let b = 1.00000124040004623180 * y + 1.77200006607230409200 * pb + 2.1453384174593273e-06 * pr
+    (cs_clamp_unit(r), cs_clamp_unit(g), cs_clamp_unit(b))
+}
+
+fn cs_rgb_to_ycbcr_jpeg(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b
+    let cb = -0.168735892 * r - 0.331264108 * g + 0.5 * b + 0.5
+    let cr = 0.5 * r - 0.418687589 * g - 0.081312411 * b + 0.5
+    (y, cb, cr)
+}
+
+fn cs_ycbcr_jpeg_to_rgb(y: f64, cb: f64, cr: f64) -> (f64, f64, f64) {
+    let pb = cb - 0.5
+    let pr = cr - 0.5
+    let r = y + 1.402 * pr
+    let g = y - 0.344136 * pb - 0.714136 * pr
+    let b = y + 1.772 * pb
+    (cs_clamp_unit(r), cs_clamp_unit(g), cs_clamp_unit(b))
+}
+
+fn cs_rgb_to_xyz(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let rr = cs_decode_gamma(r)
+    let gg = cs_decode_gamma(g)
+    let bb = cs_decode_gamma(b)
+    let x = 0.4123955889674142161 * rr + 0.3575834307637148171 * gg + 0.1804926473817015735 * bb
+    let y = 0.2125862307855955516 * rr + 0.7151703037034108499 * gg + 0.07220049864333622685 * bb
+    let z = 0.01929721549174694484 * rr + 0.1191838645808485318 * gg + 0.9504971251315797660 * bb
+    (x, y, z)
+}
+
+fn cs_xyz_to_rgb(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let r = 3.240969941904521 * x - 1.537383177570093 * y - 0.498610760293 * z
+    let g = -0.96924363628087 * x + 1.87596750150772 * y + 0.041555057407175 * z
+    let b = 0.055630079696993 * x - 0.20397695888897 * y + 1.056971514242878 * z
+    (cs_encode_gamma(r), cs_encode_gamma(g), cs_encode_gamma(b))
+}
+
+fn cs_lab_f(t: f64) -> f64 {
+    if t > 216.0 / 24389.0 {
+        std.f64.pow(t, 1.0 / 3.0)
+    } else {
+        ((24389.0 / 27.0) * t + 16.0) / 116.0
+    }
+}
+
+fn cs_rgb_to_lab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let (x, y, z) = cs_rgb_to_xyz(r, g, b)
+    let fx = cs_lab_f(x / 0.95047)
+    let fy = cs_lab_f(y)
+    let fz = cs_lab_f(z / 1.08883)
+    let l = (116.0 * fy - 16.0) / 100.0
+    let a = (500.0 * (fx - fy)) / 255.0 + 0.5
+    let bb = (200.0 * (fy - fz)) / 255.0 + 0.5
+    (l, a, bb)
+}
+
+fn cs_lab_cube(t: f64) -> f64 {
+    let cube = t * t * t
+    if cube > 216.0 / 24389.0 {
+        cube
+    } else {
+        (116.0 * t - 16.0) / (24389.0 / 27.0)
+    }
+}
+
+fn cs_lab_to_rgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let l100 = l * 100.0
+    let a_star = 255.0 * (a - 0.5)
+    let b_star = 255.0 * (b - 0.5)
+    let y0 = (l100 + 16.0) / 116.0
+    let x0 = y0 + a_star / 500.0
+    let z0 = y0 - b_star / 200.0
+    let xr = cs_lab_cube(x0)
+    let yr = if l100 > 8.0 { y0 * y0 * y0 } else { l100 / (24389.0 / 27.0) }
+    let zr = cs_lab_cube(z0)
+    cs_xyz_to_rgb(0.95047 * xr, yr, 1.08883 * zr)
+}
+
+fn cs_rgb_to_cmyk(r: f64, g: f64, b: f64) -> (f64, f64, f64, f64) {
+    if std.f64.abs(r) < 1.0e-12 && std.f64.abs(g) < 1.0e-12 && std.f64.abs(b) < 1.0e-12 {
+        return (0.0, 0.0, 0.0, 1.0)
+    }
+    let cyan0 = 1.0 - r
+    let magenta0 = 1.0 - g
+    let yellow0 = 1.0 - b
+    let black = std.f64.min(cyan0, std.f64.min(magenta0, yellow0))
+    let inv = cs_reciprocal(1.0 - black)
+    let cyan = cs_clamp_unit((cyan0 - black) * inv)
+    let magenta = cs_clamp_unit((magenta0 - black) * inv)
+    let yellow = cs_clamp_unit((yellow0 - black) * inv)
+    (cyan, magenta, yellow, cs_clamp_unit(black))
+}
+
+fn cs_cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> (f64, f64, f64) {
+    let r = 1.0 - (c * (1.0 - k) + k)
+    let g = 1.0 - (m * (1.0 - k) + k)
+    let b = 1.0 - (y * (1.0 - k) + k)
+    (cs_clamp_unit(r), cs_clamp_unit(g), cs_clamp_unit(b))
+}
+
+fn cs_apply_cmyk(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i].to_f64() / 255.0
+        let g = img.pixels[i + 1].to_f64() / 255.0
+        let b = img.pixels[i + 2].to_f64() / 255.0
+        let (c, m, y, k) = cs_rgb_to_cmyk(r, g, b)
+        dst[i] = cs_byte(c)
+        dst[i + 1] = cs_byte(m)
+        dst[i + 2] = cs_byte(y)
+        dst[i + 3] = cs_byte(k)
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn cs_apply_cmyk_to_srgb(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = img.pixels[i].to_f64() / 255.0
+        let m = img.pixels[i + 1].to_f64() / 255.0
+        let y = img.pixels[i + 2].to_f64() / 255.0
+        let k = img.pixels[i + 3].to_f64() / 255.0
+        let (r, g, b) = cs_cmyk_to_rgb(c, m, y, k)
+        dst[i] = cs_byte(r)
+        dst[i + 1] = cs_byte(g)
+        dst[i + 2] = cs_byte(b)
+        dst[i + 3] = 255
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// Convert an sRGB image into `space`.
+///
+/// Supported names (case-insensitive): `sRGB`/`RGB`, `Gray`/`Grey`, `HSL`,
+/// `HSB`/`HSV`, `YCbCr`, `YCbCr (JPEG)` (also `YCbCr-JPEG`, `YCbCrJPEG`,
+/// `JPEG`, `JFIF`), `XYZ` (D65), `Lab`/`CIELab` (D65), and `CMYK`.
+///
+/// HSL/HSB/YCbCr/XYZ/Lab components are stored in the R, G and B channels,
+/// scaled to 0..255. `CMYK` is "CMYK-ish": C, M, Y go in R, G, B and K goes
+/// in A, since `image.Image` has no separate black channel.
+pub fn apply_colorspace(img: view image.Image, space: str) -> image.Image fails { Error } {
+    let mode = cs_parse_mode(space)?
+    match mode {
+        .Srgb => return cs_copy_image(img),
+        .Gray => return apply_grayscale(img, "Rec709Luma"),
+        .Cmyk => return cs_apply_cmyk(img),
+        _ => {}
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i].to_f64() / 255.0
+        let g = img.pixels[i + 1].to_f64() / 255.0
+        let b = img.pixels[i + 2].to_f64() / 255.0
+        let (x, y, z) = match mode {
+            .Hsl => cs_rgb_to_hsl(r, g, b),
+            .Hsb => cs_rgb_to_hsb(r, g, b),
+            .YCbCr => cs_rgb_to_ycbcr(r, g, b),
+            .YCbCrJpeg => cs_rgb_to_ycbcr_jpeg(r, g, b),
+            .Xyz => cs_rgb_to_xyz(r, g, b),
+            .Lab => cs_rgb_to_lab(r, g, b),
+            _ => (r, g, b),
+        }
+        dst[i] = cs_byte(x)
+        dst[i + 1] = cs_byte(y)
+        dst[i + 2] = cs_byte(z)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// Convert an image encoded in `space` back to sRGB.
+///
+/// This is the inverse of `apply_colorspace` (with the usual 8-bit rounding
+/// loss) except for `CMYK`, where the RGB approximation
+/// `R = 1 - (C*(1-K) + K)` matches ImageMagick's `ConvertCMYKToRGB()`.
+pub fn apply_colorspace_to_srgb(img: view image.Image, space: str) -> image.Image fails { Error } {
+    let mode = cs_parse_mode(space)?
+    match mode {
+        .Srgb | .Gray => return cs_copy_image(img),
+        .Cmyk => return cs_apply_cmyk_to_srgb(img),
+        _ => {}
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c0 = img.pixels[i].to_f64() / 255.0
+        let c1 = img.pixels[i + 1].to_f64() / 255.0
+        let c2 = img.pixels[i + 2].to_f64() / 255.0
+        let (r, g, b) = match mode {
+            .Hsl => cs_hsl_to_rgb(c0, c1, c2),
+            .Hsb => cs_hsb_to_rgb(c0, c1, c2),
+            .YCbCr => cs_ycbcr_to_rgb(c0, c1, c2),
+            .YCbCrJpeg => cs_ycbcr_jpeg_to_rgb(c0, c1, c2),
+            .Xyz => cs_xyz_to_rgb(c0, c1, c2),
+            .Lab => cs_lab_to_rgb(c0, c1, c2),
+            _ => (c0, c1, c2),
+        }
+        dst[i] = cs_byte(r)
+        dst[i + 1] = cs_byte(g)
+        dst[i + 2] = cs_byte(b)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# DPX coder round trip.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.dpx" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.dpx" "$TMP/a-dpx.ppm" >/dev/null 2>&1
+tap_eq "DPX dimensions" "64x64" "$(identify -format '%wx%h' "$TMP/a-dpx.ppm" 2>/dev/null)"
+tap_run "DPX round trips pixels" "$MAGICK" compare "$FIXTURES/checker.png" "$TMP/a-dpx.ppm"
+tap_eq "DPX identify reports format" "DPX" "$(identify -format '%m' "$TMP/a.dpx" 2>/dev/null)"
+
+tap_finish

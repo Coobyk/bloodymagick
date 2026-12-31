@@ -1,0 +1,311 @@
+namespace app
+
+fn png_crc32(kind: [u8; 4], data: [u8]) -> u32 {
+    let table: [u32; 256] = [0u32; 256]
+    let n: u32 = 0
+    while n < 256 {
+        let c: u32 = n
+        let k: u32 = 0
+        while k < 8 {
+            if (c & 1) != 0 { c = 0xEDB8_8320 ^ (c >> 1) }
+            else { c = c >> 1 }
+            k += 1
+        }
+        table[n.to_u64()] = c
+        n += 1
+    }
+    let crc: u32 = 0xFFFF_FFFF
+    for b in kind { crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8) }
+    for b in data { crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8) }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn png_adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+fn png_zlib_stored(raw: [u8]) -> Vec<u8> {
+    let total = raw.len()
+    let window_bits: u32 = 8
+    let capacity: u64 = 256
+    while capacity < total && window_bits < 15 {
+        capacity *= 2
+        window_bits += 1
+    }
+    let cmf: u32 = ((window_bits - 8) << 4) | 8
+    let flg: u32 = (31 - ((cmf * 256) % 31)) % 31
+    let out = std.bytes.Bytes.with_capacity(total + total / 65535 * 5 + 32)
+    out.push_byte(cmf.to_u8())
+    out.push_byte(flg.to_u8())
+    let at: u64 = 0
+    while at < total {
+        let remaining = total - at
+        let len = std.num.min(remaining, 65535)
+        let last = at + len >= total
+        out.push_byte(if last { 1 } else { 0 })
+        out.push_u16_le(len.to_u16())
+        out.push_u16_le(~len.to_u16())
+        out.push_bytes(raw[at..at + len])
+        at += len
+    }
+    out.push_u32_be(png_adler32(raw))
+    out.into_vec()
+}
+
+fn png_push_chunk(mut out: std.bytes.Bytes, kind: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    out.push_u32_be(png_crc32(kind, data))
+}
+
+fn png_paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = std.num.max(p - a, a - p)
+    let pb = std.num.max(p - b, b - p)
+    let pc = std.num.max(p - c, c - p)
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+fn png_cost(v: u8) -> u32 {
+    if v < 128 { v.to_u32() } else { 256 - v.to_u32() }
+}
+
+fn png_filtered(kind: u32, cur: u8, left: u8, up: u8, upleft: u8) -> u8 {
+    let c = cur.to_i32()
+    let a = left.to_i32()
+    let b = up.to_i32()
+    let u = upleft.to_i32()
+    let v: i32 = if kind == 0 { c }
+        else if kind == 1 { c - a }
+        else if kind == 2 { c - b }
+        else if kind == 3 { c - (a + b) / 2 }
+        else { c - png_paeth(a, b, u) }
+    (v & 255).to_u8()
+}
+
+fn png_filter_rows(rows: [u8], row_len: u64, height: u32, bpp: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(rows.len() + height.to_u64())
+    let zeros: Vec<u8> = Vec.filled(row_len, 0)
+    let y: u32 = 0
+    while y < height {
+        let row_off = y.to_u64() * row_len
+        let best_kind: u32 = 0
+        let best_score: u32 = 0
+        let have_best = false
+        let k: u32 = 0
+        while k < 5 {
+            let score: u32 = 0
+            let i: u64 = 0
+            while i < row_len {
+                let left = if i >= bpp { rows[row_off + i - bpp] } else { 0 }
+                let up = if y > 0 { rows[row_off - row_len + i] } else { zeros[i] }
+                let upleft = if y > 0 && i >= bpp { rows[row_off - row_len + i - bpp] } else { 0 }
+                let v = png_filtered(k, rows[row_off + i], left, up, upleft)
+                score += png_cost(v)
+                i += 1
+            }
+            if !have_best || score < best_score {
+                best_score = score
+                best_kind = k
+                have_best = true
+            }
+            k += 1
+        }
+        out.push_byte(best_kind.to_u8())
+        let i: u64 = 0
+        while i < row_len {
+            let left = if i >= bpp { rows[row_off + i - bpp] } else { 0 }
+            let up = if y > 0 { rows[row_off - row_len + i] } else { zeros[i] }
+            let upleft = if y > 0 && i >= bpp { rows[row_off - row_len + i - bpp] } else { 0 }
+            out.push_byte(png_filtered(best_kind, rows[row_off + i], left, up, upleft))
+            i += 1
+        }
+        y += 1
+    }
+    out.into_vec()
+}
+
+fn png_pack_palette(img: view image.Image, indexes: [u64], bpp: u32) -> Vec<u8> {
+    let row_bytes = (img.w.to_u64() * bpp.to_u64() + 7) / 8
+    let rows: Vec<u8> = Vec.filled(row_bytes * img.h.to_u64(), 0)
+    let dst = rows.slice_mut(0, rows.len())
+    let mask = (1u32 << bpp) - 1
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let idx = indexes[y.to_u64() * img.w.to_u64() + x.to_u64()].to_u32() & mask
+            let bit_offset = x.to_u64() * bpp.to_u64()
+            let pos = y.to_u64() * row_bytes + bit_offset / 8
+            let shift = 8u32 - bpp - (bit_offset % 8).to_u32()
+            dst[pos] = dst[pos] | (idx << shift).to_u8()
+            x += 1
+        }
+        y += 1
+    }
+    let out = std.bytes.Bytes.with_capacity((row_bytes + 1) * img.h.to_u64())
+    let yy: u32 = 0
+    while yy < img.h {
+        let row_off = yy.to_u64() * row_bytes
+        out.push_byte(0)
+        out.push_bytes(rows[row_off..row_off + row_bytes])
+        yy += 1
+    }
+    out.into_vec()
+}
+
+fn png_pack_direct(img: view image.Image, alpha: bool) -> Vec<u8> {
+    let channels: u64 = if alpha { 4 } else { 3 }
+    let row_bytes = img.w.to_u64() * channels
+    let rows: Vec<u8> = Vec.filled(row_bytes * img.h.to_u64(), 0)
+    let dst = rows.slice_mut(0, rows.len())
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let src = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            let base = y.to_u64() * row_bytes + x.to_u64() * channels
+            dst[base] = img.pixels[src]
+            dst[base + 1] = img.pixels[src + 1]
+            dst[base + 2] = img.pixels[src + 2]
+            if alpha { dst[base + 3] = img.pixels[src + 3] }
+            x += 1
+        }
+        y += 1
+    }
+    png_filter_rows(rows, row_bytes, img.h, channels)
+}
+
+fn png16_pack_direct(img: view Image16, alpha: bool) -> Vec<u8> {
+    let channels: u64 = if alpha { 4 } else { 3 }
+    let row_bytes = img.w.to_u64() * channels * 2
+    let rows: Vec<u8> = Vec.filled(row_bytes * img.h.to_u64(), 0)
+    let dst = rows.slice_mut(0, rows.len())
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let src = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            let base = y.to_u64() * row_bytes + x.to_u64() * channels * 2
+            let r = img.samples[src]
+            let g = img.samples[src + 1]
+            let b = img.samples[src + 2]
+            dst[base] = (r >> 8).to_u8()
+            dst[base + 1] = (r & 255).to_u8()
+            dst[base + 2] = (g >> 8).to_u8()
+            dst[base + 3] = (g & 255).to_u8()
+            dst[base + 4] = (b >> 8).to_u8()
+            dst[base + 5] = (b & 255).to_u8()
+            if alpha {
+                let a = img.samples[src + 3]
+                dst[base + 6] = (a >> 8).to_u8()
+                dst[base + 7] = (a & 255).to_u8()
+            }
+            x += 1
+        }
+        y += 1
+    }
+    png_filter_rows(rows, row_bytes, img.h, channels * 2)
+}
+
+pub fn encode_png16(img: view Image16) -> Vec<u8> fails { Error } {
+    if img.w == 0 || img.h == 0 { fail .Malformed }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4
+    if img.samples.len() != expected { fail .Malformed }
+    let alpha = image16_has_alpha(img)
+    let out = std.bytes.Bytes.with_capacity(img.samples.len() * 2 + 1024)
+    for b in [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] { out.push_byte(b) }
+    let raw = png16_pack_direct(img, alpha)
+    let idat = png_zlib_stored(raw)
+    let hdr = std.bytes.Bytes.with_capacity(13)
+    hdr.push_u32_be(img.w)
+    hdr.push_u32_be(img.h)
+    hdr.push_byte(16)
+    hdr.push_byte(if alpha { 6 } else { 2 })
+    hdr.push_byte(0)
+    hdr.push_byte(0)
+    hdr.push_byte(0)
+    let hdr_vec = hdr.into_vec()
+    png_push_chunk(mut out, [73, 72, 68, 82], hdr_vec)
+    png_push_chunk(mut out, [73, 68, 65, 84], idat)
+    png_push_chunk(mut out, [73, 69, 78, 68], [])
+    out.into_vec()
+}
+
+pub fn encode_png_stored(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let alpha = image_has_alpha(img)
+    let out = std.bytes.Bytes.with_capacity(img.pixels.len() + 1024)
+    for b in [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] { out.push_byte(b) }
+    if alpha {
+        let raw = png_pack_direct(img, true)
+        let idat = png_zlib_stored(raw)
+        let hdr = std.bytes.Bytes.with_capacity(13)
+        hdr.push_u32_be(img.w)
+        hdr.push_u32_be(img.h)
+        hdr.push_byte(8)
+        hdr.push_byte(6)
+        hdr.push_byte(0)
+        hdr.push_byte(0)
+        hdr.push_byte(0)
+        let hdr_vec = hdr.into_vec()
+        png_push_chunk(mut out, [73, 72, 68, 82], hdr_vec)
+        png_push_chunk(mut out, [73, 68, 65, 84], idat)
+        png_push_chunk(mut out, [73, 69, 78, 68], [])
+        return out.into_vec()
+    }
+    let (too_many, colors, indexes) = bmp_palette(img)
+    if too_many {
+        let raw = png_pack_direct(img, false)
+        let idat = png_zlib_stored(raw)
+        let hdr = std.bytes.Bytes.with_capacity(13)
+        hdr.push_u32_be(img.w)
+        hdr.push_u32_be(img.h)
+        hdr.push_byte(8)
+        hdr.push_byte(2)
+        hdr.push_byte(0)
+        hdr.push_byte(0)
+        hdr.push_byte(0)
+        let hdr_vec = hdr.into_vec()
+        png_push_chunk(mut out, [73, 72, 68, 82], hdr_vec)
+        png_push_chunk(mut out, [73, 68, 65, 84], idat)
+        png_push_chunk(mut out, [73, 69, 78, 68], [])
+        return out.into_vec()
+    }
+    let bpp: u32 = if colors.len() <= 2 { 1 }
+        else if colors.len() <= 4 { 2 }
+        else if colors.len() <= 16 { 4 }
+        else { 8 }
+    let raw = png_pack_palette(img, indexes, bpp)
+    let idat = png_zlib_stored(raw)
+    let hdr = std.bytes.Bytes.with_capacity(13)
+    hdr.push_u32_be(img.w)
+    hdr.push_u32_be(img.h)
+    hdr.push_byte(bpp.to_u8())
+    hdr.push_byte(3)
+    hdr.push_byte(0)
+    hdr.push_byte(0)
+    hdr.push_byte(0)
+    let hdr_vec = hdr.into_vec()
+    png_push_chunk(mut out, [73, 72, 68, 82], hdr_vec)
+    let plte = std.bytes.Bytes.with_capacity(colors.len() * 3)
+    for i in 0..colors.len() {
+        plte.push_byte(colors[i].r)
+        plte.push_byte(colors[i].g)
+        plte.push_byte(colors[i].b)
+    }
+    let plte_vec = plte.into_vec()
+    png_push_chunk(mut out, [80, 76, 84, 69], plte_vec)
+    png_push_chunk(mut out, [73, 68, 65, 84], idat)
+    png_push_chunk(mut out, [73, 69, 78, 68], [])
+    out.into_vec()
+}

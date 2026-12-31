@@ -1,0 +1,196 @@
+namespace app
+
+test "over composites opaque and transparent" {
+    let base = blank_image(2, 2, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    let overlay = blank_image(2, 2, Rgba { r: 255, g: 0, b: 0, a: 128 })
+    let out = apply_composite(base, overlay, .Over, 0, 0, .NorthWest)?
+    assert out.pixels[0] == 128
+    assert out.pixels[1] == 0
+    assert out.pixels[2] == 127
+    assert out.pixels[3] == 255
+}
+
+test "multiply mode" {
+    let base = blank_image(1, 1, Rgba { r: 128, g: 255, b: 255, a: 255 })
+    let overlay = blank_image(1, 1, Rgba { r: 128, g: 128, b: 255, a: 255 })
+    let out = apply_composite(base, overlay, .Multiply, 0, 0, .NorthWest)?
+    assert out.pixels[0] == 64
+    assert out.pixels[1] == 128
+    assert out.pixels[2] == 255
+}
+
+test "blend modes match synchronized compositing with alpha" {
+    let base = blank_image(1, 1, Rgba { r: 0, g: 0, b: 255, a: 128 })
+    let overlay = blank_image(1, 1, Rgba { r: 255, g: 0, b: 0, a: 128 })
+    let m = apply_composite(base, overlay, .Multiply, 0, 0, .NorthWest)?
+    assert m.pixels[0] == 84 && m.pixels[1] == 0 && m.pixels[2] == 84 && m.pixels[3] == 191
+    let s = apply_composite(base, overlay, .Screen, 0, 0, .NorthWest)?
+    assert s.pixels[0] == 170 && s.pixels[2] == 170 && s.pixels[3] == 191
+    let o = apply_composite(base, overlay, .Overlay, 0, 0, .NorthWest)?
+    assert o.pixels[0] == 84 && o.pixels[2] == 170 && o.pixels[3] == 191
+    let d = apply_composite(base, overlay, .Difference, 0, 0, .NorthWest)?
+    assert d.pixels[0] == 170 && d.pixels[2] == 170 && d.pixels[3] == 0
+    let p = apply_composite(base, overlay, .Add, 0, 0, .NorthWest)?
+    assert p.pixels[0] == 128 && p.pixels[2] == 128 && p.pixels[3] == 255
+}
+
+test "append horizontal" {
+    let a = blank_image(2, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    let b = blank_image(3, 1, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    let images = [a, b].to_vec()
+    let out = apply_append(images, false, Rgba { r: 0, g: 0, b: 0, a: 255 }, .NorthWest)?
+    assert out.w == 5 && out.h == 2
+}
+
+test "diff counts differing pixels" {
+    let a = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let b = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = b.pixels.slice_mut(0, 8)
+    set_px(mut dst, 1, 0, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    let (count, _) = apply_diff(a, b, 0.0)?
+    assert count == 1
+}
+
+fn compose_one(base: Rgba, src: Rgba, mode: Compose) -> image.Image fails { Error } {
+    let lower = blank_image(1, 1, base)
+    let upper = blank_image(1, 1, src)
+    apply_composite(lower, upper, mode, 0, 0, .NorthWest)?
+}
+
+test "blend and dissolve modes" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let blend = compose_one(base, src, .Blend)?
+    assert blend.pixels[0] == 255 && blend.pixels[1] == 228 && blend.pixels[2] == 242 && blend.pixels[3] == 255
+    let dissolve = compose_one(base, src, .Dissolve)?
+    assert dissolve.pixels[0] == 200 && dissolve.pixels[1] == 100 && dissolve.pixels[2] == 50 && dissolve.pixels[3] == 255
+}
+
+test "divide and modulus modes" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let divide = compose_one(base, src, .Divide)?
+    assert divide.pixels[0] == 81 && divide.pixels[1] == 255 && divide.pixels[2] == 255
+    let modulus = compose_one(base, src, .Modulus)?
+    assert modulus.pixels[0] == 9 && modulus.pixels[1] == 228 && modulus.pixels[2] == 242
+}
+
+test "threshold mode keeps the canvas with default arguments" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let out = compose_one(base, src, .Threshold)?
+    assert out.pixels[0] == 64 && out.pixels[1] == 128 && out.pixels[2] == 192 && out.pixels[3] == 255
+}
+
+test "xor mode" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let out = compose_one(base, src, .Xor)?
+    assert out.pixels[0] == 0 && out.pixels[1] == 0 && out.pixels[2] == 0 && out.pixels[3] == 255
+    let a = Rgba { r: 0, g: 0, b: 255, a: 128 }
+    let b = Rgba { r: 255, g: 0, b: 0, a: 128 }
+    let semi = compose_one(a, b, .Xor)?
+    assert semi.pixels[0] == 127 && semi.pixels[1] == 0 && semi.pixels[2] == 127 && semi.pixels[3] == 127
+}
+
+test "linear dodge and linear burn" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let dodge = compose_one(base, src, .LinearDodge)?
+    assert dodge.pixels[0] == 255 && dodge.pixels[1] == 228 && dodge.pixels[2] == 242
+    let burn = compose_one(base, src, .LinearBurn)?
+    assert burn.pixels[0] == 9 && burn.pixels[1] == 0 && burn.pixels[2] == 0
+}
+
+test "color dodge and color burn" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let dodge = compose_one(base, src, .ColorDodge)?
+    assert dodge.pixels[0] == 255 && dodge.pixels[1] == 210 && dodge.pixels[2] == 238
+    let burn = compose_one(base, src, .ColorBurn)?
+    assert burn.pixels[0] == 11 && burn.pixels[1] == 0 && burn.pixels[2] == 0
+}
+
+test "hard light and soft light" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let hard = compose_one(base, src, .HardLight)?
+    assert hard.pixels[0] == 172 && hard.pixels[1] == 100 && hard.pixels[2] == 75
+    let soft = compose_one(base, src, .SoftLight)?
+    assert soft.pixels[0] == 100 && soft.pixels[1] == 114 && soft.pixels[2] == 163
+}
+
+test "exclusion mode" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let out = compose_one(base, src, .Exclusion)?
+    assert out.pixels[0] == 163 && out.pixels[1] == 127 && out.pixels[2] == 166
+}
+
+test "bump mode scales the canvas by source intensity" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let out = compose_one(base, src, .Bump)?
+    assert out.pixels[0] == 29 && out.pixels[1] == 59 && out.pixels[2] == 88 && out.pixels[3] == 255
+    let none = compose_one(base, Rgba { r: 200, g: 100, b: 50, a: 0 }, .Bump)?
+    assert none.pixels[0] == 64 && none.pixels[1] == 128 && none.pixels[2] == 192
+}
+
+test "hue saturate luminize modes" {
+    let base = Rgba { r: 64, g: 128, b: 192, a: 255 }
+    let src = Rgba { r: 200, g: 100, b: 50, a: 255 }
+    let hue = compose_one(base, src, .Hue)?
+    assert hue.pixels[0] == 192 && hue.pixels[1] == 106 && hue.pixels[2] == 64
+    let sat = compose_one(base, src, .Saturate)?
+    assert sat.pixels[0] == 48 && sat.pixels[1] == 120 && sat.pixels[2] == 192
+    let lum = compose_one(base, src, .Luminize)?
+    assert lum.pixels[0] == 66 && lum.pixels[1] == 133 && lum.pixels[2] == 200
+}
+
+test "new modes with translucent pixels" {
+    let base = Rgba { r: 0, g: 0, b: 255, a: 128 }
+    let src = Rgba { r: 255, g: 0, b: 0, a: 128 }
+    let blend = compose_one(base, src, .Blend)?
+    assert blend.pixels[0] == 128 && blend.pixels[2] == 128 && blend.pixels[3] == 255
+    let dissolve = compose_one(base, src, .Dissolve)?
+    assert dissolve.pixels[0] == 170 && dissolve.pixels[2] == 84 && dissolve.pixels[3] == 191
+    let divide = compose_one(base, src, .Divide)?
+    assert divide.pixels[0] == 84 && divide.pixels[2] == 170 && divide.pixels[3] == 191
+    let dodge = compose_one(base, src, .ColorDodge)?
+    assert dodge.pixels[0] == 170 && dodge.pixels[2] == 170 && dodge.pixels[3] == 191
+    let burn = compose_one(base, src, .ColorBurn)?
+    assert burn.pixels[0] == 84 && burn.pixels[2] == 84 && burn.pixels[3] == 191
+    let hard = compose_one(base, src, .HardLight)?
+    assert hard.pixels[0] == 170 && hard.pixels[2] == 84 && hard.pixels[3] == 191
+    let soft = compose_one(base, src, .SoftLight)?
+    assert soft.pixels[0] == 84 && soft.pixels[2] == 170 && soft.pixels[3] == 191
+    let bump = compose_one(base, src, .Bump)?
+    assert bump.pixels[2] == 54 && bump.pixels[3] == 27
+}
+
+test "parse_compose accepts new names and aliases" {
+    assert parse_compose("Blend")? == .Blend
+    assert parse_compose("dissolve")? == .Dissolve
+    assert parse_compose("Bumpmap")? == .Bump
+    assert parse_compose("bump")? == .Bump
+    assert parse_compose("divide")? == .Divide
+    assert parse_compose("ModulusAdd")? == .Modulus
+    assert parse_compose("modulus")? == .Modulus
+    assert parse_compose("threshold")? == .Threshold
+    assert parse_compose("xor")? == .Xor
+    assert parse_compose("LinearDodge")? == .LinearDodge
+    assert parse_compose("linear_dodge")? == .LinearDodge
+    assert parse_compose("LinearBurn")? == .LinearBurn
+    assert parse_compose("ColorDodge")? == .ColorDodge
+    assert parse_compose("color_burn")? == .ColorBurn
+    assert parse_compose("HardLight")? == .HardLight
+    assert parse_compose("soft_light")? == .SoftLight
+    assert parse_compose("exclusion")? == .Exclusion
+    assert parse_compose("saturate")? == .Saturate
+    assert parse_compose("saturation")? == .Saturate
+    assert parse_compose("hue")? == .Hue
+    assert parse_compose("luminize")? == .Luminize
+    assert parse_compose("plus")? == .Add
+    assert parse_compose("SrCOver")? == .Over
+}
+

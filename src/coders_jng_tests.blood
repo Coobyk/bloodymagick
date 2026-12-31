@@ -1,0 +1,146 @@
+namespace app
+
+fn jng_test_jhdr(
+    w: u32,
+    h: u32,
+    color_type: u8,
+    alpha_depth: u8,
+    alpha_comp: u8,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push_byte(color_type)
+    out.push_byte(8)
+    out.push_byte(8)
+    out.push_byte(0)
+    out.push_byte(alpha_depth)
+    out.push_byte(alpha_comp)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+fn jng_test_chunk(mut out: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    out.push_u32_be(0)
+}
+
+fn jng_test_start() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes([0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    out
+}
+
+fn jng_test_color_image(w: u32, h: u32) -> image.Image {
+    let img = blank_image(w, h, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let x: u32 = 0
+    while x < w {
+        set_px(mut dst, x, 0, w, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        if h > 1 { set_px(mut dst, x, 1, w, Rgba { r: 0, g: 0, b: 255, a: 255 }) }
+        x += 1
+    }
+    img
+}
+
+test "jng decodes jpeg color without alpha" {
+    let img = jng_test_color_image(4, 2)
+    let jpeg = image.jpeg_encode(img, 95)?
+    let file = jng_test_start()
+    jng_test_chunk(mut file, [74u8, 72, 68, 82], jng_test_jhdr(4, 2, 8, 0, 0))
+    jng_test_chunk(mut file, [74u8, 68, 65, 84], jpeg)
+    jng_test_chunk(mut file, [73u8, 69, 78, 68], [0u8])
+    let decoded = decode_jng(file.into_vec())?
+    assert decoded.w == 4 && decoded.h == 2
+    let top = px(decoded, 0, 0)
+    assert top.r > 180 && top.g < 70 && top.b < 70 && top.a == 255
+    let bottom = px(decoded, 3, 1)
+    assert bottom.r < 70 && bottom.b > 180
+}
+
+test "jng decodes idat alpha scanlines" {
+    let img = jng_test_color_image(4, 2)
+    let jpeg = image.jpeg_encode(img, 95)?
+    let raw = std.bytes.Bytes.with_capacity(16)
+    raw.push_byte(0)
+    raw.push_byte(0)
+    raw.push_byte(64)
+    raw.push_byte(128)
+    raw.push_byte(255)
+    raw.push_byte(0)
+    raw.push_byte(255)
+    raw.push_byte(128)
+    raw.push_byte(64)
+    raw.push_byte(0)
+    let packed = std.compress.deflate.deflate_zlib(raw.into_vec())
+    let file = jng_test_start()
+    jng_test_chunk(mut file, [74u8, 72, 68, 82], jng_test_jhdr(4, 2, 8, 8, 0))
+    jng_test_chunk(mut file, [74u8, 68, 65, 84], jpeg)
+    jng_test_chunk(mut file, [73u8, 68, 65, 84], packed)
+    jng_test_chunk(mut file, [73u8, 69, 78, 68], [0u8])
+    let decoded = decode_jng(file.into_vec())?
+    assert decoded.w == 4 && decoded.h == 2
+    assert px(decoded, 0, 0).a == 0
+    assert px(decoded, 1, 0).a == 64
+    assert px(decoded, 2, 0).a == 128
+    assert px(decoded, 3, 0).a == 255
+    assert px(decoded, 0, 1).a == 255
+    assert px(decoded, 1, 1).a == 128
+    assert px(decoded, 2, 1).a == 64
+    assert px(decoded, 3, 1).a == 0
+    let top = px(decoded, 0, 0)
+    assert top.r > 180 && top.g < 70
+}
+
+test "jng decodes idat 16 bit alpha" {
+    let img = jng_test_color_image(2, 1)
+    let jpeg = image.jpeg_encode(img, 95)?
+    let raw = [0u8, 0x00, 0x00, 0xFF, 0x00]
+    let packed = std.compress.deflate.deflate_zlib(raw)
+    let file = jng_test_start()
+    jng_test_chunk(mut file, [74u8, 72, 68, 82], jng_test_jhdr(2, 1, 8, 16, 0))
+    jng_test_chunk(mut file, [74u8, 68, 65, 84], jpeg)
+    jng_test_chunk(mut file, [73u8, 68, 65, 84], packed)
+    jng_test_chunk(mut file, [73u8, 69, 78, 68], [0u8])
+    let decoded = decode_jng(file.into_vec())?
+    assert px(decoded, 0, 0).a == 0
+    assert px(decoded, 1, 0).a == 255
+}
+
+test "jng decodes jdaa jpeg alpha" {
+    let color = jng_test_color_image(4, 2)
+    let jpeg = image.jpeg_encode(color, 95)?
+    let alpha_img = blank_image(4, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = alpha_img.pixels.slice_mut(0, alpha_img.pixels.len())
+    let x: u32 = 0
+    while x < 4 {
+        let v: u8 = if x < 2 { 0 } else { 255 }
+        set_px(mut dst, x, 0, 4, Rgba { r: v, g: v, b: v, a: 255 })
+        set_px(mut dst, x, 1, 4, Rgba { r: v, g: v, b: v, a: 255 })
+        x += 1
+    }
+    let alpha_jpeg = image.jpeg_encode(alpha_img, 95)?
+    let file = jng_test_start()
+    jng_test_chunk(mut file, [74u8, 72, 68, 82], jng_test_jhdr(4, 2, 8, 8, 8))
+    jng_test_chunk(mut file, [74u8, 68, 65, 84], jpeg)
+    jng_test_chunk(mut file, [74u8, 68, 65, 65], alpha_jpeg)
+    jng_test_chunk(mut file, [73u8, 69, 78, 68], [0u8])
+    let decoded = decode_jng(file.into_vec())?
+    assert decoded.w == 4 && decoded.h == 2
+    assert px(decoded, 0, 0).a < 70
+    assert px(decoded, 3, 0).a > 180
+    assert px(decoded, 0, 1).a < 70
+    assert px(decoded, 3, 1).a > 180
+}
+
+test "jng rejects bad signature and missing jhdr" {
+    let r1: Result<image.Image, Error> = try { .Ok(decode_jng(std.bytes.of_str("not a jng"))?) } catch { e => .Err(e) }
+    assert r1 is .Err(_)
+    let file = jng_test_start()
+    jng_test_chunk(mut file, [73u8, 69, 78, 68], [0u8])
+    let r2: Result<image.Image, Error> = try { .Ok(decode_jng(file.into_vec())?) } catch { e => .Err(e) }
+    assert r2 is .Err(_)
+}

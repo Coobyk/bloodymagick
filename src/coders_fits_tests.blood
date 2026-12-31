@@ -1,0 +1,125 @@
+namespace app
+
+fn fits_test_card(mut out: std.bytes.Bytes, card: str) {
+    out.push_str(card)
+    let pad = 80 - card.len()
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte(' ')
+        i += 1
+    }
+}
+
+fn fits_test_begin() -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(2880 + 2880)
+}
+
+test "fits encode writes grayscale and round trips" {
+    let img = blank_image(3, 2, Rgba { r: 10, g: 10, b: 10, a: 255 })
+    let pixels = img.pixels.slice_mut(0, 24)
+    set_px(mut pixels, 1, 0, 3, Rgba { r: 50, g: 50, b: 50, a: 255 })
+    set_px(mut pixels, 2, 1, 3, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let bytes = encode_fits(img)?
+    assert bytes.len() % 2880 == 0
+    assert bytes[0] == 'S' && bytes[1] == 'I' && bytes[2] == 'M' && bytes[3] == 'P'
+    assert bytes[4] == 'L' && bytes[5] == 'E'
+    let back = decode_fits(bytes)?
+    assert back.w == 3 && back.h == 2
+    assert px(back, 0, 0).r == 10
+    assert px(back, 1, 0).r == 50
+    assert px(back, 2, 1).r == 200
+    assert px(back, 0, 0).a == 255
+}
+
+test "fits encode writes three-plane rgb and round trips" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let pixels = img.pixels.slice_mut(0, 8)
+    set_px(mut pixels, 0, 0, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut pixels, 1, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    let bytes = encode_fits(img)?
+    assert bytes.len() % 2880 == 0
+    let back = decode_fits(bytes)?
+    assert back.w == 2 && back.h == 1
+    let p0 = px(back, 0, 0)
+    assert p0.r == 10 && p0.g == 20 && p0.b == 30 && p0.a == 255
+    let p1 = px(back, 1, 0)
+    assert p1.r == 200 && p1.g == 100 && p1.b == 50 && p1.a == 255
+}
+
+test "fits decodes 16-bit big endian with bzero" {
+    let out = fits_test_begin()
+    fits_test_card(mut out, "SIMPLE  =                    T")
+    fits_test_card(mut out, "BITPIX  =                   16")
+    fits_test_card(mut out, "NAXIS   =                    2")
+    fits_test_card(mut out, "NAXIS1  =                    3")
+    fits_test_card(mut out, "NAXIS2  =                    1")
+    fits_test_card(mut out, "BZERO   =                32768")
+    fits_test_card(mut out, "BSCALE  =                    1")
+    fits_test_card(mut out, "END")
+    while out.len() % 2880 != 0 { out.push_byte(' ') }
+    out.push_u16_be(0x8000)
+    out.push_u16_be(0x0000)
+    out.push_u16_be(0x7FFF)
+    while out.len() % 2880 != 0 { out.push_byte(0) }
+    let back = decode_fits(out.into_vec())?
+    assert back.w == 3 && back.h == 1
+    assert px(back, 0, 0).r == 0
+    assert px(back, 1, 0).r == 128
+    assert px(back, 2, 0).r == 255
+}
+
+test "fits decodes float32 data" {
+    let out = fits_test_begin()
+    fits_test_card(mut out, "SIMPLE  =                    T")
+    fits_test_card(mut out, "BITPIX  =                  -32")
+    fits_test_card(mut out, "NAXIS   =                    2")
+    fits_test_card(mut out, "NAXIS1  =                    2")
+    fits_test_card(mut out, "NAXIS2  =                    1")
+    fits_test_card(mut out, "END")
+    while out.len() % 2880 != 0 { out.push_byte(' ') }
+    out.push_u32_be(0x0000_0000)
+    out.push_u32_be(0x3F80_0000)
+    while out.len() % 2880 != 0 { out.push_byte(0) }
+    let back = decode_fits(out.into_vec())?
+    assert back.w == 2 && back.h == 1
+    assert px(back, 0, 0).r == 0
+    assert px(back, 1, 0).r == 255
+}
+
+test "fits decodes 3-plane rgb bytes" {
+    let out = fits_test_begin()
+    fits_test_card(mut out, "SIMPLE  =                    T")
+    fits_test_card(mut out, "BITPIX  =                    8")
+    fits_test_card(mut out, "NAXIS   =                    3")
+    fits_test_card(mut out, "NAXIS1  =                    2")
+    fits_test_card(mut out, "NAXIS2  =                    1")
+    fits_test_card(mut out, "NAXIS3  =                    3")
+    fits_test_card(mut out, "END")
+    while out.len() % 2880 != 0 { out.push_byte(' ') }
+    out.push_byte(11)
+    out.push_byte(22)
+    out.push_byte(33)
+    out.push_byte(44)
+    out.push_byte(55)
+    out.push_byte(66)
+    while out.len() % 2880 != 0 { out.push_byte(0) }
+    let back = decode_fits(out.into_vec())?
+    let p0 = px(back, 0, 0)
+    assert p0.r == 11 && p0.g == 33 && p0.b == 55
+    let p1 = px(back, 1, 0)
+    assert p1.r == 22 && p1.g == 44 && p1.b == 66
+}
+
+test "fits rejects missing simple" {
+    let out = fits_test_begin()
+    fits_test_card(mut out, "BITPIX  =                    8")
+    fits_test_card(mut out, "NAXIS   =                    2")
+    fits_test_card(mut out, "NAXIS1  =                    1")
+    fits_test_card(mut out, "NAXIS2  =                    1")
+    fits_test_card(mut out, "END")
+    while out.len() % 2880 != 0 { out.push_byte(' ') }
+    out.push_byte(0)
+    while out.len() % 2880 != 0 { out.push_byte(0) }
+    let r: Result<image.Image, Error> = try { .Ok(decode_fits(out.into_vec())?) } catch { err => .Err(err) }
+    assert r is .Err
+}

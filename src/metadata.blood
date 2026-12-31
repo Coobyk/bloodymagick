@@ -1,0 +1,698 @@
+namespace app
+
+pub struct IccInfo {
+    pub color_space: str
+    pub pcs: str
+    pub description: str
+}
+
+struct IccChunk {
+    seq: u8
+    total: u8
+    data: Vec<u8>
+}
+
+priv fn u16_be(data: [u8], at: u64) -> u16 {
+    if at + 2 > data.len() { return 0 }
+    (data[at].to_u16() << 8) | data[at + 1].to_u16()
+}
+
+priv fn u16_le(data: [u8], at: u64) -> u16 {
+    if at + 2 > data.len() { return 0 }
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn u32_be(data: [u8], at: u64) -> u32 {
+    if at + 4 > data.len() { return 0 }
+    (data[at].to_u32() << 24) |
+        (data[at + 1].to_u32() << 16) |
+        (data[at + 2].to_u32() << 8) |
+        data[at + 3].to_u32()
+}
+
+priv fn u32_le(data: [u8], at: u64) -> u32 {
+    if at + 4 > data.len() { return 0 }
+    data[at].to_u32() |
+        (data[at + 1].to_u32() << 8) |
+        (data[at + 2].to_u32() << 16) |
+        (data[at + 3].to_u32() << 24)
+}
+
+priv fn ascii_at(data: [u8], at: u64, tag: str) -> bool {
+    let n = tag.len()
+    if at + n > data.len() { return false }
+    let i: u64 = 0
+    while i < n {
+        if data[at + i] != tag.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tiff_orientation(tiff: [u8]) -> Option<u8> {
+    if tiff.len() < 8 { return .None }
+    let little = if tiff[0] == 0x49 && tiff[1] == 0x49 {
+        true
+    } else if tiff[0] == 0x4D && tiff[1] == 0x4D {
+        false
+    } else {
+        return .None
+    }
+    let magic = if little { u16_le(tiff, 2) } else { u16_be(tiff, 2) }
+    if magic != 42 { return .None }
+    let ifd = if little { u32_le(tiff, 4).to_u64() } else { u32_be(tiff, 4).to_u64() }
+    if ifd + 2 > tiff.len() { return .None }
+    let count = if little { u16_le(tiff, ifd).to_u64() } else { u16_be(tiff, ifd).to_u64() }
+    let at: u64 = ifd + 2
+    let i: u64 = 0
+    while i < count {
+        if at + 12 > tiff.len() { return .None }
+        let tag = if little { u16_le(tiff, at) } else { u16_be(tiff, at) }
+        if tag == 0x0112 {
+            let kind = if little { u16_le(tiff, at + 2) } else { u16_be(tiff, at + 2) }
+            let raw: u32 = if kind == 3 {
+                if little { u16_le(tiff, at + 8).to_u32() } else { u16_be(tiff, at + 8).to_u32() }
+            } else if kind == 4 {
+                if little { u32_le(tiff, at + 8) } else { u32_be(tiff, at + 8) }
+            } else {
+                return .None
+            }
+            if raw >= 1 && raw <= 8 { return .Some(raw.to_u8()) }
+            return .None
+        }
+        at += 12
+        i += 1
+    }
+    .None
+}
+
+priv fn jpeg_metadata_segment(data: [u8], marker: u8, payload: u64, end: u64) -> bool {
+    if marker == 0xE1 {
+        return end - payload >= 6 && ascii_at(data, payload, "Exif") &&
+            data[payload + 4] == 0 && data[payload + 5] == 0
+    }
+    if marker == 0xE2 {
+        return end - payload >= 14 && ascii_at(data, payload, "ICC_PROFILE") &&
+            data[payload + 11] == 0
+    }
+    if marker == 0xED { return true }
+    if marker == 0xFE { return true }
+    false
+}
+
+pub fn jpeg_has_metadata(data: [u8]) -> bool {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { return false }
+    let at: u64 = 2
+    while at + 1 < data.len() {
+        if data[at] != 0xFF { return false }
+        let mk: u64 = at + 1
+        while mk < data.len() && data[mk] == 0xFF { mk += 1 }
+        if mk >= data.len() { return false }
+        let marker = data[mk]
+        if marker == 0xD9 || marker == 0xDA { return false }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+            at = mk + 1
+            continue
+        }
+        if mk + 3 > data.len() { return false }
+        let len = u16_be(data, mk + 1).to_u64()
+        if len < 2 { return false }
+        let payload = mk + 3
+        let end = mk + 1 + len
+        if end > data.len() { return false }
+        if jpeg_metadata_segment(data, marker, payload, end) { return true }
+        at = end
+    }
+    false
+}
+
+pub fn insert_jpeg_metadata(encoded: Vec<u8>, original: [u8]) -> Vec<u8> {
+    if encoded.len() < 2 || encoded[0] != 0xFF || encoded[1] != 0xD8 { return encoded.clone() }
+    if jpeg_has_metadata(encoded) { return encoded.clone() }
+    let metas = std.bytes.Bytes.with_capacity(256)
+    if original.len() >= 4 && original[0] == 0xFF && original[1] == 0xD8 {
+        let at: u64 = 2
+        while at + 1 < original.len() {
+            if original[at] != 0xFF { break }
+            let mk: u64 = at + 1
+            while mk < original.len() && original[mk] == 0xFF { mk += 1 }
+            if mk >= original.len() { break }
+            let marker = original[mk]
+            if marker == 0xD9 || marker == 0xDA { break }
+            if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+                at = mk + 1
+                continue
+            }
+            if mk + 3 > original.len() { break }
+            let len = u16_be(original, mk + 1).to_u64()
+            if len < 2 || len > 65535 { break }
+            let payload = mk + 3
+            let end = mk + 1 + len
+            if end > original.len() { break }
+            if jpeg_metadata_segment(original, marker, payload, end) {
+                metas.push_bytes(original[at .. end])
+            }
+            at = end
+        }
+    }
+    if metas.len() == 0 { return encoded.clone() }
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + metas.len())
+    out.push_byte(0xFF)
+    out.push_byte(0xD8)
+    out.push_bytes(metas.view_of())
+    out.push_bytes(encoded[2 ..])
+    out.into_vec()
+}
+
+fn png_chunk_crc(kind: [u8], data: [u8]) -> u32 {
+    let table: [u32; 256] = [0u32; 256]
+    let n: u32 = 0
+    while n < 256 {
+        let c: u32 = n
+        let k: u32 = 0
+        while k < 8 {
+            if (c & 1) != 0 { c = 0xEDB8_8320 ^ (c >> 1) } else { c = c >> 1 }
+            k += 1
+        }
+        table[n.to_u64()] = c
+        n += 1
+    }
+    let crc: u32 = 0xFFFF_FFFF
+    for b in kind { crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8) }
+    for b in data { crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8) }
+    crc ^ 0xFFFF_FFFF
+}
+
+priv fn is_png(data: [u8]) -> bool {
+    data.len() >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E &&
+        data[3] == 0x47 && data[4] == 0x0D && data[5] == 0x0A &&
+        data[6] == 0x1A && data[7] == 0x0A
+}
+
+pub fn png_has_metadata(data: [u8]) -> bool {
+    if !is_png(data) { return false }
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = u32_be(data, at).to_u64()
+        let kind = at + 4
+        let end = at + 8 + len
+        if end + 4 > data.len() { return false }
+        if png_metadata_chunk(data, kind) { return true }
+        if ascii_at(data, kind, "IEND") { return false }
+        at = end + 4
+    }
+    false
+}
+
+pub fn insert_png_metadata(encoded: Vec<u8>, original: [u8]) -> Vec<u8> {
+    if !is_png(encoded) || !is_png(original) { return encoded.clone() }
+    if png_has_metadata(encoded) { return encoded.clone() }
+    let metas = std.bytes.Bytes.with_capacity(256)
+    let at: u64 = 8
+    while at + 12 <= original.len() {
+        let len = u32_be(original, at).to_u64()
+        let kind = at + 4
+        let end = at + 8 + len
+        if end + 4 > original.len() { break }
+        if png_metadata_chunk(original, kind) {
+            let payload = original[at + 8 .. end]
+            metas.push_u32_be(len.to_u32())
+            metas.push_bytes(original[kind .. kind + 4])
+            metas.push_bytes(payload)
+            metas.push_u32_be(png_chunk_crc(original[kind .. kind + 4], payload))
+        }
+        if ascii_at(original, kind, "IEND") { break }
+        at = end + 4
+    }
+    if metas.len() == 0 { return encoded.clone() }
+    if encoded.len() < 33 || !ascii_at(encoded, 12, "IHDR") { return encoded.clone() }
+    let ihdr_len = u32_be(encoded, 8).to_u64()
+    if ihdr_len == 0 { return encoded.clone() }
+    let ihdr_end = 8 + 8 + ihdr_len + 4
+    if ihdr_end > encoded.len() { return encoded.clone() }
+    let out = std.bytes.Bytes.with_capacity(encoded.len() + metas.len())
+    out.push_bytes(encoded[0 .. ihdr_end])
+    out.push_bytes(metas.view_of())
+    out.push_bytes(encoded[ihdr_end ..])
+    out.into_vec()
+}
+
+priv fn jpeg_orientation(data: [u8]) -> Option<u8> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { return .None }
+    let at: u64 = 2
+    while at + 1 < data.len() {
+        if data[at] != 0xFF { return .None }
+        let mk: u64 = at + 1
+        while mk < data.len() && data[mk] == 0xFF { mk += 1 }
+        if mk >= data.len() { return .None }
+        let marker = data[mk]
+        if marker == 0xD9 || marker == 0xDA { return .None }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+            at = mk + 1
+            continue
+        }
+        if mk + 3 > data.len() { return .None }
+        let len = u16_be(data, mk + 1).to_u64()
+        if len < 2 { return .None }
+        let payload = mk + 3
+        let end = mk + 1 + len
+        if end > data.len() { return .None }
+        if marker == 0xE1 && end - payload >= 6 && ascii_at(data, payload, "Exif") &&
+            data[payload + 4] == 0 && data[payload + 5] == 0 {
+            return tiff_orientation(data[payload + 6 .. end])
+        }
+        at = end
+    }
+    .None
+}
+
+priv fn png_orientation(data: [u8]) -> Option<u8> {
+    if data.len() < 8 || data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4E || data[3] != 0x47 {
+        return .None
+    }
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = u32_be(data, at).to_u64()
+        let kind = at + 4
+        let payload = at + 8
+        let end = payload + len
+        if end + 4 > data.len() { return .None }
+        if ascii_at(data, kind, "eXIf") {
+            if end - payload >= 6 && ascii_at(data, payload, "Exif") &&
+                data[payload + 4] == 0 && data[payload + 5] == 0 {
+                return tiff_orientation(data[payload + 6 .. end])
+            }
+            return tiff_orientation(data[payload .. end])
+        }
+        if ascii_at(data, kind, "IEND") { return .None }
+        at = end + 4
+    }
+    .None
+}
+
+pub fn image_orientation(data: [u8]) -> Option<u8> {
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 { return jpeg_orientation(data) }
+    if data.len() >= 8 && data[0] == 0x89 && data[1] == 0x50 { return png_orientation(data) }
+    .None
+}
+
+priv fn orient_transpose(img: view image.Image) -> image.Image {
+    let nw = img.h
+    let nh = img.w
+    let count = nw.to_u64() * nh.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let ny: u32 = 0
+    while ny < nh {
+        let nx: u32 = 0
+        while nx < nw {
+            set_px(mut dst, nx, ny, nw, px(img, ny, nx))
+            nx += 1
+        }
+        ny += 1
+    }
+    image.Image { w: nw, h: nh, pixels: move pixels }
+}
+
+priv fn orient_transverse(img: view image.Image) -> image.Image {
+    let nw = img.h
+    let nh = img.w
+    let count = nw.to_u64() * nh.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let ny: u32 = 0
+    while ny < nh {
+        let nx: u32 = 0
+        while nx < nw {
+            set_px(mut dst, nx, ny, nw, px(img, nh - 1 - ny, nw - 1 - nx))
+            nx += 1
+        }
+        ny += 1
+    }
+    image.Image { w: nw, h: nh, pixels: move pixels }
+}
+
+pub fn auto_orient(img: image.Image, orientation: u8) -> image.Image {
+    match orientation {
+        2 => apply_flop(img),
+        3 => apply_flip(apply_flop(img)),
+        4 => apply_flip(img),
+        5 => orient_transpose(img),
+        6 => apply_flop(orient_transpose(img)),
+        7 => orient_transverse(img),
+        8 => orient_transpose(apply_flop(img)),
+        _ => image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() },
+    }
+}
+
+priv fn strip_jpeg_metadata(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    if data.len() < 2 || data[0] != 0xFF || data[1] != 0xD8 {
+        out.push_bytes(data)
+        return out.into_vec()
+    }
+    out.push_byte(0xFF)
+    out.push_byte(0xD8)
+    let at: u64 = 2
+    while at < data.len() {
+        if data[at] != 0xFF {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        let mk: u64 = at + 1
+        while mk < data.len() && data[mk] == 0xFF { mk += 1 }
+        if mk >= data.len() {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        let marker = data[mk]
+        if marker == 0x00 {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        if marker == 0x01 || marker == 0xD8 || marker == 0xD9 || (marker >= 0xD0 && marker <= 0xD7) {
+            out.push_bytes(data[at..mk + 1])
+            at = mk + 1
+            if marker == 0xD9 { return out.into_vec() }
+            continue
+        }
+        if mk + 3 > data.len() {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        let len = u16_be(data, mk + 1).to_u64()
+        if len < 2 {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        let end = mk + 1 + len
+        if end > data.len() {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        if marker == 0xDA {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        let drop = marker == 0xE1 || marker == 0xE2 || marker == 0xED || marker == 0xFE
+        if !drop { out.push_bytes(data[at..end]) }
+        at = end
+    }
+    out.into_vec()
+}
+
+priv fn png_metadata_chunk(data: [u8], kind: u64) -> bool {
+    ascii_at(data, kind, "eXIf") || ascii_at(data, kind, "iCCP") ||
+        ascii_at(data, kind, "tEXt") || ascii_at(data, kind, "zTXt") ||
+        ascii_at(data, kind, "iTXt") || ascii_at(data, kind, "tIME") ||
+        ascii_at(data, kind, "pHYs")
+}
+
+priv fn strip_png_metadata(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    if data.len() < 8 || data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4E ||
+        data[3] != 0x47 || data[4] != 0x0D || data[5] != 0x0A ||
+        data[6] != 0x1A || data[7] != 0x0A {
+        out.push_bytes(data)
+        return out.into_vec()
+    }
+    out.push_bytes(data[0..8])
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = u32_be(data, at).to_u64()
+        let kind = at + 4
+        let end = at + 8 + len
+        if end + 4 > data.len() {
+            out.push_bytes(data[at..])
+            return out.into_vec()
+        }
+        let drop = png_metadata_chunk(data, kind)
+        if !drop { out.push_bytes(data[at..end + 4]) }
+        let is_end = ascii_at(data, kind, "IEND")
+        at = end + 4
+        if is_end { break }
+    }
+    if at < data.len() { out.push_bytes(data[at..]) }
+    out.into_vec()
+}
+
+priv fn strip_metadata(data: [u8]) -> Vec<u8> {
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 { return strip_jpeg_metadata(data) }
+    if data.len() >= 8 && data[0] == 0x89 && data[1] == 0x50 { return strip_png_metadata(data) }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn icc_color_space(sig: [u8]) -> str {
+    if ascii_at(sig, 0, "RGB ") { return "RGB" }
+    if ascii_at(sig, 0, "GRAY") { return "GRAY" }
+    if ascii_at(sig, 0, "CMYK") { return "CMYK" }
+    if ascii_at(sig, 0, "XYZ ") { return "XYZ" }
+    if ascii_at(sig, 0, "Lab ") { return "Lab" }
+    if ascii_at(sig, 0, "YCbr") { return "YCbCr" }
+    if ascii_at(sig, 0, "Luv ") { return "Luv" }
+    if ascii_at(sig, 0, "Yxy ") { return "Yxy" }
+    if ascii_at(sig, 0, "HSV ") { return "HSV" }
+    if ascii_at(sig, 0, "HLS ") { return "HLS" }
+    if ascii_at(sig, 0, "CMY ") { return "CMY" }
+    std.text.from_utf8_lossy(sig[0..4])
+}
+
+priv fn icc_pcs(sig: [u8]) -> str {
+    if ascii_at(sig, 0, "XYZ ") { return "XYZ" }
+    if ascii_at(sig, 0, "Lab ") { return "Lab" }
+    std.text.from_utf8_lossy(sig[0..4])
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn utf16be_to_str(data: [u8], start: u64, len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i + 2 <= len && start + i + 2 <= data.len() {
+        let cp = (data[start + i].to_u32() << 8) | data[start + i + 1].to_u32()
+        if cp >= 0xD800 && cp <= 0xDBFF && i + 4 <= len && start + i + 4 <= data.len() {
+            let lo = (data[start + i + 2].to_u32() << 8) | data[start + i + 3].to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                let full = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                push_utf8(mut out, full)
+                i += 4
+                continue
+            }
+        }
+        push_utf8(mut out, cp)
+        i += 2
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+priv fn icc_desc_data(profile: [u8], at: u64, size: u64) -> str {
+    if at + 12 > profile.len() { return "" }
+    let end = std.num.min(profile.len(), at + size)
+    if end <= at + 12 { return "" }
+    if ascii_at(profile, at, "desc") {
+        let count = u32_be(profile, at + 8).to_u64()
+        let start = at + 12
+        let avail = end - start
+        let n = std.num.min(count, avail)
+        if n == 0 { return "" }
+        let text_len: u64 = n
+        let i: u64 = 0
+        while i < n {
+            if profile[start + i] == 0 {
+                text_len = i
+                break
+            }
+            i += 1
+        }
+        return std.text.from_utf8_lossy(profile[start .. start + text_len])
+    }
+    if ascii_at(profile, at, "mluc") {
+        if at + 28 > end { return "" }
+        let records = u32_be(profile, at + 8).to_u64()
+        if records == 0 { return "" }
+        let rec = at + 16
+        let str_len = u32_be(profile, rec + 4).to_u64()
+        let str_off = u32_be(profile, rec + 8).to_u64()
+        let start = at + str_off
+        if start + str_len > profile.len() { return "" }
+        return utf16be_to_str(profile, start, str_len)
+    }
+    ""
+}
+
+priv fn icc_description(profile: [u8]) -> str {
+    if profile.len() < 132 { return "" }
+    let count = u32_be(profile, 128).to_u64()
+    let at: u64 = 132
+    let i: u64 = 0
+    while i < count {
+        if at + 12 > profile.len() { return "" }
+        if ascii_at(profile, at, "desc") {
+            let off = u32_be(profile, at + 4).to_u64()
+            let size = u32_be(profile, at + 8).to_u64()
+            return icc_desc_data(profile, off, size)
+        }
+        at += 12
+        i += 1
+    }
+    ""
+}
+
+priv fn parse_icc(profile: [u8]) -> Option<IccInfo> {
+    if profile.len() < 132 { return .None }
+    .Some(IccInfo {
+        color_space: icc_color_space(profile[16..20]),
+        pcs: icc_pcs(profile[20..24]),
+        description: icc_description(profile),
+    })
+}
+
+priv fn jpeg_icc_profile(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { return .None }
+    let chunks: Vec<IccChunk> = []
+    let total: u64 = 0
+    let at: u64 = 2
+    while at + 1 < data.len() {
+        if data[at] != 0xFF { break }
+        let mk: u64 = at + 1
+        while mk < data.len() && data[mk] == 0xFF { mk += 1 }
+        if mk >= data.len() { break }
+        let marker = data[mk]
+        if marker == 0xD9 || marker == 0xDA { break }
+        if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+            at = mk + 1
+            continue
+        }
+        if mk + 3 > data.len() { break }
+        let len = u16_be(data, mk + 1).to_u64()
+        if len < 2 { break }
+        let payload = mk + 3
+        let end = mk + 1 + len
+        if end > data.len() { break }
+        if marker == 0xE2 && end - payload >= 14 && ascii_at(data, payload, "ICC_PROFILE") &&
+            data[payload + 11] == 0 {
+            let seq = data[payload + 12]
+            let parts = data[payload + 13]
+            if seq >= 1 && parts >= 1 && seq <= parts {
+                total = parts.to_u64()
+                let part = data[payload + 14 .. end]
+                let bytes: Vec<u8> = []
+                let j: u64 = 0
+                while j < part.len() {
+                    bytes.push(part[j])
+                    j += 1
+                }
+                chunks.push(IccChunk { seq: seq, total: parts, data: bytes })
+            }
+        }
+        at = end
+    }
+    if chunks.len() == 0 || total == 0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let want: u64 = 1
+    while want <= total {
+        let found = false
+        for chunk in chunks {
+            if chunk.seq.to_u64() == want {
+                out.push_bytes(chunk.data)
+                found = true
+            }
+        }
+        if !found { return .None }
+        want += 1
+    }
+    .Some(out.into_vec())
+}
+
+priv fn jpeg_icc_info(data: [u8]) -> Option<IccInfo> {
+    let .Some(profile) = jpeg_icc_profile(data) else { return .None }
+    parse_icc(profile)
+}
+
+priv fn png_icc_profile_name(data: [u8]) -> Option<str> {
+    if data.len() < 8 || data[0] != 0x89 || data[1] != 0x50 { return .None }
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = u32_be(data, at).to_u64()
+        let kind = at + 4
+        let payload = at + 8
+        let end = payload + len
+        if end + 4 > data.len() { return .None }
+        if ascii_at(data, kind, "iCCP") {
+            let i: u64 = 0
+            while i < len {
+                if data[payload + i] == 0 {
+                    if i == 0 { return .None }
+                    return .Some(std.text.from_utf8_lossy(data[payload .. payload + i]))
+                }
+                i += 1
+            }
+            return .None
+        }
+        if ascii_at(data, kind, "IEND") { return .None }
+        at = end + 4
+    }
+    .None
+}
+
+priv fn png_icc_profile(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 8 || data[0] != 0x89 || data[1] != 0x50 { return .None }
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let len = u32_be(data, at).to_u64()
+        let kind = at + 4
+        let payload = at + 8
+        let end = payload + len
+        if end + 4 > data.len() { return .None }
+        if ascii_at(data, kind, "iCCP") {
+            let i: u64 = 0
+            while i < len && data[payload + i] != 0 { i += 1 }
+            if i + 1 >= len { return .None }
+            if data[payload + i + 1] != 0 { return .None }
+            let compressed = data[payload + i + 2 .. end]
+            let opts = std.compress.deflate.Options.default()
+            let profile: Vec<u8> = std.compress.deflate.inflate_zlib(compressed, opts) catch {
+                std.compress.deflate.Error.Malformed |
+                    std.compress.deflate.Error.Truncated |
+                    std.compress.deflate.Error.OutputTooLarge |
+                    std.compress.deflate.Error.ChecksumMismatch |
+                    std.compress.deflate.Error.BlockLimit |
+                    std.compress.deflate.Error.UnsupportedDictionary => Vec.new(),
+            }
+            if profile.is_empty() { return .None }
+            return .Some(profile)
+        }
+        if ascii_at(data, kind, "IEND") { return .None }
+        at = end + 4
+    }
+    .None
+}
+
+priv fn png_icc_info(data: [u8]) -> Option<IccInfo> {
+    let .Some(profile) = png_icc_profile(data) else { return .None }
+    parse_icc(profile)
+}
+
+priv fn icc_info(data: [u8]) -> Option<IccInfo> {
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 { return jpeg_icc_info(data) }
+    if data.len() >= 8 && data[0] == 0x89 && data[1] == 0x50 { return png_icc_info(data) }
+    parse_icc(data)
+}

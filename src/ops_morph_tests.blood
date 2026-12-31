@@ -1,0 +1,301 @@
+namespace app
+
+fn morph_dot_image(size: u32) -> image.Image {
+    let img = blank_image(size, size, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, size.to_u64() * size.to_u64() * 4)
+    set_px(mut dst, size / 2, size / 2, size, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    img
+}
+
+fn morph_white_image(size: u32) -> image.Image {
+    blank_image(size, size, Rgba { r: 255, g: 255, b: 255, a: 255 })
+}
+
+fn morph_px(img: view image.Image, x: u32, y: u32) -> u8 {
+    img.pixels[(y.to_u64() * img.w.to_u64() + x.to_u64()) * 4]
+}
+
+test "morph dilate square vs disk" {
+    let img = morph_dot_image(5)
+    let square = apply_dilate(img, KernelShape.Square, 1, 1)?
+    assert morph_px(square, 1, 1) == 255
+    assert morph_px(square, 0, 0) == 0
+    assert morph_px(square, 2, 2) == 255
+    let disk = apply_dilate(img, KernelShape.Disk, 1, 1)?
+    assert morph_px(disk, 1, 1) == 0
+    assert morph_px(disk, 1, 2) == 255
+    assert morph_px(disk, 2, 2) == 255
+    assert morph_px(disk, 2, 3) == 255
+}
+
+test "morph erode square and disk" {
+    let img = morph_white_image(5)
+    let dst = img.pixels.slice_mut(0, 100)
+    set_px(mut dst, 2, 2, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let square = apply_erode(img, KernelShape.Square, 1, 1)?
+    assert morph_px(square, 2, 2) == 0
+    assert morph_px(square, 1, 1) == 0
+    assert morph_px(square, 2, 1) == 0
+    assert morph_px(square, 0, 0) == 255
+    let disk = apply_erode(img, KernelShape.Disk, 1, 1)?
+    assert morph_px(disk, 2, 2) == 0
+    assert morph_px(disk, 2, 1) == 0
+    assert morph_px(disk, 1, 1) == 255
+}
+
+test "morph open removes protrusion and close fills hole" {
+    let img = blank_image(6, 6, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 144)
+    let white = Rgba { r: 255, g: 255, b: 255, a: 255 }
+    let yy: u32 = 1
+    while yy <= 3 {
+        let xx: u32 = 1
+        while xx <= 3 {
+            set_px(mut dst, xx, yy, 6, white)
+            xx += 1
+        }
+        yy += 1
+    }
+    set_px(mut dst, 4, 2, 6, white)
+    let opened = apply_open(img, KernelShape.Square, 1, 1)?
+    assert morph_px(opened, 2, 2) == 255
+    assert morph_px(opened, 1, 1) == 255
+    assert morph_px(opened, 4, 2) == 0
+    assert morph_px(opened, 0, 0) == 0
+
+    let white_img = morph_white_image(5)
+    let wdst = white_img.pixels.slice_mut(0, 100)
+    set_px(mut wdst, 2, 2, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let closed = apply_close(white_img, KernelShape.Square, 1, 1)?
+    assert morph_px(closed, 2, 2) == 255
+}
+
+test "morph iterations and identity" {
+    let img = morph_dot_image(5)
+    let once = apply_dilate(img, KernelShape.Square, 1, 1)?
+    assert morph_px(once, 0, 0) == 0
+    let twice = apply_dilate(img, KernelShape.Square, 1, 2)?
+    assert morph_px(twice, 0, 0) == 255
+    let zero = apply_morphology(img, MorphOp.Dilate, KernelShape.Square, 1, 0)?
+    assert morph_px(zero, 2, 2) == 255 && morph_px(zero, 0, 0) == 0
+    let noradius = apply_morphology(img, MorphOp.Dilate, KernelShape.Square, 0, 3)?
+    assert morph_px(noradius, 2, 2) == 255 && morph_px(noradius, 1, 1) == 0
+    assert parse_morph_op("open") is .Some(_)
+    assert parse_morph_op("bogus") is .None
+    assert parse_kernel_shape("disk") is .Some(_)
+}
+
+fn morph_block_image(size: u32, x0: u32, y0: u32, bw: u32, bh: u32) -> image.Image {
+    let img = blank_image(size, size, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, size.to_u64() * size.to_u64() * 4)
+    let white = Rgba { r: 255, g: 255, b: 255, a: 255 }
+    let yy: u32 = 0
+    while yy < bh {
+        let xx: u32 = 0
+        while xx < bw {
+            set_px(mut dst, x0 + xx, y0 + yy, size, white)
+            xx += 1
+        }
+        yy += 1
+    }
+    img
+}
+
+fn morph_filled_kernel(count: u64, value: f64) -> Vec<f64> {
+    Vec.filled(count, value)
+}
+
+test "morph kernel shapes plus cross ring octagon" {
+    let dot = morph_dot_image(7)
+    let plus = apply_dilate(dot, KernelShape.Plus, 1, 1)?
+    assert morph_px(plus, 3, 2) == 255
+    assert morph_px(plus, 2, 3) == 255
+    assert morph_px(plus, 2, 2) == 0
+
+    let cross = apply_dilate(dot, KernelShape.Cross, 1, 1)?
+    assert morph_px(cross, 2, 2) == 255
+    assert morph_px(cross, 4, 4) == 255
+    assert morph_px(cross, 3, 2) == 0
+
+    let ring = apply_dilate(dot, KernelShape.Ring, 2, 1)?
+    assert morph_px(ring, 3, 1) == 255
+    assert morph_px(ring, 1, 1) == 255
+    assert morph_px(ring, 3, 2) == 0
+    assert morph_px(ring, 2, 2) == 0
+
+    let oct = apply_dilate(dot, KernelShape.Octagon, 2, 1)?
+    assert morph_px(oct, 1, 2) == 255
+    assert morph_px(oct, 1, 1) == 0
+}
+
+test "morph edge and gradient operators" {
+    let img = morph_block_image(6, 1, 1, 3, 3)
+    let edge_out = apply_morphology(img, MorphOp.EdgeOut, KernelShape.Square, 1, 1)?
+    assert morph_px(edge_out, 0, 2) == 255
+    assert morph_px(edge_out, 2, 2) == 0
+    let edge_in = apply_morphology(img, MorphOp.EdgeIn, KernelShape.Square, 1, 1)?
+    assert morph_px(edge_in, 1, 2) == 255
+    assert morph_px(edge_in, 2, 2) == 0
+    assert morph_px(edge_in, 0, 2) == 0
+    let grad = apply_morphology(img, MorphOp.Gradient, KernelShape.Square, 1, 1)?
+    assert morph_px(grad, 0, 2) == 255
+    assert morph_px(grad, 1, 1) == 255
+    assert morph_px(grad, 2, 2) == 0
+    assert morph_px(grad, 5, 5) == 0
+}
+
+test "morph top hat bottom hat smooth" {
+    let dot = morph_dot_image(7)
+    let top = apply_morphology(dot, MorphOp.TopHat, KernelShape.Square, 1, 1)?
+    assert morph_px(top, 3, 3) == 255
+    assert morph_px(top, 2, 2) == 0
+
+    let white = morph_white_image(7)
+    let dst = white.pixels.slice_mut(0, 196)
+    set_px(mut dst, 3, 3, 7, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let bottom = apply_morphology(white, MorphOp.BottomHat, KernelShape.Square, 1, 1)?
+    assert morph_px(bottom, 3, 3) == 255
+    assert morph_px(bottom, 0, 0) == 0
+
+    let smooth_dot = apply_morphology(dot, MorphOp.Smooth, KernelShape.Square, 1, 1)?
+    assert morph_px(smooth_dot, 3, 3) == 0
+    let smooth_white = apply_morphology(white, MorphOp.Smooth, KernelShape.Square, 1, 1)?
+    assert morph_px(smooth_white, 3, 3) == 255
+}
+
+test "morph thinning and thicken" {
+    let block = morph_block_image(7, 1, 1, 5, 5)
+    let thin = apply_morphology(block, MorphOp.Thinning, KernelShape.Square, 1, 1)?
+    assert morph_px(thin, 2, 2) == 255
+    assert morph_px(thin, 4, 4) == 255
+    assert morph_px(thin, 1, 2) == 0
+    assert morph_px(thin, 5, 4) == 0
+
+    let thick = apply_morphology(block, MorphOp.Thicken, KernelShape.Square, 1, 2)?
+    assert morph_px(thick, 0, 3) == 255
+    assert morph_px(thick, 3, 0) == 255
+    assert morph_px(thick, 6, 3) == 255
+    assert morph_px(thick, 3, 3) == 255
+}
+
+test "morph kernel correlate and convolve" {
+    let img = morph_block_image(5, 1, 1, 3, 3)
+    let ident = morph_filled_kernel(9, 0.0)
+    ident[4] = 1.0
+    let same = apply_morphology_kernel(img, ident.slice(0, 9), 3, 3, 0.0)?
+    assert morph_px(same, 2, 2) == 255
+    assert morph_px(same, 0, 0) == 0
+
+    let blur = morph_filled_kernel(9, 1.0 / 9.0)
+    let blurred = apply_morphology_kernel(img, blur.slice(0, 9), 3, 3, 0.0)?
+    assert morph_px(blurred, 2, 2) == 255
+    assert morph_px(blurred, 1, 1) == 113
+    assert morph_px(blurred, 0, 0) == 28
+
+    let shift = morph_filled_kernel(9, 0.0)
+    shift[3] = 1.0
+    let corr = apply_morphology_kernel(img, shift.slice(0, 9), 3, 3, 0.0)?
+    assert morph_px(corr, 2, 2) == 255
+    assert morph_px(corr, 1, 2) == 0
+    let conv = apply_morphology_kernel_op(img, MorphOp.Convolve, shift.slice(0, 9), 3, 3, 0.0)?
+    assert morph_px(conv, 2, 2) == 255
+    assert morph_px(conv, 3, 2) == 0
+}
+
+test "morph kernel bias and validation" {
+    let img = morph_dot_image(3)
+    let zero = morph_filled_kernel(9, 0.0)
+    let bi = apply_morphology_kernel(img, zero.slice(0, 9), 3, 3, 42.0)?
+    assert morph_px(bi, 0, 0) == 42
+    let hi = apply_morphology_kernel(img, zero.slice(0, 9), 3, 3, 300.0)?
+    assert morph_px(hi, 0, 0) == 255
+    let lo = apply_morphology_kernel(img, zero.slice(0, 9), 3, 3, -5.0)?
+    assert morph_px(lo, 0, 0) == 0
+    let bad = try {
+        let _ = apply_morphology_kernel(img, zero.slice(0, 8), 3, 3, 0.0)?
+        true
+    } catch {
+        Error.Malformed => false,
+        _ => ?,
+    }
+    assert !bad
+}
+
+test "morph parse operators and shapes" {
+    assert parse_morph_op("edgeout") is .Some(_)
+    assert parse_morph_op("Edge-In") is .Some(_)
+    assert parse_morph_op("tophat") is .Some(_)
+    assert parse_morph_op("bottom-hat") is .Some(_)
+    assert parse_morph_op("smooth") is .Some(_)
+    assert parse_morph_op("gradient") is .Some(_)
+    assert parse_morph_op("thinning") is .Some(_)
+    assert parse_morph_op("thicken") is .Some(_)
+    assert parse_morph_op("convolve") is .Some(_)
+    assert parse_morph_op("correlate") is .Some(_)
+    assert parse_kernel_shape("plus") is .Some(_)
+    assert parse_kernel_shape("cross") is .Some(_)
+    assert parse_kernel_shape("ring") is .Some(_)
+    assert parse_kernel_shape("octagon") is .Some(_)
+    assert parse_kernel_shape("bogus") is .None
+}
+
+fn cc_diagonal_image() -> image.Image {
+    let img = blank_image(3, 3, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 36)
+    let white = Rgba { r: 255, g: 255, b: 255, a: 255 }
+    set_px(mut dst, 0, 0, 3, white)
+    set_px(mut dst, 1, 1, 3, white)
+    set_px(mut dst, 2, 2, 3, white)
+    img
+}
+
+test "connected components 4 and 8 connectivity" {
+    let img = cc_diagonal_image()
+    let four = connected_components(img, 4, 0.0)?
+    assert four.components.len() == 5
+    assert four.components[0].area == 1
+    assert four.components[0].mean_r == 255.0
+    assert four.components[0].min_x == 0 && four.components[0].max_x == 0
+    assert four.labels[4] == 4
+    assert four.labels[8] == 5
+    assert four.components[1].area == 3
+    assert four.components[1].min_x == 1 && four.components[1].max_x == 2
+    assert four.components[1].min_y == 0 && four.components[1].max_y == 1
+
+    let eight = connected_components(img, 8, 0.0)?
+    assert eight.components.len() == 2
+    assert eight.components[0].area == 3
+    assert eight.components[0].min_x == 0 && eight.components[0].max_x == 2
+    assert eight.components[0].min_y == 0 && eight.components[0].max_y == 2
+    assert std.f64.abs(eight.components[0].centroid_x - 1.0) < 0.0001
+    assert std.f64.abs(eight.components[0].centroid_y - 1.0) < 0.0001
+    assert eight.components[0].mean_r == 255.0
+    assert eight.components[1].area == 6
+    assert eight.labels[4] == 1
+    assert eight.labels[1] == 2
+}
+
+test "connected components mean color and fuzz" {
+    let img = blank_image(2, 1, Rgba { r: 100, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 1, 0, 2, Rgba { r: 110, g: 0, b: 0, a: 255 })
+    let exact = connected_components(img, 4, 0.0)?
+    assert exact.components.len() == 2
+    let fuzzy = connected_components(img, 4, 5.0)?
+    assert fuzzy.components.len() == 1
+    assert fuzzy.components[0].area == 2
+    assert std.f64.abs(fuzzy.components[0].mean_r - 105.0) < 0.0001
+    assert fuzzy.components[0].min_x == 0 && fuzzy.components[0].max_x == 1
+}
+
+test "connected components rejects bad connectivity" {
+    let img = blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let ok = try {
+        let _ = connected_components(img, 6, 0.0)?
+        true
+    } catch {
+        Error.Malformed => false,
+        _ => ?,
+    }
+    assert !ok
+}

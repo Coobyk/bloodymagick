@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Additional sequence/enhance/filter operator coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" -separate "$TMP/sep-%d.ppm" >/dev/null 2>&1
+tap_run "separate produces channel images" test -f "$TMP/sep-2.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" -equalize "$TMP/eq.ppm" >/dev/null 2>&1
+tap_eq "equalize keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/eq.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -kuwahara 1 "$TMP/kuw.ppm" >/dev/null 2>&1
+tap_eq "kuwahara keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/kuw.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -duplicate 1 "$TMP/dup-%d.ppm" >/dev/null 2>&1
+tap_run "duplicate emits extra image" test -f "$TMP/dup-1.ppm"
+
+tap_finish

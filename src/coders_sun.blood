@@ -1,0 +1,319 @@
+namespace app
+
+const SUN_MAGIC: u32 = 0x59a6_6a95
+const SUN_MAGIC_SWAPPED: u32 = 0x956a_a659
+
+const SUN_STANDARD: u32 = 1
+const SUN_ENCODED: u32 = 2
+const SUN_FORMAT_RGB: u32 = 3
+
+const SUN_MAP_NONE: u32 = 0
+const SUN_MAP_EQUAL_RGB: u32 = 1
+const SUN_MAP_RAW: u32 = 2
+
+fn sun_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn sun_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+fn sun_field(bytes: [u8], at: u64, swapped: bool) -> u32 {
+    if swapped { sun_u32_le(bytes, at) } else { sun_u32_be(bytes, at) }
+}
+
+fn sun_bytes_per_line(w: u64, depth: u64) -> u64 {
+    ((w * depth + 15) / 16) * 2
+}
+
+fn sun_is_monochrome(img: view image.Image) -> bool {
+    let i: u64 = 0
+    while i < img.pixels.len() {
+        let r = img.pixels[i]
+        let g = img.pixels[i + 1]
+        let b = img.pixels[i + 2]
+        if r != g || g != b { return false }
+        if r != 0 && r != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+fn sun_decode_rle(encoded: [u8], extent: u64) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.filled(extent, 0)
+    let dst = raw.slice_mut(0, extent)
+    let pos: u64 = 0
+    let written: u64 = 0
+    let ok = true
+    while pos < encoded.len() && written < extent && ok {
+        let byte = encoded[pos]
+        pos += 1
+        if byte != 128 {
+            dst[written] = byte
+            written += 1
+        } else {
+            if pos >= encoded.len() {
+                ok = false
+            } else {
+                let count = encoded[pos].to_u64()
+                pos += 1
+                let value = byte
+                if count > 0 {
+                    if pos >= encoded.len() {
+                        ok = false
+                    } else {
+                        value = encoded[pos]
+                        pos += 1
+                    }
+                }
+                if ok {
+                    let n: u64 = 0
+                    while n <= count && written < extent {
+                        dst[written] = value
+                        written += 1
+                        n += 1
+                    }
+                }
+            }
+        }
+    }
+    if !ok || written != extent { return Vec.with_capacity(0) }
+    raw
+}
+
+fn sun_decode_palette(
+    bytes: [u8],
+    map_at: u64,
+    map_len: u64,
+    map_type: u32,
+    entries: u64,
+) -> Vec<u8> {
+    let pal: Vec<u8> = Vec.filled(entries * 3, 0)
+    let dst = pal.slice_mut(0, pal.len())
+    if map_type == SUN_MAP_EQUAL_RGB {
+        let need = entries * 3
+        let i: u64 = 0
+        while i < need && i < map_len {
+            dst[i] = bytes[map_at + i]
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < entries {
+            let v: u64 = if entries <= 1 { 0 } else { (i * 255) / (entries - 1) }
+            dst[i] = v.to_u8()
+            dst[entries + i] = v.to_u8()
+            dst[entries * 2 + i] = v.to_u8()
+            i += 1
+        }
+    }
+    pal
+}
+
+pub fn encode_sun(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let has_alpha = image_has_alpha(img)
+    let mono = !has_alpha && sun_is_monochrome(img)
+    let (too_many, colors, indexes) = bmp_palette(img)
+    let palette = !has_alpha && !mono && !too_many
+    let depth: u32 = if has_alpha { 32 } else if mono { 1 } else if palette { 8 } else { 24 }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let bpl: u64 = if depth == 1 {
+        let row = (w + 7) / 8
+        if row % 2 != 0 { row + 1 } else { row }
+    } else if depth == 8 {
+        if w % 2 != 0 { w + 1 } else { w }
+    } else if depth == 24 {
+        let row = w * 3
+        if row % 2 != 0 { row + 1 } else { row }
+    } else {
+        w * 4
+    }
+    let map_len: u32 = if palette { colors.len().to_u32() * 3 } else { 0 }
+    let raster_len = bpl * h
+    let out = std.bytes.Bytes.with_capacity(32 + map_len.to_u64() + raster_len)
+    out.push_u32_be(SUN_MAGIC)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_u32_be(depth)
+    out.push_u32_be(raster_len.to_u32())
+    out.push_u32_be(if palette || mono { SUN_STANDARD } else { SUN_FORMAT_RGB })
+    out.push_u32_be(if palette { SUN_MAP_EQUAL_RGB } else { SUN_MAP_NONE })
+    out.push_u32_be(map_len)
+    if palette {
+        for i in 0..colors.len() { out.push_byte(colors[i].r) }
+        for i in 0..colors.len() { out.push_byte(colors[i].g) }
+        for i in 0..colors.len() { out.push_byte(colors[i].b) }
+    }
+    let y: u64 = 0
+    while y < h {
+        if depth == 1 {
+            let row = (w + 7) / 8
+            let line: Vec<u8> = Vec.filled(row, 0)
+            let dst = line.slice_mut(0, row)
+            let x: u64 = 0
+            while x < w {
+                let base = (y * w + x) * 4
+                let luma = img.pixels[base].to_f64() * 0.299
+                    + img.pixels[base + 1].to_f64() * 0.587
+                    + img.pixels[base + 2].to_f64() * 0.114
+                if luma < 127.5 {
+                    let mask = (128u32 >> (x % 8).to_u32()).to_u8()
+                    dst[x / 8] = dst[x / 8] | mask
+                }
+                x += 1
+            }
+            let i: u64 = 0
+            while i < row {
+                out.push_byte(line[i])
+                i += 1
+            }
+            if row % 2 != 0 { out.push_byte(0) }
+        } else if depth == 8 {
+            let x: u64 = 0
+            while x < w {
+                out.push_byte(indexes[y * w + x].to_u8())
+                x += 1
+            }
+            if w % 2 != 0 { out.push_byte(0) }
+        } else if depth == 24 {
+            let x: u64 = 0
+            while x < w {
+                let base = (y * w + x) * 4
+                out.push_byte(img.pixels[base])
+                out.push_byte(img.pixels[base + 1])
+                out.push_byte(img.pixels[base + 2])
+                x += 1
+            }
+            if (w * 3) % 2 != 0 { out.push_byte(0) }
+        } else {
+            let x: u64 = 0
+            while x < w {
+                let base = (y * w + x) * 4
+                out.push_byte(img.pixels[base + 3])
+                out.push_byte(img.pixels[base])
+                out.push_byte(img.pixels[base + 1])
+                out.push_byte(img.pixels[base + 2])
+                x += 1
+            }
+        }
+        y += 1
+    }
+    out.into_vec()
+}
+
+pub fn decode_sun(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 32 { fail .Malformed }
+    let magic = sun_u32_be(bytes, 0)
+    let swapped = false
+    if magic != SUN_MAGIC {
+        if magic == SUN_MAGIC_SWAPPED {
+            swapped = true
+        } else {
+            fail .UnsupportedFormat
+        }
+    }
+    let w = sun_field(bytes, 4, swapped)
+    let h = sun_field(bytes, 8, swapped)
+    let depth = sun_field(bytes, 12, swapped)
+    let length = sun_field(bytes, 16, swapped)
+    let kind = sun_field(bytes, 20, swapped)
+    let map_type = sun_field(bytes, 24, swapped)
+    let map_len = sun_field(bytes, 28, swapped)
+    if w == 0 || h == 0 { fail .Malformed }
+    if depth != 1 && depth != 8 && depth != 24 && depth != 32 { fail .UnsupportedFormat }
+    if kind != SUN_STANDARD && kind != SUN_ENCODED && kind != SUN_FORMAT_RGB { fail .UnsupportedFormat }
+    if map_type > SUN_MAP_RAW { fail .UnsupportedFormat }
+    if map_type == SUN_MAP_NONE && map_len != 0 { fail .Malformed }
+    let total = w.to_u64() * h.to_u64()
+    if total > 268_435_456 { fail .Malformed }
+    let map_at: u64 = 32
+    let data_at = map_at + map_len.to_u64()
+    if data_at > bytes.len() { fail .Malformed }
+    if length == 0 { fail .Malformed }
+    if data_at + length.to_u64() > bytes.len() { fail .Malformed }
+    let bpl = sun_bytes_per_line(w.to_u64(), depth.to_u64())
+    let extent = bpl * h.to_u64()
+    let raw: Vec<u8> = if kind == SUN_ENCODED {
+        sun_decode_rle(bytes[data_at..data_at + length.to_u64()], extent)
+    } else {
+        let buf: Vec<u8> = Vec.filled(extent, 0)
+        let dst = buf.slice_mut(0, extent)
+        let copy_len = if length.to_u64() < extent { length.to_u64() } else { extent }
+        let i: u64 = 0
+        while i < copy_len {
+            dst[i] = bytes[data_at + i]
+            i += 1
+        }
+        buf
+    }
+    if raw.len() != extent { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    if depth == 1 || depth == 8 {
+        if depth == 1 && map_type == SUN_MAP_EQUAL_RGB && map_len.to_u64() / 3 < 2 { fail .Malformed }
+        let entries: u64 = if map_type == SUN_MAP_EQUAL_RGB {
+            map_len.to_u64() / 3
+        } else if depth == 1 {
+            2
+        } else {
+            256
+        }
+        if entries == 0 { fail .Malformed }
+        let pal = sun_decode_palette(bytes, map_at, map_len.to_u64(), map_type, entries)
+        let y: u64 = 0
+        while y < h.to_u64() {
+            let x: u64 = 0
+            while x < w.to_u64() {
+                let idx: u64 = if depth == 1 {
+                    let row_byte = raw[y * bpl + x / 8].to_u32()
+                    let bit = (row_byte >> (7 - (x % 8)).to_u32()) & 1
+                    if bit != 0 { 0 } else { 1 }
+                } else {
+                    raw[y * bpl + x].to_u64()
+                }
+                if idx >= entries { fail .Malformed }
+                let c = Rgba {
+                    r: pal[idx],
+                    g: pal[entries + idx],
+                    b: pal[entries * 2 + idx],
+                    a: 255,
+                }
+                set_px(mut dst, x.to_u32(), y.to_u32(), w, c)
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        let alpha = depth == 32
+        let step: u64 = if alpha { 4 } else { 3 }
+        let rgb = kind == SUN_FORMAT_RGB
+        let y: u64 = 0
+        while y < h.to_u64() {
+            let x: u64 = 0
+            while x < w.to_u64() {
+                let src = y * bpl + x * step
+                let a = if alpha { raw[src] } else { 255 }
+                let base = src + (if alpha { 1 } else { 0 })
+                let c = Rgba {
+                    r: if rgb { raw[base] } else { raw[base + 2] },
+                    g: raw[base + 1],
+                    b: if rgb { raw[base + 2] } else { raw[base] },
+                    a: a,
+                }
+                set_px(mut dst, x.to_u32(), y.to_u32(), w, c)
+                x += 1
+            }
+            y += 1
+        }
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

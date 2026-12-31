@@ -1,0 +1,132 @@
+namespace app
+
+fn sixel_test_push_header(mut out: std.bytes.Bytes, p2: u8) {
+    out.push_byte(0x1b)
+    out.push_byte('P')
+    out.push_byte('0')
+    out.push_byte(';')
+    out.push_byte(48 + p2)
+    out.push_byte(';')
+    out.push_byte('0')
+    out.push_byte('q')
+}
+
+fn sixel_test_opaque_stream() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    sixel_test_push_header(mut out, 0)
+    out.push_byte('"')
+    out.push_str("1;1;2;2")
+    out.push_byte('#')
+    out.push_str("0;2;100;0;0")
+    out.push_byte('#')
+    out.push_byte('0')
+    out.push_byte('~')
+    out.push_byte('@')
+    out.push_byte(0x1b)
+    out.push_byte('\\')
+    out.into_vec()
+}
+
+fn sixel_test_transparent_stream() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    sixel_test_push_header(mut out, 1)
+    out.push_byte('"')
+    out.push_str("1;1;2;2")
+    out.push_byte('#')
+    out.push_str("0;2;0;100;0")
+    out.push_byte('#')
+    out.push_byte('0')
+    out.push_byte('~')
+    out.push_byte('@')
+    out.push_byte(0x1b)
+    out.push_byte('\\')
+    out.into_vec()
+}
+
+test "sixel encode round trip" {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 0, 1, 3, Rgba { r: 51, g: 102, b: 153, a: 255 })
+    set_px(mut dst, 1, 1, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let encoded = encode_sixel(img)?
+    assert encoded.len() > 16
+    assert encoded[0] == 0x1b && encoded[1] == 'P'
+    assert encoded[2] == '0' && encoded[3] == ';' && encoded[4] == '1'
+    assert encoded[7] == 'q'
+    let last = encoded.len() - 1
+    assert encoded[last - 1] == 0x1b && encoded[last] == '\\'
+    let decoded = decode_sixel(encoded)?
+    assert decoded.w == 3 && decoded.h == 2
+    let a = px(decoded, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 0 && b.g == 255 && b.b == 0 && b.a == 255
+    let c = px(decoded, 2, 0)
+    assert c.r == 0 && c.g == 0 && c.b == 255 && c.a == 255
+    let d = px(decoded, 0, 1)
+    assert d.r == 51 && d.g == 102 && d.b == 153 && d.a == 255
+    let e = px(decoded, 1, 1)
+    assert e.r == 255 && e.g == 255 && e.b == 255 && e.a == 255
+    let f = px(decoded, 2, 1)
+    assert f.r == 0 && f.g == 0 && f.b == 0 && f.a == 255
+}
+
+test "sixel decode opaque background" {
+    let decoded = decode_sixel(sixel_test_opaque_stream())?
+    assert decoded.w == 2 && decoded.h == 2
+    let a = px(decoded, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(decoded, 0, 1)
+    assert b.r == 255 && b.g == 0 && b.b == 0 && b.a == 255
+    let c = px(decoded, 1, 0)
+    assert c.r == 255 && c.g == 0 && c.b == 0 && c.a == 255
+    let d = px(decoded, 1, 1)
+    assert d.r == 0 && d.g == 0 && d.b == 0 && d.a == 255
+}
+
+test "sixel decode transparent background" {
+    let decoded = decode_sixel(sixel_test_transparent_stream())?
+    assert decoded.w == 2 && decoded.h == 2
+    let a = px(decoded, 0, 0)
+    assert a.r == 0 && a.g == 255 && a.b == 0 && a.a == 255
+    let b = px(decoded, 0, 1)
+    assert b.r == 0 && b.g == 255 && b.b == 0 && b.a == 255
+    let c = px(decoded, 1, 0)
+    assert c.r == 0 && c.g == 255 && c.b == 0 && c.a == 255
+    let d = px(decoded, 1, 1)
+    assert d.a == 0
+}
+
+test "sixel decode run length repeat" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    sixel_test_push_header(mut out, 0)
+    out.push_byte('"')
+    out.push_str("1;1;3;1")
+    out.push_byte('#')
+    out.push_str("0;2;0;100;0")
+    out.push_byte('#')
+    out.push_byte('0')
+    out.push_byte('!')
+    out.push_str("3")
+    out.push_byte('~')
+    out.push_byte(0x1b)
+    out.push_byte('\\')
+    let decoded = decode_sixel(out.into_vec())?
+    assert decoded.w == 3 && decoded.h == 1
+    let x: u32 = 0
+    while x < 3 {
+        let c = px(decoded, x, 0)
+        assert c.r == 0 && c.g == 255 && c.b == 0 && c.a == 255
+        x += 1
+    }
+}
+
+test "sixel rejects malformed input" {
+    let garbage: Vec<u8> = Vec.filled(16, 0x41)
+    let r: Result<image.Image, Error> = try { .Ok(decode_sixel(garbage)?) } catch { err => .Err(err) }
+    assert r is .Err(.Malformed)
+}

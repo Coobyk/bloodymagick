@@ -1,0 +1,246 @@
+namespace app
+
+test "default identify line matches ImageMagick field order" {
+    let info = Info { format: .Png, w: 64, h: 32, has_alpha: true, bytes: 1234, grayscale: false, palette_colors: 0 }
+    let line = default_identify_line("solid.png", info)
+    assert line == "solid.png PNG 64x32 64x32+0+0 8-bit sRGB 1234B 0.000u 0:00.000"
+}
+
+test "default identify line uses Grayscale Gray for gray images" {
+    let info = Info { format: .Pgm, w: 16, h: 16, has_alpha: false, bytes: 527, grayscale: true, palette_colors: 0 }
+    let line = default_identify_line("gray.pgm", info)
+    assert line == "gray.pgm PGM 16x16 16x16+0+0 8-bit Grayscale Gray 527B 0.000u 0:00.000"
+}
+
+test "default identify line includes palette color count when known" {
+    let info = Info { format: .Png, w: 64, h: 64, has_alpha: false, bytes: 300, grayscale: false, palette_colors: 1 }
+    let line = default_identify_line("solid-red.png", info)
+    assert line == "solid-red.png PNG 64x64 64x64+0+0 8-bit sRGB 1c 300B 0.000u 0:00.000"
+}
+
+test "default identify line matches opaque JPEG output" {
+    let info = Info { format: .Jpeg, w: 70, h: 46, has_alpha: false, bytes: 2417, grayscale: false, palette_colors: 0 }
+    let line = default_identify_line("rose.jpg", info)
+    assert line == "rose.jpg JPEG 70x46 70x46+0+0 8-bit sRGB 2417B 0.000u 0:00.000"
+}
+
+test "default identify line formats large sizes like ImageMagick" {
+    let up = Info { format: .Png, w: 1000, h: 1000, has_alpha: false, bytes: 5000000, grayscale: false, palette_colors: 0 }
+    let up_line = default_identify_line("big.png", up)
+    assert up_line.starts_with("big.png PNG 1000x1000 1000x1000+0+0 8-bit sRGB ")
+    assert up_line.contains(" 4.76837MiB 0.000u 0:00.000")
+    let mib = Info { format: .Png, w: 1024, h: 1, has_alpha: false, bytes: 1048576, grayscale: false, palette_colors: 0 }
+    let mib_line = default_identify_line("mib.png", mib)
+    assert mib_line.contains(" 1MiB 0.000u 0:00.000")
+}
+
+test "alpha trait detects non-opaque pixels" {
+    let opaque = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    assert !image_alpha_trait(opaque)
+    let translucent = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 128 })
+    assert image_alpha_trait(translucent)
+}
+
+test "info_from_image_with_alpha overrides the heuristic" {
+    let img = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let overridden = info_from_image_with_alpha(.Png, img, 10, true)
+    assert overridden.has_alpha
+    let heuristic = info_from_image(.Png, img, 10)
+    assert !heuristic.has_alpha
+    assert !heuristic.grayscale
+}
+
+test "identify format template escapes still resolve" {
+    let info = Info { format: .Png, w: 8, h: 6, has_alpha: true, bytes: 99, grayscale: false, palette_colors: 0 }
+    assert format_identify("%f %m %wx%h %z", "dir/sample.png", info, 0, 90) == "sample.png PNG 8x6 8"
+    assert format_identify("%[width]x%[height] %[colorspace]", "x.png", info, 0, 90) == "8x6 sRGB"
+    assert format_identify("%d/%f", "dir/sample.png", info, 0, 90) == "dir/sample.png"
+}
+
+test "verbose identify keeps detailed multi-line output" {
+    provide { std.sys.Host } {
+        let info = Info { format: .Png, w: 3, h: 2, has_alpha: false, bytes: 40, grayscale: false, palette_colors: 0 }
+        let text = verbose_identify("v.png", info)
+        assert text.starts_with("Image:\n  Filename: v.png\n")
+        assert text.contains("Format: PNG (Portable Network Graphics)")
+        assert text.contains("Class: DirectClass")
+        assert text.contains("\n  Geometry: 3x2+0+0\n")
+        assert text.contains("\n  Units: Undefined\n")
+        assert text.contains("\n  Colorspace: sRGB\n")
+        assert text.contains("\n  Type: TrueColor\n")
+        assert text.contains("\n  Depth: 8-bit\n")
+        assert text.contains("\n  Channel statistics:\n")
+        assert text.contains("\n  Filesize: 40B\n")
+        assert text.contains("\n  Number pixels: 6\n")
+    }
+}
+
+fn inspect_test_two_color_image() -> image.Image {
+    let img = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 1, 0, 2, Rgba { r: 40, g: 60, b: 80, a: 255 })
+    img
+}
+
+fn inspect_test_many_color_image() -> image.Image {
+    let img = blank_image(5, 4, Rgba { r: 0, g: 0, b: 0, a: 200 })
+    let dst = img.pixels.slice_mut(0, 80)
+    let y: u32 = 0
+    while y < 4 {
+        let x: u32 = 0
+        while x < 5 {
+            set_px(mut dst, x, y, 5, Rgba {
+                r: (x * 17 + 1).to_u8(),
+                g: (y * 23 + 2).to_u8(),
+                b: (x * y + 3).to_u8(),
+                a: 200,
+            })
+            x += 1
+        }
+        y += 1
+    }
+    img
+}
+
+test "verbose identify reports channel statistics" {
+    provide { std.sys.Host } {
+        let img = inspect_test_two_color_image()
+        let info = info_from_image(.Png, img, 12)
+        assert info.stats.pixels == 2
+        assert info.stats.red.min == 10
+        assert info.stats.red.max == 40
+        assert info.stats.red.mean == 25.0
+        let stddev = info.stats.red.stddev
+        assert stddev > 21.2 && stddev < 21.3
+        assert info.stats.green.mean == 40.0
+        assert info.stats.blue.max == 80
+        let text = verbose_identify("two.png", info)
+        assert text.contains("    Pixels: 2\n")
+        assert text.contains("    Red:\n      min: 10 (0.03922)\n      max: 40 (0.15686)\n      mean: 25 (0.09804)\n      standard deviation: 21.2132 (0.08319)")
+    }
+}
+
+test "verbose identify prints a sorted histogram for small palettes" {
+    provide { std.sys.Host } {
+        let img = inspect_test_two_color_image()
+        let info = info_from_image(.Png, img, 12)
+        assert info.palette_colors == 2
+        let text = verbose_identify("two.png", info)
+        assert text.contains("Class: PseudoClass")
+        assert text.contains("Type: Palette")
+        assert text.contains("  Colors: 2\n  Histogram:\n")
+        assert text.contains(": (10,20,30) #0A141E srgb(10,20,30)\n")
+        assert text.contains(": (40,60,80) #283C50 srgb(40,60,80)\n")
+        let text_bytes = std.bytes.of_str(text)
+        let first = std.bytes.find(text_bytes, 0, text_bytes.len(), "(10,20,30)")
+        let second = std.bytes.find(text_bytes, 0, text_bytes.len(), "(40,60,80)")
+        assert first < second
+    }
+}
+
+test "verbose identify labels grayscale and alpha types" {
+    provide { std.sys.Host } {
+        let gray = blank_image(1, 1, Rgba { r: 9, g: 9, b: 9, a: 255 })
+        let gray_info = info_from_image(.Pgm, gray, 4)
+        assert verbose_identify("g.pgm", gray_info).contains("Type: Grayscale\n")
+        let translucent = blank_image(1, 1, Rgba { r: 9, g: 9, b: 9, a: 128 })
+        let alpha_info = info_from_image(.Pam, translucent, 4)
+        assert verbose_identify("a.pam", alpha_info).contains("Type: GrayscaleAlpha\n")
+        let color = inspect_test_many_color_image()
+        let color_info = info_from_image(.Png, color, 4)
+        let text = verbose_identify("c.png", color_info)
+        assert text.contains("Type: TrueColorAlpha\n")
+        assert text.contains("    Alpha:\n")
+    }
+}
+
+fn inspect_test_exif_jpeg(orientation: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_byte(0xFF)
+    out.push_byte(0xD8)
+    out.push_byte(0xFF)
+    out.push_byte(0xE1)
+    out.push_u16_be(34)
+    out.push_str("Exif")
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0x49)
+    out.push_byte(0x49)
+    out.push_u16_le(42)
+    out.push_u32_le(8)
+    out.push_u16_le(1)
+    out.push_u16_le(0x0112)
+    out.push_u16_le(3)
+    out.push_u32_le(1)
+    out.push_u16_le(orientation.to_u16())
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+test "verbose identify extracts exif properties" {
+    let data = inspect_test_exif_jpeg(6)
+    let out = std.text.from_utf8_lossy(std.bytes.of_str(""))
+    let written = append_exif_properties(mut out, data)
+    assert written == 1
+    assert out == "    exif:Orientation: 6\n"
+}
+
+fn inspect_test_icc_profile(desc: str) -> Vec<u8> {
+    let name = std.bytes.of_str(desc)
+    let block_len: u64 = 12 + name.len() + 1
+    let total: u64 = 144 + block_len
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(total.to_u32())
+    let z: u64 = 0
+    while z < 12 {
+        out.push_byte(0)
+        z += 1
+    }
+    out.push_str("RGB ")
+    out.push_str("XYZ ")
+    let z2: u64 = 0
+    while z2 < 104 {
+        out.push_byte(0)
+        z2 += 1
+    }
+    out.push_u32_be(1)
+    out.push_str("desc")
+    out.push_u32_be(144)
+    out.push_u32_be(block_len.to_u32())
+    out.push_str("desc")
+    let z3: u64 = 0
+    while z3 < 4 {
+        out.push_byte(0)
+        z3 += 1
+    }
+    out.push_u32_be((name.len() + 1).to_u32())
+    out.push_bytes(name)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+test "verbose identify extracts icc properties" {
+    let profile = inspect_test_icc_profile("sRGB IEC61966-2.1")
+    let out = std.text.from_utf8_lossy(std.bytes.of_str(""))
+    let written = append_icc_profile(mut out, profile)
+    assert written == 2
+    assert out == "    icc:colorspace: RGB\n    icc:description: sRGB IEC61966-2.1\n"
+}
+
+test "detect_label_from_bytes separates PNM subtypes" {
+    assert detect_label_from_bytes(b"P1\n1 1\n0\n") is .Pbm
+    assert detect_label_from_bytes(b"P2\n1 1\n255\n0\n") is .Pgm
+    assert detect_label_from_bytes(b"P3\n1 1\n255\n0 0 0\n") is .Ppm
+    assert detect_label_from_bytes(b"P4\n1 1\n\0") is .Pbm
+    assert detect_label_from_bytes(b"P5\n1 1\n255\n\0") is .Pgm
+    assert detect_label_from_bytes(b"P6\n1 1\n255\n\0\0\0") is .Ppm
+    assert detect_label_from_bytes(b"P7\nWIDTH 1\nHEIGHT 1\nENDHDR\n") is .Pam
+}
+
+test "info_from_image reports small colour counts as a palette" {
+    let img = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let info = info_from_image(.Png, img, 10)
+    assert info.palette_colors == 1
+}
+

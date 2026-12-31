@@ -1,0 +1,207 @@
+namespace app
+
+const SGI_MAGIC: u16 = 474
+const SGI_HEADER_SIZE: u64 = 512
+
+fn sgi_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn sgi_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn sgi_decode_rle_row(bytes: [u8], offset: u64, runlength: u64, width: u64) -> Vec<u8> {
+    let row: Vec<u8> = Vec.filled(width, 0)
+    if offset > bytes.len() || runlength > bytes.len() - offset { return Vec.with_capacity(0) }
+    let dst = row.slice_mut(0, width)
+    let end = offset + runlength
+    let pos: u64 = offset
+    let written: u64 = 0
+    let ok = true
+    while written < width && pos < end && ok {
+        let packet = bytes[pos]
+        pos += 1
+        let count = (packet & 0x7f).to_u64()
+        if count == 0 { break }
+        if written + count > width {
+            ok = false
+        } else if (packet & 0x80) != 0 {
+            if pos + count > end {
+                ok = false
+            } else {
+                let j: u64 = 0
+                while j < count {
+                    dst[written + j] = bytes[pos + j]
+                    j += 1
+                }
+                pos += count
+                written += count
+            }
+        } else {
+            if pos >= end {
+                ok = false
+            } else {
+                let value = bytes[pos]
+                pos += 1
+                let j: u64 = 0
+                while j < count {
+                    dst[written + j] = value
+                    j += 1
+                }
+                written += count
+            }
+        }
+    }
+    if !ok || written != width { return Vec.with_capacity(0) }
+    row
+}
+
+pub fn encode_sgi(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    if img.w > 65535 || img.h > 65535 { fail .Unsupported }
+    let channels: u64 = if image_has_alpha(img) { 4 } else { 3 }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let out = std.bytes.Bytes.with_capacity(SGI_HEADER_SIZE + w * h * channels)
+    out.push_u16_be(SGI_MAGIC)
+    out.push_byte(0)
+    out.push_byte(1)
+    out.push_u16_be(3)
+    out.push_u16_be(img.w.to_u16())
+    out.push_u16_be(img.h.to_u16())
+    out.push_u16_be(channels.to_u16())
+    out.push_u32_be(0)
+    out.push_u32_be(255)
+    out.push_u32_be(0)
+    let i: u64 = 0
+    while i < 80 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_u32_be(0)
+    i = 0
+    while i < 404 {
+        out.push_byte(0)
+        i += 1
+    }
+    let z: u64 = 0
+    while z < channels {
+        let fy: u64 = 0
+        while fy < h {
+            let iy = h - 1 - fy
+            let x: u64 = 0
+            while x < w {
+                let base = (iy * w + x) * 4
+                out.push_byte(img.pixels[base + z])
+                x += 1
+            }
+            fy += 1
+        }
+        z += 1
+    }
+    out.into_vec()
+}
+
+pub fn decode_sgi(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < SGI_HEADER_SIZE { fail .Malformed }
+    if sgi_u16_be(bytes, 0) != SGI_MAGIC { fail .UnsupportedFormat }
+    let storage = bytes[2]
+    let bpc = bytes[3].to_u64()
+    let dimension = sgi_u16_be(bytes, 4)
+    let w = sgi_u16_be(bytes, 6).to_u64()
+    let h = sgi_u16_be(bytes, 8).to_u64()
+    let depth = sgi_u16_be(bytes, 10).to_u64()
+    if storage != 0 && storage != 1 { fail .Malformed }
+    if bpc != 1 && bpc != 2 { fail .UnsupportedFormat }
+    if dimension < 2 || dimension > 3 { fail .Malformed }
+    if depth == 0 || depth > 4 { fail .Malformed }
+    if w == 0 || h == 0 { fail .Malformed }
+    let total = w * h
+    let planes: Vec<u8> = Vec.filled(total * depth, 0)
+    if storage == 0 {
+        if SGI_HEADER_SIZE + total * depth * bpc > bytes.len() { fail .Malformed }
+        let z: u64 = 0
+        while z < depth {
+            let fy: u64 = 0
+            while fy < h {
+                let x: u64 = 0
+                while x < w {
+                    let src = SGI_HEADER_SIZE + ((z * h + fy) * w + x) * bpc
+                    let value: u8 = if bpc == 1 {
+                        bytes[src]
+                    } else {
+                        let v = sgi_u16_be(bytes, src)
+                        ((v.to_u64() * 255 + 32767) / 65535).to_u8()
+                    }
+                    planes[z * total + fy * w + x] = value
+                    x += 1
+                }
+                fy += 1
+            }
+            z += 1
+        }
+    } else {
+        if bpc != 1 { fail .UnsupportedFormat }
+        let count = h * depth
+        if SGI_HEADER_SIZE + count * 8 > bytes.len() { fail .Malformed }
+        let z: u64 = 0
+        while z < depth {
+            let fy: u64 = 0
+            while fy < h {
+                let entry = z * h + fy
+                let offset = sgi_u32_be(bytes, SGI_HEADER_SIZE + entry * 4).to_u64()
+                let runlength = sgi_u32_be(bytes, SGI_HEADER_SIZE + count * 4 + entry * 4).to_u64()
+                let row = sgi_decode_rle_row(bytes, offset, runlength, w)
+                if row.len() != w { fail .Malformed }
+                let x: u64 = 0
+                while x < w {
+                    planes[z * total + fy * w + x] = row[x]
+                    x += 1
+                }
+                fy += 1
+            }
+            z += 1
+        }
+    }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let fy: u64 = 0
+    while fy < h {
+        let iy = h - 1 - fy
+        let x: u64 = 0
+        while x < w {
+            let p = fy * w + x
+            let base = (iy * w + x) * 4
+            let c0 = planes[p]
+            if depth == 1 {
+                dst[base] = c0
+                dst[base + 1] = c0
+                dst[base + 2] = c0
+                dst[base + 3] = 255
+            } else if depth == 2 {
+                let a = planes[total + p]
+                dst[base] = c0
+                dst[base + 1] = c0
+                dst[base + 2] = c0
+                dst[base + 3] = a
+            } else if depth == 3 {
+                dst[base] = c0
+                dst[base + 1] = planes[total + p]
+                dst[base + 2] = planes[total * 2 + p]
+                dst[base + 3] = 255
+            } else {
+                dst[base] = c0
+                dst[base + 1] = planes[total + p]
+                dst[base + 2] = planes[total * 2 + p]
+                dst[base + 3] = planes[total * 3 + p]
+            }
+            x += 1
+        }
+        fy += 1
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}

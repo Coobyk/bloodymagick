@@ -1,0 +1,166 @@
+namespace app
+
+fn gray_strip(values: [u8; 7]) -> image.Image {
+    let img = blank_image(7, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 28)
+    let i: u32 = 0
+    while i < 7 {
+        let v = values[i]
+        set_px(mut dst, i, 0, 7, Rgba { r: v, g: v, b: v, a: 255 })
+        i += 1
+    }
+    img
+}
+
+fn assert_gray_strip(img: view image.Image, values: [u8; 7]) {
+    let i: u32 = 0
+    while i < 7 {
+        let p = px(img, i, 0)
+        assert p.r == values[i] && p.g == values[i] && p.b == values[i]
+        assert p.a == 255
+        i += 1
+    }
+}
+
+test "sigmoidal contrast matches scaled sigmoid" {
+    let src = gray_strip([0, 32, 64, 128, 192, 224, 255])
+    let out = apply_sigmoidal_contrast(src, 3.0, 128.0, SIGMOIDAL_CHANNEL_RGB)
+    assert_gray_strip(out, [0, 25, 56, 128, 200, 231, 255])
+}
+
+test "sigmoidal contrast honors channel mask" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let out = apply_sigmoidal_contrast(img, 3.0, 128.0, SIGMOIDAL_CHANNEL_R)
+    assert out.pixels[0] == 95 && out.pixels[1] == 150 && out.pixels[2] == 200
+    assert out.pixels[3] == 255
+    let all = apply_sigmoidal_contrast(img, 3.0, 128.0, 0)
+    assert all.pixels[0] == 95 && all.pixels[1] == 154 && all.pixels[2] == 208
+    assert all.pixels[3] == 255
+}
+
+test "sigmoidal contrast with zero sharpness is identity" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 40 })
+    let out = apply_sigmoidal_contrast(img, 0.0, 128.0, 0)
+    assert out.pixels[0] == 10 && out.pixels[1] == 20 && out.pixels[2] == 30 && out.pixels[3] == 40
+}
+
+test "channel mask bits map to sigmoidal bitmask" {
+    assert channel_mask_bits(.R) == SIGMOIDAL_CHANNEL_R
+    assert channel_mask_bits(.G) == SIGMOIDAL_CHANNEL_G
+    assert channel_mask_bits(.B) == SIGMOIDAL_CHANNEL_B
+    assert channel_mask_bits(.A) == SIGMOIDAL_CHANNEL_A
+    assert channel_mask_bits(.RGB) == SIGMOIDAL_CHANNEL_RGB
+    assert channel_mask_bits(.RGBA) == SIGMOIDAL_CHANNEL_RGBA
+    assert channel_mask_bits(.All) == SIGMOIDAL_CHANNEL_RGBA
+}
+
+fn contrast_strip() -> image.Image {
+    let img = blank_image(4, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 0, 0, 4, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 4, Rgba { r: 64, g: 64, b: 64, a: 255 })
+    set_px(mut dst, 2, 0, 4, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    img
+}
+
+test "contrast stretch clips histogram ends" {
+    let out = apply_contrast_stretch(contrast_strip(), 1.0, 1.0)
+    assert px(out, 0, 0).r == 0
+    assert px(out, 1, 0).r == 0
+    assert px(out, 2, 0).r == 255
+    assert px(out, 3, 0).r == 255
+}
+
+test "contrast stretch with zero points is identity" {
+    let out = apply_contrast_stretch(contrast_strip(), 0.0, 0.0)
+    assert px(out, 0, 0).r == 0
+    assert px(out, 1, 0).r == 64
+    assert px(out, 2, 0).r == 128
+    assert px(out, 3, 0).r == 255
+}
+
+test "contrast stretch preserves alpha" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 110, b: 120, a: 77 })
+    let out = apply_contrast_stretch(img, 0.0, 0.0)
+    assert out.pixels[0] == 100 && out.pixels[1] == 110 && out.pixels[2] == 120
+    assert out.pixels[3] == 77
+}
+
+test "level colors maps each channel between endpoint colors" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 150, b: 200, a: 128 })
+    let black = Rgba { r: 0, g: 50, b: 100, a: 255 }
+    let white = Rgba { r: 200, g: 150, b: 250, a: 255 }
+    let out = apply_level_colors(img, black, white)
+    assert out.pixels[0] == 128
+    assert out.pixels[1] == 255
+    assert out.pixels[2] == 170
+    assert out.pixels[3] == 128
+}
+
+test "level colors clamps out of range values" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 250, b: 128, a: 255 })
+    let out = apply_level_colors(img, Rgba { r: 50, g: 50, b: 50, a: 255 }, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    assert out.pixels[0] == 0
+    assert out.pixels[1] == 255
+    assert out.pixels[2] == 133
+}
+
+test "black threshold zeroes dark pixels and preserves alpha" {
+    let img = blank_image(2, 1, Rgba { r: 50, g: 50, b: 50, a: 200 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 1, 0, 2, Rgba { r: 200, g: 200, b: 200, a: 100 })
+    let out = apply_black_threshold(img, 100.0)
+    assert out.pixels[0] == 0 && out.pixels[1] == 0 && out.pixels[2] == 0 && out.pixels[3] == 200
+    assert out.pixels[4] == 200 && out.pixels[5] == 200 && out.pixels[6] == 200 && out.pixels[7] == 100
+}
+
+test "white threshold fills bright pixels and preserves alpha" {
+    let img = blank_image(2, 1, Rgba { r: 50, g: 50, b: 50, a: 200 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 1, 0, 2, Rgba { r: 200, g: 200, b: 200, a: 100 })
+    let out = apply_white_threshold(img, 100.0)
+    assert out.pixels[0] == 50 && out.pixels[1] == 50 && out.pixels[2] == 50 && out.pixels[3] == 200
+    assert out.pixels[4] == 255 && out.pixels[5] == 255 && out.pixels[6] == 255 && out.pixels[7] == 100
+}
+
+test "auto gamma brightens dark image to mid mean" {
+    let img = blank_image(1, 1, Rgba { r: 64, g: 64, b: 64, a: 128 })
+    let out = apply_auto_gamma(img)
+    assert out.pixels[0] == 128 && out.pixels[1] == 128 && out.pixels[2] == 128
+    assert out.pixels[3] == 128
+}
+
+test "auto gamma darkens bright image" {
+    let img = blank_image(1, 1, Rgba { r: 192, g: 192, b: 192, a: 255 })
+    let out = apply_auto_gamma(img)
+    assert out.pixels[0] == 128 && out.pixels[1] == 128 && out.pixels[2] == 128
+}
+
+test "auto gamma leaves constant extremes unchanged" {
+    let black = blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let b_out = apply_auto_gamma(black)
+    assert b_out.pixels[0] == 0 && b_out.pixels[1] == 0 && b_out.pixels[2] == 0
+    let white = blank_image(1, 1, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let w_out = apply_auto_gamma(white)
+    assert w_out.pixels[0] == 255 && w_out.pixels[1] == 255 && w_out.pixels[2] == 255
+}
+
+test "clamp is identity for eight bit pixels" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 40 })
+    let out = apply_clamp(img)
+    assert out.pixels[0] == 10 && out.pixels[1] == 20 && out.pixels[2] == 30 && out.pixels[3] == 40
+}
+
+test "white balance neutralizes warm cast" {
+    let img = blank_image(1, 1, Rgba { r: 200, g: 180, b: 160, a: 77 })
+    let out = apply_white_balance(img)
+    assert out.pixels[0] == 186 && out.pixels[1] == 183 && out.pixels[2] == 179
+    assert out.pixels[3] == 77
+}
+
+test "white balance leaves neutral gray unchanged" {
+    let img = blank_image(1, 1, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let out = apply_white_balance(img)
+    assert out.pixels[0] == 128 && out.pixels[1] == 128 && out.pixels[2] == 128
+}

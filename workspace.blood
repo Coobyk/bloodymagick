@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "pkg/jxl", "pkg/svg"]
+    toolchain: "0.0.28"
+}

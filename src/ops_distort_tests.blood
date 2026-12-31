@@ -1,0 +1,99 @@
+namespace app
+
+fn distort_test_image() -> image.Image {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    img
+}
+
+test "distort srt identity copies image" {
+    let img = distort_test_image()
+    let out = apply_distort_srt(img, 1.0, 0.0, 0.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    assert out.w == 2 && out.h == 2
+    let i: u64 = 0
+    while i < 16 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "distort srt rotates 90 clockwise" {
+    let img = distort_test_image()
+    let out = apply_distort_srt(img, 1.0, 90.0, 0.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    assert out.pixels[0] == 0 && out.pixels[2] == 255
+    assert out.pixels[4] == 255 && out.pixels[6] == 0
+    assert out.pixels[8] == 255 && out.pixels[9] == 255 && out.pixels[10] == 255
+    assert out.pixels[12] == 0 && out.pixels[13] == 255 && out.pixels[14] == 0
+}
+
+test "distort srt translation and background" {
+    let bg = Rgba { r: 9, g: 9, b: 9, a: 255 }
+    let img = distort_test_image()
+    let out = apply_distort_srt(img, 1.0, 0.0, 1.0, 0.0, bg)
+    assert out.pixels[4] == 255 && out.pixels[6] == 0
+    assert out.pixels[0] == 9 && out.pixels[1] == 9 && out.pixels[2] == 9
+    let far = apply_distort_srt(img, 1.0, 0.0, 100.0, 0.0, bg)
+    assert far.pixels[0] == 9 && far.pixels[1] == 9 && far.pixels[2] == 9
+}
+
+test "distort srt scale samples bilinearly" {
+    let img = distort_test_image()
+    let out = apply_distort_srt(img, 2.0, 0.0, 0.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    assert out.pixels[0] == 159 && out.pixels[1] == 64 && out.pixels[2] == 64
+    assert out.pixels[3] == 255
+    let tiny = apply_distort_srt(img, 0.0, 0.0, 0.0, 0.0, Rgba { r: 7, g: 7, b: 7, a: 7 })
+    assert tiny.pixels[0] == 7 && tiny.pixels[3] == 7
+}
+
+test "distort affine identity and translation" {
+    let img = distort_test_image()
+    let same = apply_distort_affine(img, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    let i: u64 = 0
+    while i < 16 {
+        assert same.pixels[i] == img.pixels[i]
+        i += 1
+    }
+    let moved = apply_distort_affine(img, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    assert moved.pixels[4] == 255 && moved.pixels[6] == 0
+    assert moved.pixels[0] == 0 && moved.pixels[3] == 0
+}
+
+test "distort affine zoom matches srt scale" {
+    let img = distort_test_image()
+    let srt = apply_distort_srt(img, 2.0, 0.0, 0.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let aff = apply_distort_affine(img, 2.0, 0.0, -0.5, 0.0, 2.0, -0.5, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    assert aff.pixels[0] == srt.pixels[0] && aff.pixels[1] == srt.pixels[1] && aff.pixels[2] == srt.pixels[2]
+    assert aff.pixels[5] == srt.pixels[5]
+}
+
+test "distort affine rejects degenerate matrix" {
+    let img = distort_test_image()
+    let r: Result<image.Image, Error> = try { .Ok(apply_distort_affine(img, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })?) } catch { err => .Err(err) }
+    assert r is .Err(.BadGeometry)
+}
+
+test "distort perspective identity and scale" {
+    let img = distort_test_image()
+    let pts: Vec<f64> = [0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64].to_vec()
+    let same = apply_distort_perspective(img, pts, pts, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    assert same.pixels[0] == 255 && same.pixels[2] == 0
+    assert same.pixels[5] == 255 && same.pixels[6] == 0
+    assert same.pixels[12] == 255 && same.pixels[13] == 255 && same.pixels[14] == 255
+    let big: Vec<f64> = [0.0f64, 0.0f64, 3.0f64, 0.0f64, 0.0f64, 3.0f64, 3.0f64, 3.0f64].to_vec()
+    let scaled = apply_distort_perspective(img, pts, big, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    assert scaled.pixels[0] == 255 && scaled.pixels[1] == 0 && scaled.pixels[2] == 0
+    assert scaled.pixels[4] == 170 && scaled.pixels[5] == 85 && scaled.pixels[6] == 0
+    assert scaled.pixels[12] == 142 && scaled.pixels[13] == 85 && scaled.pixels[14] == 85
+}
+
+test "distort perspective rejects short control points" {
+    let img = distort_test_image()
+    let pts: Vec<f64> = [0.0f64, 0.0f64, 1.0f64, 1.0f64].to_vec()
+    let r: Result<image.Image, Error> = try { .Ok(apply_distort_perspective(img, pts, pts, Rgba { r: 0, g: 0, b: 0, a: 0 })?) } catch { err => .Err(err) }
+    assert r is .Err(.BadGeometry)
+}
+

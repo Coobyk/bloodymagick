@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/viff.tap for palette/direct paths.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" -size 8x6 gradient:red-blue "$TMP/gradient.ppm" >/dev/null 2>&1
+"$MAGICK" "$TMP/gradient.ppm" "$TMP/gradient.viff" >/dev/null 2>&1
+"$MAGICK" "$TMP/gradient.viff" "$TMP/gradient-out.ppm" >/dev/null 2>&1
+tap_eq "VIFF dimensions" "8x6" "$(identify -format '%wx%h' "$TMP/gradient.viff" 2>/dev/null)"
+tap_run "VIFF palette round trips" "$MAGICK" compare "$TMP/gradient.ppm" "$TMP/gradient-out.ppm"
+
+"$MAGICK" "$FIXTURES/photo-like.jpg" "$TMP/photo.ppm" >/dev/null 2>&1
+"$MAGICK" "$TMP/photo.ppm" "$TMP/photo.viff" >/dev/null 2>&1
+"$MAGICK" "$TMP/photo.viff" "$TMP/photo-out.ppm" >/dev/null 2>&1
+tap_run "VIFF direct-color round trips" "$MAGICK" compare "$TMP/photo.ppm" "$TMP/photo-out.ppm"
+
+tap_finish

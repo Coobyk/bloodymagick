@@ -1,0 +1,165 @@
+namespace app
+
+test "color matrix 3x3 swaps channels and keeps alpha" {
+    let img = blank_image(1, 1, Rgba { r: 200, g: 100, b: 50, a: 128 })
+    let m = apply_color_matrix(img, [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+    assert m.pixels[0] == 50 && m.pixels[1] == 200 && m.pixels[2] == 100
+    assert m.pixels[3] == 128
+}
+
+test "color matrix 4x4 scales alpha" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 100 })
+    let m = apply_color_matrix(img, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5])?
+    assert m.pixels[0] == 10 && m.pixels[1] == 20 && m.pixels[2] == 30
+    assert m.pixels[3] == 50
+}
+
+test "color matrix 5x5 applies normalized offsets" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let m = apply_color_matrix(img, [1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.1, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])?
+    assert m.pixels[0] == 138
+    assert m.pixels[1] == 20
+    assert m.pixels[2] == 5
+    assert m.pixels[3] == 255
+}
+
+test "color matrix rejects unsupported sizes" {
+    let img = blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let bad: Result<image.Image, Error> = try { .Ok(apply_color_matrix(img, [1.0, 0.0, 0.0, 0.0])?) } catch { err => .Err(err) }
+    assert bad is .Err(.BadGeometry)
+    let bad2: Result<image.Image, Error> = try { .Ok(apply_color_matrix(img, [1.0, 0.0, 0.0, 0.0, 1.0])?) } catch { err => .Err(err) }
+    assert bad2 is .Err(.BadGeometry)
+}
+
+fn clut_vertical() -> image.Image {
+    let clut = blank_image(1, 256, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = clut.pixels.slice_mut(0, 1024)
+    let y: u32 = 0
+    while y < 256 {
+        set_px(mut dst, 0, y, 1, Rgba { r: y.to_u8(), g: y.to_u8(), b: y.to_u8(), a: 255 })
+        y += 1
+    }
+    clut
+}
+
+fn clut_horizontal() -> image.Image {
+    let clut = blank_image(256, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = clut.pixels.slice_mut(0, 1024)
+    let x: u32 = 0
+    while x < 256 {
+        let v = x.to_u8()
+        set_px(mut dst, x, 0, 256, Rgba { r: v, g: 255 - v, b: 128, a: 255 })
+        x += 1
+    }
+    clut
+}
+
+test "clut maps each channel through a vertical gradient" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 128, b: 250, a: 77 })
+    let out = apply_clut(img, clut_vertical())?
+    assert out.pixels[0] == 10 && out.pixels[1] == 128 && out.pixels[2] == 250
+    assert out.pixels[3] == 255
+}
+
+test "clut maps each channel through a horizontal gradient" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let out = apply_clut(img, clut_horizontal())?
+    assert out.pixels[0] == 10 && out.pixels[1] == 235 && out.pixels[2] == 128
+    assert out.pixels[3] == 255
+}
+
+test "clut rejects malformed images" {
+    let img = blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let empty = image.Image { w: 0, h: 0, pixels: Vec.filled(0, 0) }
+    let bad: Result<image.Image, Error> = try { .Ok(apply_clut(img, empty)?) } catch { err => .Err(err) }
+    assert bad is .Err(.Malformed)
+}
+
+test "histogram image draws 256x200 overlaid channel bars" {
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 2, 0, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let h = histogram_image(img)
+    assert h.w == 256 && h.h == 200
+    let p00 = px(h, 0, 0)
+    assert p00.r == 255 && p00.g == 255 && p00.b == 255 && p00.a == 255
+    let low = px(h, 255, 99)
+    assert low.r == 0 && low.g == 0 && low.b == 0
+    let high = px(h, 255, 100)
+    assert high.r == 255 && high.g == 255 && high.b == 255
+    let empty = px(h, 1, 199)
+    assert empty.r == 0 && empty.g == 0 && empty.b == 0
+}
+
+test "unique colors emits a sorted 1-row image" {
+    let img = blank_image(2, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    let u = unique_colors(img)
+    assert u.w == 3 && u.h == 1
+    let c0 = px(u, 0, 0)
+    let c1 = px(u, 1, 0)
+    let c2 = px(u, 2, 0)
+    assert c0.r == 0 && c0.g == 0 && c0.b == 255
+    assert c1.r == 0 && c1.g == 255 && c1.b == 0
+    assert c2.r == 255 && c2.g == 0 && c2.b == 0
+    assert c0.a == 255 && c1.a == 255 && c2.a == 255
+}
+
+test "unique colors collapses duplicates" {
+    let img = blank_image(2, 1, Rgba { r: 9, g: 8, b: 7, a: 6 })
+    let u = unique_colors(img)
+    assert u.w == 1 && u.h == 1
+    let c = px(u, 0, 0)
+    assert c.r == 9 && c.g == 8 && c.b == 7 && c.a == 6
+}
+
+test "channel mask parsing" {
+    assert parse_channel_mask("rgb") is .Some(.RGB)
+    assert parse_channel_mask("  Red ") is .Some(.R)
+    assert parse_channel_mask("green") is .Some(.G)
+    assert parse_channel_mask("blue") is .Some(.B)
+    assert parse_channel_mask("alpha") is .Some(.A)
+    assert parse_channel_mask("rgba") is .Some(.RGBA)
+    assert parse_channel_mask("all") is .Some(.All)
+    assert parse_channel_mask("nope") is .None
+}
+
+test "channel mask zeroes unselected channels" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 40 })
+    let rgb = mask_channels(img, .RGB)
+    assert rgb.pixels[0] == 10 && rgb.pixels[1] == 20 && rgb.pixels[2] == 30 && rgb.pixels[3] == 0
+    let r = mask_channels(img, .R)
+    assert r.pixels[0] == 10 && r.pixels[1] == 0 && r.pixels[2] == 0 && r.pixels[3] == 0
+    let a = mask_channels(img, .A)
+    assert a.pixels[0] == 0 && a.pixels[1] == 0 && a.pixels[2] == 0 && a.pixels[3] == 40
+    let all = mask_channels(img, .All)
+    assert all.pixels[0] == 10 && all.pixels[1] == 20 && all.pixels[2] == 30 && all.pixels[3] == 40
+}
+
+test "channel mask selects gray as rgb without alpha" {
+    assert parse_channel_mask("gray") is .Some(.Gray)
+    assert parse_channel_mask("grey") is .Some(.Gray)
+    let img = blank_image(1, 1, Rgba { r: 1, g: 2, b: 3, a: 4 })
+    let g = mask_channels(img, .Gray)
+    assert g.pixels[0] == 1 && g.pixels[1] == 2 && g.pixels[2] == 3 && g.pixels[3] == 0
+}
+
+test "channel mask scopes negate to a single channel" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 40 })
+    let negated = apply_negate(img)
+    let r = apply_channel_mask(img, negated, .R)
+    assert r.pixels[0] == 245 && r.pixels[1] == 20 && r.pixels[2] == 30 && r.pixels[3] == 40
+    let a = apply_channel_mask(img, negated, .A)
+    assert a.pixels[0] == 10 && a.pixels[1] == 20 && a.pixels[2] == 30 && a.pixels[3] == 40
+    let rgb = apply_channel_mask(img, negated, .RGB)
+    assert rgb.pixels[0] == 245 && rgb.pixels[1] == 235 && rgb.pixels[2] == 225 && rgb.pixels[3] == 40
+}
+
+test "channel mask all keeps transformed pixel" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 40 })
+    let negated = apply_negate(img)
+    let out = apply_channel_mask(img, negated, .All)
+    assert out.pixels[0] == 245 && out.pixels[1] == 235 && out.pixels[2] == 225 && out.pixels[3] == 40
+}

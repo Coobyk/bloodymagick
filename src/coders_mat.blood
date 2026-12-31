@@ -1,0 +1,382 @@
+namespace app
+
+// MATLAB .mat level 5 reader/writer for real numeric 2-D/3-D arrays.
+// Arrays are stored column-major; uint8 arrays are written and 2-D grayscale
+// or 3-D RGB matrices are read back into an image.
+
+const MAT_HEADER_SIZE: u64 = 128
+const MAT_MAGIC_TEXT: str = "MATLAB 5.0 MAT-file"
+const MAT_MAX_PIXELS: u64 = 50_000_000
+
+const MAT_MI_INT8: u32 = 1
+const MAT_MI_UINT8: u32 = 2
+const MAT_MI_INT16: u32 = 3
+const MAT_MI_UINT16: u32 = 4
+const MAT_MI_INT32: u32 = 5
+const MAT_MI_UINT32: u32 = 6
+const MAT_MI_SINGLE: u32 = 7
+const MAT_MI_DOUBLE: u32 = 9
+const MAT_MI_INT64: u32 = 12
+const MAT_MI_UINT64: u32 = 13
+const MAT_MI_MATRIX: u32 = 14
+const MAT_MI_COMPRESSED: u32 = 15
+
+const MAT_MX_DOUBLE: u32 = 6
+const MAT_MX_SINGLE: u32 = 7
+const MAT_MX_INT8: u32 = 8
+const MAT_MX_UINT8: u32 = 9
+const MAT_MX_INT16: u32 = 10
+const MAT_MX_UINT16: u32 = 11
+const MAT_MX_INT32: u32 = 12
+const MAT_MX_UINT32: u32 = 13
+const MAT_MX_INT64: u32 = 14
+const MAT_MX_UINT64: u32 = 15
+
+@derive(Copy)
+struct MatTag {
+    kind: u32
+    count: u64
+    data_at: u64
+    next: u64
+}
+
+fn mat_u16_at(bytes: [u8], at: u64, big: bool) -> u16 {
+    if big {
+        (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+    } else {
+        bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+    }
+}
+
+fn mat_u32_at(bytes: [u8], at: u64, big: bool) -> u32 {
+    if big {
+        (bytes[at].to_u32() << 24)
+            | (bytes[at + 1].to_u32() << 16)
+            | (bytes[at + 2].to_u32() << 8)
+            | bytes[at + 3].to_u32()
+    } else {
+        bytes[at].to_u32()
+            | (bytes[at + 1].to_u32() << 8)
+            | (bytes[at + 2].to_u32() << 16)
+            | (bytes[at + 3].to_u32() << 24)
+    }
+}
+
+fn mat_u64_at(bytes: [u8], at: u64, big: bool) -> u64 {
+    if big {
+        (mat_u32_at(bytes, at, big).to_u64() << 32) | mat_u32_at(bytes, at + 4, big).to_u64()
+    } else {
+        mat_u32_at(bytes, at, big).to_u64() | (mat_u32_at(bytes, at + 4, big).to_u64() << 32)
+    }
+}
+
+fn mat_f32_bits(bits: u32) -> f64 {
+    let sign: f64 = if (bits >> 31) != 0 { -1.0 } else { 1.0 }
+    let exp = (bits >> 23) & 0xFF
+    let frac = bits & 0x7F_FFFF
+    if exp == 255 {
+        if frac == 0 {
+            if sign < 0.0 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return 0.0
+    }
+    if exp == 0 {
+        return sign * (frac.to_f64() / 8388608.0) * std.f64.exp2(-126.0)
+    }
+    sign * (1.0 + frac.to_f64() / 8388608.0) * std.f64.exp2((exp.to_i64() - 127).to_f64())
+}
+
+fn mat_f64_bits(bits: u64) -> f64 {
+    let sign: f64 = if (bits >> 63) != 0 { -1.0 } else { 1.0 }
+    let exp = (bits >> 52) & 0x7FF
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF
+    if exp == 2047 {
+        if frac == 0 {
+            if sign < 0.0 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return 0.0
+    }
+    if exp == 0 {
+        return sign * (frac.to_f64() / 4503599627370496.0) * std.f64.exp2(-1022.0)
+    }
+    sign * (1.0 + frac.to_f64() / 4503599627370496.0) * std.f64.exp2((exp.to_i64() - 1023).to_f64())
+}
+
+fn mat_header_ok(bytes: [u8]) -> bool {
+    let sig = std.bytes.of_str(MAT_MAGIC_TEXT)
+    if bytes.len() < sig.len() { return false }
+    let i: u64 = 0
+    while i < sig.len() {
+        if bytes[i] != sig[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn mat_tag(bytes: [u8], at: u64, big: bool) -> MatTag fails { Error } {
+    if at + 8 > bytes.len() { fail .Malformed }
+    let word = mat_u32_at(bytes, at, big)
+    if (word >> 16) != 0 {
+        let kind = word & 0xFFFF
+        let count = (word >> 16).to_u64()
+        if count == 0 || count > 4 || at + 4 + count > bytes.len() { fail .Malformed }
+        return MatTag { kind: kind, count: count, data_at: at + 4, next: at + 8 }
+    }
+    let kind = word
+    let count = mat_u32_at(bytes, at + 4, big).to_u64()
+    let padded = ((count + 7) / 8) * 8
+    if padded < count || at + 8 + padded < at || at + 8 + padded > bytes.len() { fail .Malformed }
+    MatTag { kind: kind, count: count, data_at: at + 8, next: at + 8 + padded }
+}
+
+fn mat_elem_size(kind: u32) -> u64 {
+    if kind == MAT_MI_INT8 || kind == MAT_MI_UINT8 { return 1 }
+    if kind == MAT_MI_INT16 || kind == MAT_MI_UINT16 { return 2 }
+    if kind == MAT_MI_INT32 || kind == MAT_MI_UINT32 || kind == MAT_MI_SINGLE { return 4 }
+    if kind == MAT_MI_DOUBLE || kind == MAT_MI_INT64 || kind == MAT_MI_UINT64 { return 8 }
+    0
+}
+
+fn mat_u64_to_f64(u: u64) -> f64 {
+    let hi = (u >> 32).to_f64()
+    let lo = (u & 0xFFFF_FFFF).to_f64()
+    hi * 4294967296.0 + lo
+}
+
+fn mat_read_value(bytes: [u8], at: u64, kind: u32, big: bool) -> f64 {
+    if kind == MAT_MI_UINT8 { return bytes[at].to_f64() }
+    if kind == MAT_MI_INT8 {
+        let v = bytes[at].to_u32()
+        if v >= 128 { return v.to_f64() - 256.0 }
+        return v.to_f64()
+    }
+    if kind == MAT_MI_UINT16 { return mat_u16_at(bytes, at, big).to_f64() }
+    if kind == MAT_MI_INT16 {
+        let v = mat_u16_at(bytes, at, big).to_u64()
+        if v >= 32768 { return v.to_f64() - 65536.0 }
+        return v.to_f64()
+    }
+    if kind == MAT_MI_UINT32 { return mat_u32_at(bytes, at, big).to_f64() }
+    if kind == MAT_MI_INT32 {
+        let v = mat_u32_at(bytes, at, big).to_u64()
+        if v >= 2147483648 { return v.to_f64() - 4294967296.0 }
+        return v.to_f64()
+    }
+    if kind == MAT_MI_UINT64 { return mat_u64_to_f64(mat_u64_at(bytes, at, big)) }
+    if kind == MAT_MI_INT64 {
+        let u = mat_u64_at(bytes, at, big)
+        let f = mat_u64_to_f64(u)
+        if (u >> 63) != 0 { return f - 18446744073709551616.0 }
+        return f
+    }
+    if kind == MAT_MI_SINGLE { return mat_f32_bits(mat_u32_at(bytes, at, big)) }
+    if kind == MAT_MI_DOUBLE { return mat_f64_bits(mat_u64_at(bytes, at, big)) }
+    0.0
+}
+
+fn mat_to_byte(v: f64, kind: u32) -> u8 {
+    if kind == MAT_MI_DOUBLE || kind == MAT_MI_SINGLE {
+        return std.f64.clamp(v * 255.0, 0.0, 255.0).round().to_u8()
+    }
+    if kind == MAT_MI_UINT8 { return std.f64.clamp(v, 0.0, 255.0).round().to_u8() }
+    if kind == MAT_MI_INT8 { return std.f64.clamp(v * (255.0 / 127.0), 0.0, 255.0).round().to_u8() }
+    if kind == MAT_MI_UINT16 { return std.f64.clamp(v * (255.0 / 65535.0), 0.0, 255.0).round().to_u8() }
+    if kind == MAT_MI_INT16 { return std.f64.clamp(v * (255.0 / 32767.0), 0.0, 255.0).round().to_u8() }
+    if kind == MAT_MI_UINT32 { return std.f64.clamp(v * (255.0 / 4294967295.0), 0.0, 255.0).round().to_u8() }
+    if kind == MAT_MI_INT32 { return std.f64.clamp(v * (255.0 / 2147483647.0), 0.0, 255.0).round().to_u8() }
+    if kind == MAT_MI_UINT64 { return std.f64.clamp(v / 72340172838076673.0, 0.0, 255.0).round().to_u8() }
+    if kind == MAT_MI_INT64 { return std.f64.clamp(v / 36170086419038336.0, 0.0, 255.0).round().to_u8() }
+    std.f64.clamp(v, 0.0, 255.0).round().to_u8()
+}
+
+fn mat_sample_byte(bytes: [u8], data_at: u64, kind: u32, elem: u64, index: u64, big: bool) -> u8 {
+    let at = data_at + index * elem
+    mat_to_byte(mat_read_value(bytes, at, kind, big), kind)
+}
+
+fn mat_build_image(
+    bytes: [u8],
+    data_at: u64,
+    kind: u32,
+    rows: u64,
+    cols: u64,
+    channels: u64,
+    big: bool,
+) -> image.Image fails { Error } {
+    let elem = mat_elem_size(kind)
+    if elem == 0 { fail .UnsupportedFormat }
+    if channels != 1 && channels != 2 && channels != 3 && channels != 4 { fail .UnsupportedFormat }
+    let total = rows * cols
+    if total > MAT_MAX_PIXELS { fail .PixelLimit }
+    let plane = total
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let y: u64 = 0
+    while y < rows {
+        let x: u64 = 0
+        while x < cols {
+            let base = y + rows * x
+            let r = mat_sample_byte(bytes, data_at, kind, elem, base, big)
+            let pixel: Rgba = if channels == 1 {
+                Rgba { r: r, g: r, b: r, a: 255 }
+            } else if channels == 2 {
+                let alpha = mat_sample_byte(bytes, data_at, kind, elem, base + plane, big)
+                Rgba { r: r, g: r, b: r, a: alpha }
+            } else if channels == 3 {
+                let g = mat_sample_byte(bytes, data_at, kind, elem, base + plane, big)
+                let b = mat_sample_byte(bytes, data_at, kind, elem, base + plane * 2, big)
+                Rgba { r: r, g: g, b: b, a: 255 }
+            } else {
+                let g = mat_sample_byte(bytes, data_at, kind, elem, base + plane, big)
+                let b = mat_sample_byte(bytes, data_at, kind, elem, base + plane * 2, big)
+                let alpha = mat_sample_byte(bytes, data_at, kind, elem, base + plane * 3, big)
+                Rgba { r: r, g: g, b: b, a: alpha }
+            }
+            set_px(mut dst, x.to_u32(), y.to_u32(), cols.to_u32(), pixel)
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: cols.to_u32(), h: rows.to_u32(), pixels: move pixels }
+}
+
+fn mat_decode_matrix(bytes: [u8], start: u64, size: u64, big: bool) -> image.Image fails { Error } {
+    if start + size < start || start + size > bytes.len() { fail .Malformed }
+    let limit = start + size
+    let flags_tag = mat_tag(bytes, start, big)?
+    if flags_tag.kind != MAT_MI_UINT32 && flags_tag.kind != MAT_MI_INT32 { fail .Malformed }
+    if flags_tag.count < 4 || flags_tag.data_at + 4 > limit { fail .Malformed }
+    let flags_word = mat_u32_at(bytes, flags_tag.data_at, big)
+    let class = flags_word & 0xFF
+    if class < MAT_MX_DOUBLE || class > MAT_MX_UINT64 { fail .UnsupportedFormat }
+    let dims_tag = mat_tag(bytes, flags_tag.next, big)?
+    if dims_tag.kind != MAT_MI_INT32 || dims_tag.count < 8 || dims_tag.count % 4 != 0 { fail .Malformed }
+    if dims_tag.data_at + dims_tag.count > limit { fail .Malformed }
+    let ndims = dims_tag.count / 4
+    if ndims != 2 && ndims != 3 { fail .UnsupportedFormat }
+    let rows = mat_u32_at(bytes, dims_tag.data_at, big).to_u64()
+    let cols = mat_u32_at(bytes, dims_tag.data_at + 4, big).to_u64()
+    let channels: u64 = if ndims == 3 { mat_u32_at(bytes, dims_tag.data_at + 8, big).to_u64() } else { 1 }
+    if rows == 0 || cols == 0 || channels == 0 { fail .Malformed }
+    if rows * cols > MAT_MAX_PIXELS { fail .PixelLimit }
+    let name_tag = mat_tag(bytes, dims_tag.next, big)?
+    let pos = name_tag.next
+    if pos >= limit { fail .Malformed }
+    let data_tag = mat_tag(bytes, pos, big)?
+    if data_tag.kind == MAT_MI_COMPRESSED { fail .UnsupportedFormat }
+    let elem = mat_elem_size(data_tag.kind)
+    if elem == 0 { fail .UnsupportedFormat }
+    let samples = rows * cols * channels
+    if samples > MAT_MAX_PIXELS * 4 { fail .PixelLimit }
+    if data_tag.count / elem < samples { fail .Malformed }
+    mat_build_image(bytes, data_tag.data_at, data_tag.kind, rows, cols, channels, big)?
+}
+
+pub fn decode_mat(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < MAT_HEADER_SIZE { fail .Malformed }
+    if !mat_header_ok(bytes) { fail .UnsupportedFormat }
+    let endian = mat_big_endian(bytes)
+    if endian is .None { fail .Malformed }
+    let big: bool = match endian {
+        .Some(v) => v,
+        .None => false,
+    }
+    let pos: u64 = MAT_HEADER_SIZE
+    while pos + 8 <= bytes.len() {
+        let tag = mat_tag(bytes, pos, big)?
+        if tag.kind == MAT_MI_MATRIX {
+            return mat_decode_matrix(bytes, tag.data_at, tag.count, big)?
+        }
+        if tag.kind == MAT_MI_COMPRESSED { fail .UnsupportedFormat }
+        if tag.next <= pos { fail .Malformed }
+        pos = tag.next
+    }
+    fail .Malformed
+}
+
+fn mat_big_endian(bytes: [u8]) -> Option<bool> {
+    if bytes[126] == 'I' && bytes[127] == 'M' { return Option.Some(false) }
+    if bytes[126] == 'M' && bytes[127] == 'I' { return Option.Some(true) }
+    Option.None
+}
+
+fn mat_push_element(mut out: std.bytes.Bytes, kind: u32, data: [u8]) {
+    out.push_u32_le(kind)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    let pad = (8 - (data.len() % 8)) % 8
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte(0)
+        i += 1
+    }
+}
+
+pub fn encode_mat(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let gray = image_is_grayscale(img)
+    let channels: u64 = if gray { 1 } else { 3 }
+    let rows = img.h.to_u64()
+    let cols = img.w.to_u64()
+    let plane = rows * cols
+    let samples = plane * channels
+    let body = std.bytes.Bytes.with_capacity(64 + samples)
+    let flags = std.bytes.Bytes.with_capacity(8)
+    flags.push_u32_le(MAT_MX_UINT8)
+    flags.push_u32_le(0)
+    mat_push_element(mut body, MAT_MI_UINT32, flags.into_vec())
+    let dims = std.bytes.Bytes.with_capacity(12)
+    dims.push_u32_le(img.h)
+    dims.push_u32_le(img.w)
+    if channels == 3 { dims.push_u32_le(3) }
+    mat_push_element(mut body, MAT_MI_INT32, dims.into_vec())
+    let name: Vec<u8> = Vec.with_capacity(0)
+    mat_push_element(mut body, MAT_MI_INT8, name)
+    let data: Vec<u8> = Vec.filled(samples, 0)
+    let dst = data.slice_mut(0, data.len())
+    let y: u64 = 0
+    while y < rows {
+        let x: u64 = 0
+        while x < cols {
+            let base = (y * cols + x) * 4
+            let index = y + rows * x
+            dst[index] = img.pixels[base]
+            if channels == 3 {
+                dst[plane + index] = img.pixels[base + 1]
+                dst[plane * 2 + index] = img.pixels[base + 2]
+            }
+            x += 1
+        }
+        y += 1
+    }
+    mat_push_element(mut body, MAT_MI_UINT8, data)
+    let payload = body.into_vec()
+    let out = std.bytes.Bytes.with_capacity(MAT_HEADER_SIZE + 16 + payload.len())
+    let text = std.bytes.of_str("MATLAB 5.0 MAT-file, Platform: bloodymagick, Created by: bloodymagick")
+    let i: u64 = 0
+    while i < 116 {
+        if i < text.len() { out.push_byte(text[i]) } else { out.push_byte(' ') }
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_byte(0)
+    out.push_byte(1)
+    out.push_byte('I')
+    out.push_byte('M')
+    out.push_u32_le(MAT_MI_MATRIX)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    let pad = (8 - (payload.len() % 8)) % 8
+    i = 0
+    while i < pad {
+        out.push_byte(0)
+        i += 1
+    }
+    out.into_vec()
+}

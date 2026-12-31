@@ -1,0 +1,594 @@
+namespace app
+
+test "image16 scale quantum helpers round trip" {
+    let v: u32 = 0
+    while v < 256 {
+        let short = scale_quantum_to_short(v.to_u8())
+        assert short == (v * 257).to_u16()
+        assert scale_short_to_char(short) == v.to_u8()
+        v += 1
+    }
+    assert scale_quantum_to_short(0) == 0
+    assert scale_quantum_to_short(255) == 65535
+    assert scale_short_to_char(0) == 0
+    assert scale_short_to_char(65535) == 255
+    assert scale_short_to_char(257 * 128) == 128
+    assert scale_short_to_char(65535 / 2) == 127
+    assert scale_short_to_char(32768) == 127
+}
+
+test "image16 rgba8 conversion round trips" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let pixels = img.pixels.slice_mut(0, 8)
+    set_px(mut pixels, 0, 0, 2, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut pixels, 1, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 16 })
+    let img16 = Image16.from_rgba8(img)
+    assert img16.w == 2 && img16.h == 1
+    assert img16.samples.len() == 8
+    assert img16.samples[0] == 257
+    assert img16.samples[1] == 514
+    assert img16.samples[2] == 771
+    assert img16.samples[3] == 65535
+    assert img16.samples[4] == 200 * 257
+    assert img16.samples[7] == 16 * 257
+    let back = Image16.to_rgba8(img16)
+    assert back.w == 2 && back.h == 1
+    assert px(back, 0, 0).r == 1 && px(back, 0, 0).g == 2 && px(back, 0, 0).b == 3 && px(back, 0, 0).a == 255
+    let p = px(back, 1, 0)
+    assert p.r == 200 && p.g == 100 && p.b == 50 && p.a == 16
+}
+
+test "pnm16 p5 preserves full samples" {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("P5\n2 1\n65535\n")
+    out.push_byte(0x12)
+    out.push_byte(0x34)
+    out.push_byte(0xFF)
+    out.push_byte(0x80)
+    let img = decode_pnm16(out.into_vec())?
+    assert img.w == 2 && img.h == 1
+    assert img.samples.len() == 8
+    assert img.samples[0] == 0x1234
+    assert img.samples[1] == 0x1234
+    assert img.samples[2] == 0x1234
+    assert img.samples[3] == 65535
+    assert img.samples[4] == 0xFF80
+    assert img.samples[7] == 65535
+}
+
+test "pnm16 p6 preserves full rgb samples" {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("P6\n1 1\n65535\n")
+    out.push_byte(0x01)
+    out.push_byte(0x00)
+    out.push_byte(0x80)
+    out.push_byte(0x7F)
+    out.push_byte(0xFF)
+    out.push_byte(0xFE)
+    let img = decode_pnm16(out.into_vec())?
+    assert img.w == 1 && img.h == 1
+    assert img.samples[0] == 0x0100
+    assert img.samples[1] == 0x807F
+    assert img.samples[2] == 0xFFFE
+    assert img.samples[3] == 65535
+}
+
+test "pnm16 pam round trips through rgba8" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    out.push_byte(0x12)
+    out.push_byte(0x34)
+    out.push_byte(0x56)
+    out.push_byte(0x78)
+    out.push_byte(0x9A)
+    out.push_byte(0xBC)
+    out.push_byte(0xDE)
+    out.push_byte(0xF0)
+    let pam = out.into_vec()
+    let img = decode_pnm16(pam.clone())?
+    assert img.w == 1 && img.h == 1
+    assert img.samples[0] == 0x1234 && img.samples[1] == 0x5678
+    assert img.samples[2] == 0x9ABC && img.samples[3] == 0xDEF0
+    let eight = Image16.to_rgba8(img)
+    let p = px(eight, 0, 0)
+    assert p.r == scale_short_to_char(0x1234)
+    assert p.g == scale_short_to_char(0x5678)
+    assert p.b == scale_short_to_char(0x9ABC)
+    assert p.a == scale_short_to_char(0xDEF0)
+    let legacy = decode_pnm(pam)?
+    let lp = px(legacy, 0, 0)
+    assert lp.r == p.r && lp.g == p.g && lp.b == p.b && lp.a == p.a
+}
+
+fn image16_test_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+fn image16_test_inflate_stored(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let at: u64 = 2
+    let done = false
+    while !done {
+        let last = data[at]
+        let len = data[at + 1].to_u64() | (data[at + 2].to_u64() << 8)
+        at += 5
+        let i: u64 = 0
+        while i < len {
+            out.push_byte(data[at + i])
+            i += 1
+        }
+        at += len
+        if last != 0 { done = true }
+    }
+    out.into_vec()
+}
+
+test "png16 encodes 16 bit rgba header and big endian samples" {
+    let samples: Vec<u16> = Vec.filled(4, 0)
+    let dst = samples.slice_mut(0, 4)
+    dst[0] = 0x1234
+    dst[1] = 0x5678
+    dst[2] = 0x9ABC
+    dst[3] = 0xDEF0
+    let img = Image16 { w: 1, h: 1, samples: samples }
+    let png = encode_png16(img)?
+    assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4e && png[3] == 0x47
+    assert png[12] == 'I' && png[13] == 'H' && png[14] == 'D' && png[15] == 'R'
+    assert image16_test_u32_be(png, 8) == 13
+    assert image16_test_u32_be(png, 16) == 1
+    assert image16_test_u32_be(png, 20) == 1
+    assert png[24] == 16
+    assert png[25] == 6
+    assert png[26] == 0 && png[27] == 0 && png[28] == 0
+    let idat_len = image16_test_u32_be(png, 33)
+    assert png[37] == 'I' && png[38] == 'D' && png[39] == 'A' && png[40] == 'T'
+    let idat = png[41..41 + idat_len.to_u64()]
+    let raw = image16_test_inflate_stored(idat)
+    assert raw.len() == 9
+    assert raw[0] == 0
+    assert raw[1] == 0x12 && raw[2] == 0x34
+    assert raw[3] == 0x56 && raw[4] == 0x78
+    assert raw[5] == 0x9A && raw[6] == 0xBC
+    assert raw[7] == 0xDE && raw[8] == 0xF0
+    assert png[png.len() - 8] == 'I' && png[png.len() - 7] == 'E' && png[png.len() - 6] == 'N' && png[png.len() - 5] == 'D'
+}
+
+test "png16 encodes opaque rgb color type 2" {
+    let samples: Vec<u16> = Vec.filled(4, 65535)
+    let dst = samples.slice_mut(0, 4)
+    dst[0] = 0x0000
+    dst[1] = 0x8000
+    dst[2] = 0xFFFF
+    dst[3] = 65535
+    let img = Image16 { w: 1, h: 1, samples: samples }
+    let png = encode_png16(img)?
+    assert png[24] == 16
+    assert png[25] == 2
+    let idat_len = image16_test_u32_be(png, 33)
+    let idat = png[41..41 + idat_len.to_u64()]
+    let raw = image16_test_inflate_stored(idat)
+    assert raw.len() == 7
+    assert raw[0] == 0
+    assert raw[1] == 0x00 && raw[2] == 0x00
+    assert raw[3] == 0x80 && raw[4] == 0x00
+    assert raw[5] == 0xFF && raw[6] == 0xFF
+}
+
+fn image16_test_make(w: u32, h: u32, values: [u16; 8]) -> Image16 {
+    let samples: Vec<u16> = Vec.filled(values.len(), 0)
+    let dst = samples.slice_mut(0, samples.len())
+    let i: u64 = 0
+    while i < values.len() {
+        dst[i] = values[i]
+        i += 1
+    }
+    Image16 { w: w, h: h, samples: move samples }
+}
+
+fn image16_test_gray_row(values: [u16; 3]) -> Image16 {
+    let samples: Vec<u16> = Vec.filled(12, 0)
+    let dst = samples.slice_mut(0, 12)
+    let i: u64 = 0
+    while i < 3 {
+        dst[i * 4] = values[i]
+        dst[i * 4 + 1] = 0
+        dst[i * 4 + 2] = 0
+        dst[i * 4 + 3] = 65535
+        i += 1
+    }
+    Image16 { w: 3, h: 1, samples: move samples }
+}
+
+test "image16 negate and invert invert channels only" {
+    let img = image16_test_make(1, 2, [0, 65535, 32768, 65535, 12345, 23456, 34567, 40000])
+    let out = Image16.negate(img)
+    assert out.w == 1 && out.h == 2
+    assert out.samples[0] == 65535 && out.samples[1] == 0 && out.samples[2] == 32767
+    assert out.samples[3] == 65535
+    assert out.samples[4] == 53190 && out.samples[5] == 42079 && out.samples[6] == 30968
+    assert out.samples[7] == 40000
+    let inv = Image16.invert(img)
+    let i: u64 = 0
+    while i < 8 {
+        assert inv.samples[i] == out.samples[i]
+        i += 1
+    }
+}
+
+test "image16 threshold compares 16 bit rec601 luma" {
+    let img = image16_test_make(1, 1, [65535, 0, 0, 30000, 0, 0, 0, 0])
+    let just_below = Image16.threshold(img, 19584.0)
+    assert just_below.samples[0] == 65535 && just_below.samples[1] == 65535 && just_below.samples[2] == 65535
+    assert just_below.samples[3] == 30000
+    let above = Image16.threshold(img, 19585.0)
+    assert above.samples[0] == 0 && above.samples[1] == 0 && above.samples[2] == 0
+    assert above.samples[3] == 30000
+}
+
+test "image16 gamma uses q16 power curve" {
+    let img = image16_test_make(1, 1, [16384, 65535, 0, 22222, 0, 0, 0, 0])
+    let bright = Image16.gamma(img, 2.0)
+    assert bright.samples[0] == 32768
+    assert bright.samples[1] == 65535
+    assert bright.samples[2] == 0
+    assert bright.samples[3] == 22222
+    let dark = Image16.gamma(img, 0.5)
+    assert dark.samples[0] == 4096
+    assert dark.samples[1] == 65535
+    assert dark.samples[2] == 0
+    assert dark.samples[3] == 22222
+}
+
+test "image16 level remaps black and white points" {
+    let img = image16_test_make(1, 1, [0, 30000, 65535, 40000, 0, 0, 0, 0])
+    let out = Image16.level(img, 10000.0, 50000.0)
+    assert out.samples[0] == 0
+    assert out.samples[1] == 32768
+    assert out.samples[2] == 65535
+    assert out.samples[3] == 40000
+}
+
+test "image16 brightness contrast matches q16 slope and intercept" {
+    let img = image16_test_make(1, 1, [0, 32768, 65535, 65535, 0, 0, 0, 0])
+    let same = Image16.brightness_contrast(img, 0.0, 0.0)
+    assert same.samples[0] == 0
+    assert same.samples[1] == 32768
+    assert same.samples[2] == 65535
+    let lifted = Image16.brightness_contrast(img, 10.0, 0.0)
+    assert lifted.samples[0] == 6553
+    assert lifted.samples[1] == 39322
+    assert lifted.samples[2] == 65535
+    let contrasted = Image16.brightness_contrast(img, 0.0, 50.0)
+    assert contrasted.samples[0] == 0
+    assert contrasted.samples[1] == 32769
+    assert contrasted.samples[2] == 65535
+    assert contrasted.samples[3] == 65535
+}
+
+test "image16 normalize stretches each channel to full range" {
+    let img = image16_test_make(1, 2, [1000, 2000, 3000, 65535, 5000, 4000, 1000, 65535])
+    let out = Image16.normalize(img)
+    assert out.samples[0] == 0 && out.samples[1] == 0 && out.samples[2] == 65535
+    assert out.samples[3] == 65535
+    assert out.samples[4] == 65535 && out.samples[5] == 65535 && out.samples[6] == 0
+    assert out.samples[7] == 65535
+}
+
+test "image16 grayscale methods use q16 luma" {
+    let img = image16_test_make(1, 1, [65535, 0, 0, 30000, 0, 0, 0, 0])
+    let rec601 = Image16.grayscale(img, "")
+    assert rec601.samples[0] == 19584 && rec601.samples[1] == 19584 && rec601.samples[2] == 19584
+    assert rec601.samples[3] == 30000
+    let rec709 = Image16.grayscale(img, "Rec709Luma")
+    assert rec709.samples[0] == 13936 && rec709.samples[1] == 13936 && rec709.samples[2] == 13936
+    let avg = Image16.grayscale(img, "average")
+    assert avg.samples[0] == 21845 && avg.samples[1] == 21845 && avg.samples[2] == 21845
+}
+
+test "image16 resize nearest duplicates and subsamples by pixel center" {
+    let img = image16_test_make(2, 1, [0, 100, 200, 65535, 65535, 300, 400, 65535])
+    let out = Image16.resize_nearest(img, 4, 1)
+    assert out.w == 4 && out.h == 1
+    assert out.samples[0] == 0 && out.samples[1] == 100
+    assert out.samples[4] == 0 && out.samples[5] == 100
+    assert out.samples[8] == 65535 && out.samples[9] == 300
+    assert out.samples[12] == 65535 && out.samples[13] == 300
+    assert out.samples[3] == 65535
+}
+
+test "image16 resize bilinear interpolates by pixel center" {
+    let img = image16_test_make(2, 1, [0, 1000, 2000, 65535, 65535, 1000, 2000, 65535])
+    let out = Image16.resize_bilinear(img, 3, 1)
+    assert out.w == 3 && out.h == 1
+    assert out.samples[0] == 0
+    assert out.samples[4] == 32768
+    assert out.samples[5] == 1000
+    assert out.samples[6] == 2000
+    assert out.samples[8] == 65535
+}
+
+test "image16 box blur averages neighbors with clamped edges" {
+    let img = image16_test_gray_row([0, 30000, 60000])
+    let out = Image16.box_blur(img, 1)
+    assert out.samples[0] == 10000
+    assert out.samples[4] == 30000
+    assert out.samples[8] == 50000
+    assert out.samples[3] == 65535
+}
+
+test "image16 gaussian blur preserves a solid image" {
+    let img = image16_blank(3, 3, Rgba16 { r: 12345, g: 23456, b: 34567, a: 65535 })
+    let out = Image16.gaussian_blur(img, 1.0)
+    let i: u64 = 0
+    while i < 9 {
+        assert out.samples[i * 4] == 12345
+        assert out.samples[i * 4 + 1] == 23456
+        assert out.samples[i * 4 + 2] == 34567
+        assert out.samples[i * 4 + 3] == 65535
+        i += 1
+    }
+}
+
+test "image16 crop extracts a window" {
+    let samples: Vec<u16> = Vec.filled(24, 0)
+    let dst = samples.slice_mut(0, 24)
+    let i: u64 = 0
+    while i < 6 {
+        dst[i * 4] = ((i + 1) * 1000).to_u16()
+        dst[i * 4 + 1] = 10
+        dst[i * 4 + 2] = 20
+        dst[i * 4 + 3] = 65535
+        i += 1
+    }
+    let img = Image16 { w: 3, h: 2, samples: move samples }
+    let spec = CropSpec { w: 2, h: 1, x: 1, y: 1 }
+    let out = Image16.crop(img, spec, .NorthWest)?
+    assert out.w == 2 && out.h == 1
+    assert out.samples[0] == 5000
+    assert out.samples[4] == 6000
+    assert out.samples[1] == 10
+}
+
+test "image16 flip flop and rotate90 rearrange pixels" {
+    let samples: Vec<u16> = Vec.filled(16, 0)
+    let dst = samples.slice_mut(0, 16)
+    dst[0] = 100
+    dst[4] = 200
+    dst[8] = 300
+    dst[12] = 400
+    let img = Image16 { w: 2, h: 2, samples: move samples }
+    let flipped = Image16.flip(img)
+    assert flipped.samples[0] == 300 && flipped.samples[4] == 400
+    assert flipped.samples[8] == 100 && flipped.samples[12] == 200
+    let flopped = Image16.flop(img)
+    assert flopped.samples[0] == 200 && flopped.samples[4] == 100
+    assert flopped.samples[8] == 400 && flopped.samples[12] == 300
+    let rotated = Image16.rotate90(img)
+    assert rotated.w == 2 && rotated.h == 2
+    assert rotated.samples[0] == 300 && rotated.samples[4] == 100
+    assert rotated.samples[8] == 400 && rotated.samples[12] == 200
+}
+
+test "image16 extent places source on a background canvas" {
+    let img = image16_test_make(2, 1, [1000, 2000, 3000, 65535, 4000, 5000, 6000, 65535])
+    let bg = Rgba16 { r: 10, g: 20, b: 30, a: 65535 }
+    let out = Image16.extent(img, 3, 2, 1, 1, .NorthWest, bg)?
+    assert out.w == 3 && out.h == 2
+    assert out.samples[0] == 10 && out.samples[1] == 20 && out.samples[2] == 30
+    assert out.samples[12] == 10
+    let placed = (1 * 3 + 1) * 4
+    assert out.samples[placed] == 1000 && out.samples[placed + 1] == 2000
+    let placed2 = (1 * 3 + 2) * 4
+    assert out.samples[placed2] == 4000 && out.samples[placed2 + 2] == 6000
+    let centered = Image16.extent(img, 4, 3, 0, 0, .Center, bg)?
+    assert centered.w == 4 && centered.h == 3
+    let mid = (1 * 4 + 1) * 4
+    assert centered.samples[mid] == 1000
+    assert centered.samples[mid + 4] == 4000
+}
+
+fn image16_test_apply(lower: str, arg: str, img: view Image16, settings: Settings) -> Vec<Image16> fails { Error } {
+    let images: Vec<Image16> = Vec.with_capacity(1)
+    images.push(Image16 { w: img.w, h: img.h, samples: img.samples.clone() })
+    let result = apply_operator16(lower, arg, "", images, settings)?
+    result ?? fail .Malformed
+}
+
+test "cli 16 bit point operators keep full precision" {
+    let img = image16_test_make(1, 1, [0, 65535, 32768, 40000, 0, 0, 0, 0])
+    let neg = image16_test_apply("-negate", "", img, Settings {})?
+    assert neg[0].samples[0] == 65535 && neg[0].samples[1] == 0
+    assert neg[0].samples[2] == 32767 && neg[0].samples[3] == 40000
+    let thr = image16_test_apply("-threshold", "50%", img, Settings {})?
+    assert thr[0].samples[0] == 65535 && thr[0].samples[3] == 40000
+    let gam = image16_test_apply("-gamma", "2.0", img, Settings {})?
+    assert gam[0].samples[0] == 0
+    assert gam[0].samples[1] == 65535
+    assert gam[0].samples[2] == 46341
+    let lvl = image16_test_apply("-level", "0%,50%", img, Settings {})?
+    assert lvl[0].samples[0] == 0 && lvl[0].samples[1] == 65535 && lvl[0].samples[2] == 65535
+    let norm = image16_test_apply("-normalize", "", image16_test_make(1, 2, [1000, 2000, 3000, 65535, 5000, 4000, 1000, 65535]), Settings {})?
+    assert norm[0].samples[0] == 0 && norm[0].samples[2] == 65535
+    let gray = image16_test_apply("-grayscale", "", image16_test_make(1, 1, [65535, 0, 0, 30000, 0, 0, 0, 0]), Settings {})?
+    assert gray[0].samples[0] == 19584 && gray[0].samples[0] == gray[0].samples[1]
+}
+
+test "cli 16 bit negate honors channel mask" {
+    let img = image16_test_make(1, 1, [10, 20, 30, 40, 0, 0, 0, 0])
+    let settings = Settings {}
+    settings.channel_mask = .R
+    let out = image16_test_apply("-negate", "", img, settings)?
+    assert out[0].samples[0] == 65525
+    assert out[0].samples[1] == 20 && out[0].samples[2] == 30 && out[0].samples[3] == 40
+}
+
+test "cli 16 bit resize blur geometry operators" {
+    let row = image16_test_make(2, 1, [0, 1000, 2000, 65535, 65535, 1000, 2000, 65535])
+    let bilinear = image16_test_apply("-resize", "3x2", row, Settings {})?
+    assert bilinear[0].w == 3 && bilinear[0].h == 2
+    assert bilinear[0].samples[4] == 32768
+    let nearest = image16_test_apply("-sample", "4x2", row, Settings {})?
+    assert nearest[0].w == 4 && nearest[0].h == 2
+    assert nearest[0].samples[8] == 65535
+
+    let grays = image16_test_gray_row([0, 30000, 60000])
+    let box = image16_test_apply("-box-blur", "1x0", grays, Settings {})?
+    assert box[0].samples[0] == 10000 && box[0].samples[8] == 50000
+    let gauss = image16_test_apply("-gaussian-blur", "1x1", grays, Settings {})?
+    assert gauss[0].w == 3 && gauss[0].h == 1 && gauss[0].samples[3] == 65535
+
+    let crop = image16_test_apply("-crop", "2x1+1+0", grays, Settings {})?
+    assert crop[0].w == 2 && crop[0].samples[0] == 30000
+    let settings = Settings {}
+    settings.background = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let ext = image16_test_apply("-extent", "5x1+1+0", grays, settings)?
+    assert ext[0].w == 5 && ext[0].samples[4] == 0 && ext[0].samples[8] == 30000
+    let rot = image16_test_apply("-rotate", "90", grays, Settings {})?
+    assert rot[0].w == 1 && rot[0].h == 3 && rot[0].samples[4] == 30000
+    let rot270 = image16_test_apply("-rotate", "270", grays, Settings {})?
+    assert rot270[0].w == 1 && rot270[0].h == 3 && rot270[0].samples[0] == 60000
+    let flipped = image16_test_apply("-flip", "", grays, Settings {})?
+    assert flipped[0].samples[0] == 0
+    let flopped = image16_test_apply("-flop", "", grays, Settings {})?
+    assert flopped[0].samples[0] == 60000 && flopped[0].samples[8] == 0
+}
+
+test "cli 16 bit operator rejects non 16 bit operators" {
+    let img = image16_test_make(1, 1, [0, 0, 0, 65535, 0, 0, 0, 0])
+    let images: Vec<Image16> = Vec.with_capacity(1)
+    images.push(img)
+    let result = apply_operator16("-median", "1", "", images, Settings {})?
+    let unsupported = result is .None
+    assert unsupported
+}
+
+test "cli depth 16 scan detects depth option in any position" {
+    let a: Vec<str> = Vec.with_capacity(4)
+    a.push("in.ppm")
+    a.push("-depth")
+    a.push("16")
+    a.push("out.png")
+    assert args_request_depth16(a, 0, 3)
+    let b: Vec<str> = Vec.with_capacity(4)
+    b.push("in.ppm")
+    b.push("-depth")
+    b.push("8")
+    b.push("out.png")
+    assert !args_request_depth16(b, 0, 3)
+}
+
+test "pnm16 encoders preserve full 16 bit samples" {
+    let samples: Vec<u16> = Vec.filled(4, 0)
+    let dst = samples.slice_mut(0, 4)
+    dst[0] = 0x1234
+    dst[1] = 0x5678
+    dst[2] = 0x9ABC
+    dst[3] = 0xDEF0
+    let img = Image16 { w: 1, h: 1, samples: move samples }
+    let ppm = encode_ppm16(img)?
+    let hdr = "P6\n1 1\n65535\n"
+    assert ppm.len() == hdr.len() + 6
+    let at = hdr.len()
+    assert ppm[at] == 0x12 && ppm[at + 1] == 0x34
+    assert ppm[at + 2] == 0x56 && ppm[at + 3] == 0x78
+    assert ppm[at + 4] == 0x9A && ppm[at + 5] == 0xBC
+    let pgm = encode_pgm16(img)?
+    let decoded = decode_pnm16(pgm)?
+    let expected_f: f64 = 0.212656 * 4660.0 + 0.715158 * 22136.0 + 0.072186 * 39612.0 + 0.5
+    let expected: u16 = expected_f.to_u32().to_u16()
+    assert decoded.samples[0] == expected
+    let pam = encode_pam16(img)?
+    let decoded_pam = decode_pnm16(pam)?
+    assert decoded_pam.samples[0] == 0x1234 && decoded_pam.samples[1] == 0x5678
+    assert decoded_pam.samples[2] == 0x9ABC && decoded_pam.samples[3] == 0xDEF0
+}
+
+test "cli 16 bit pipeline composes resize crop and negate" {
+    let img = image16_test_make(2, 1, [0, 1000, 2000, 65535, 65535, 1000, 2000, 65535])
+    let resized = image16_test_apply("-resize", "400%", img, Settings {})?
+    // 2x1 -> 8x4; resizing keeps the same horizontal profile across rows
+    assert resized[0].w == 8 && resized[0].h == 4
+    let cropped = image16_test_apply("-crop", "4x1+2+0", resized[0], Settings {})?
+    assert cropped[0].w == 4 && cropped[0].h == 1
+    let neg = image16_test_apply("-negate", "", cropped[0], Settings {})?
+    assert neg[0].samples[0] == 65535 - cropped[0].samples[0]
+}
+
+test "image16 tiff16 round trip preserves samples" {
+    let samples: Vec<u16> = Vec.filled(8, 0)
+    let dst = samples.slice_mut(0, 8)
+    dst[0] = 0x1234
+    dst[1] = 0x5678
+    dst[2] = 0x9ABC
+    dst[3] = 0xDEF0
+    dst[4] = 0x0102
+    dst[5] = 0x0304
+    dst[6] = 0x0506
+    dst[7] = 0xFFFF
+    let img = Image16 { w: 2, h: 1, samples: move samples }
+    let tiff = encode_tiff16_with_compression(img, 1)?
+    assert tiff_is_16bit(tiff)
+    let back = decode_tiff16(tiff)?
+    assert back.w == 2 && back.h == 1
+    assert back.samples[0] == 0x1234 && back.samples[1] == 0x5678
+    assert back.samples[2] == 0x9ABC && back.samples[3] == 0xDEF0
+    assert back.samples[4] == 0x0102 && back.samples[7] == 0xFFFF
+}
+
+test "image16 compose multiply uses q16 channel math" {
+    let base_samples: Vec<u16> = Vec.filled(4, 0)
+    let bs = base_samples.slice_mut(0, 4)
+    bs[0] = 65535
+    bs[1] = 65535
+    bs[2] = 65535
+    bs[3] = 65535
+    let base = Image16 { w: 1, h: 1, samples: move base_samples }
+    let over_samples: Vec<u16> = Vec.filled(4, 0)
+    let os = over_samples.slice_mut(0, 4)
+    os[0] = 32768
+    os[1] = 16384
+    os[2] = 0
+    os[3] = 65535
+    let over = Image16 { w: 1, h: 1, samples: move over_samples }
+    let out = image16_composite(base, over, .Multiply, 0, 0, .NorthWest)?
+    assert out.samples[0] == 32768
+    assert out.samples[1] == 16384
+    assert out.samples[2] == 0
+    assert out.samples[3] == 65535
+}
+
+test "image16 colorspace hsl packs q16 components" {
+    let img = image16_test_make(1, 1, [65535, 0, 0, 30000, 0, 0, 0, 0])
+    let hsl = image16_apply_colorspace(img, "HSL")?
+    assert hsl.samples[0] == 0
+    assert hsl.samples[1] == 65535
+    assert hsl.samples[2] == 32768
+    assert hsl.samples[3] == 30000
+}
+
+test "image16 sample and point resize use imagemagick offsets" {
+    let samples: Vec<u16> = Vec.filled(16, 0)
+    let dst = samples.slice_mut(0, 16)
+    let vals: [u16; 4] = [0, 10000, 20000, 30000]
+    let k: u64 = 0
+    while k < 4 {
+        dst[k * 4] = vals[k]
+        dst[k * 4 + 1] = vals[k]
+        dst[k * 4 + 2] = vals[k]
+        dst[k * 4 + 3] = 65535
+        k += 1
+    }
+    let row = Image16 { w: 4, h: 1, samples: move samples }
+    let spec3 = ResizeSpec { has_w: true, w: 3, has_h: true, h: 1 }
+    let sampled = image16_sample_spec(row, spec3)
+    assert sampled.w == 3 && sampled.h == 1
+    assert sampled.samples[0] == 0
+    assert sampled.samples[4] == 10000
+    assert sampled.samples[8] == 30000
+    let spec2 = ResizeSpec { has_w: true, w: 2, has_h: true, h: 1 }
+    let pointed = image16_resize_spec(row, spec2, .Point)
+    assert pointed.w == 2 && pointed.h == 1
+    assert pointed.samples[0] == 10000
+    assert pointed.samples[4] == 30000
+}
+

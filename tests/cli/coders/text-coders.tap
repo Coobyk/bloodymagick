@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/txt.tap for the ported text coders.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/solid-red.png" "$TMP/txt-src.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/solid-red.png" "$TMP/image.txt" >/dev/null 2>&1
+"$MAGICK" "$TMP/image.txt" "$TMP/txt-out.ppm" >/dev/null 2>&1
+tap_run "TXT round trips" "$MAGICK" compare "$TMP/txt-src.ppm" "$TMP/txt-out.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/xpm-src.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/image.xpm" >/dev/null 2>&1
+"$MAGICK" "$TMP/image.xpm" "$TMP/xpm-out.ppm" >/dev/null 2>&1
+tap_run "XPM round trips" "$MAGICK" compare "$TMP/xpm-src.ppm" "$TMP/xpm-out.ppm"
+
+"$MAGICK" -size 8x8 xc:white "$TMP/white.ppm" >/dev/null 2>&1
+"$MAGICK" -size 8x8 xc:white "$TMP/image.xbm" >/dev/null 2>&1
+"$MAGICK" "$TMP/image.xbm" "$TMP/xbm-out.ppm" >/dev/null 2>&1
+tap_run "XBM round trips" "$MAGICK" compare "$TMP/white.ppm" "$TMP/xbm-out.ppm"
+
+tap_finish

@@ -1,0 +1,485 @@
+/// The forward transforms. The DCTs work on eight columns at a time.
+namespace jxl
+
+/// Samples per side of an AC group, which is also the row stride of a [[Planes]] buffer.
+priv const GROUP: u64 = 256
+priv const PLANE: u64 = 65_536
+
+/// Which transform covers a block. `Tall` and `Wide` cover two blocks, and those with a number are up to
+/// that many pixels wide or high, and at least half that. The ones after them split a block into smaller
+/// pieces, for edges that would ring across a whole one.
+@derive(Copy, Eq)
+pub enum Shape {
+    Square, Tall, Wide, Square16, Tall32, Wide32, Square32,
+    /// Four 4x4 squares, coded as differences between pixels.
+    Pixels,
+    /// Averages and differences of 2x2 squares, then of those averages, twice.
+    Pairs,
+    /// Two DCTs 8 wide and 4 high.
+    Stacked,
+    /// Two DCTs 4 wide and 8 high.
+    Beside,
+}
+
+/// How many blocks it covers.
+pub fn Shape.blocks(s: Shape) -> u64 {
+    match s {
+        .Tall | .Wide => 2,
+        .Square16 => 4,
+        .Tall32 | .Wide32 => 8,
+        .Square32 => 16,
+        _ => 1,
+    }
+}
+/// The number the format gives this transform.
+pub fn Shape.code(s: Shape) -> u32 {
+    match s {
+        .Square => 0,
+        .Pixels => 1,
+        .Pairs => 2,
+        .Square16 => 4,
+        .Square32 => 5,
+        .Tall => 6,
+        .Wide => 7,
+        .Tall32 => 10,
+        .Wide32 => 11,
+        .Stacked => 12,
+        .Beside => 13,
+    }
+}
+pub fn Shape.of(code: u8) -> Shape {
+    match code {
+        1 => .Pixels,
+        2 => .Pairs,
+        4 => .Square16,
+        5 => .Square32,
+        6 => .Tall,
+        7 => .Wide,
+        10 => .Tall32,
+        11 => .Wide32,
+        12 => .Stacked,
+        13 => .Beside,
+        _ => .Square,
+    }
+}
+
+@inline(always)
+priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// The larger of both in each place. Blood 0.0.23 calls its own function for that instead of inlining it, which
+/// made encoding slower by a tenth together with a few of ours.
+@inline(always)
+priv fn larger(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+/// Keep the lanes together. Blood 0.0.25 emits eight scalar f32.abs instructions for f32x8.abs in Wasm.
+@inline(always)
+priv fn abs8(v: simd<f32, 8>) -> simd<f32, 8> { larger(v, splat(0.0) - v) }
+
+@inline(always)
+priv fn dct4(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let a = v[0] + v[3]
+    let b = v[1] + v[2]
+    let c = (v[0] - v[3]) * splat(0.5411961)
+    let d = (v[1] - v[2]) * splat(1.306563)
+    let e = c + d
+    let f = c - d
+    [a + b, e * splat(1.4142135) + f, a - b, f]
+}
+
+@inline(always)
+priv fn dct8(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let even = dct4([v[0] + v[7], v[1] + v[6], v[2] + v[5], v[3] + v[4]])
+    let odd = dct4([
+        (v[0] - v[7]) * splat(0.5097956), (v[1] - v[6]) * splat(0.6013449),
+        (v[2] - v[5]) * splat(0.8999762), (v[3] - v[4]) * splat(2.5629154),
+    ])
+    [
+        even[0], odd[0] * splat(1.4142135) + odd[1], even[1], odd[1] + odd[2],
+        even[2], odd[2] + odd[3], even[3], odd[3],
+    ]
+}
+
+priv const WC16: [f32; 8] = [
+    0.5024193, 0.5224986, 0.566944, 0.6468218, 0.7881546, 1.0606777, 1.7224471, 5.1011486,
+]
+
+@inline(always)
+priv fn dct16(top: [simd<f32, 8>; 8], bottom: [simd<f32, 8>; 8]) -> ([simd<f32, 8>; 8], [simd<f32, 8>; 8]) {
+    let sum = top
+    let diff = top
+    for i in 0..8 {
+        sum[i] = top[i] + bottom[7 - i]
+        diff[i] = (top[i] - bottom[7 - i]) * splat(WC16[i])
+    }
+    let even = dct8(sum)
+    let odd = dct8(diff)
+    (
+        [
+            even[0], odd[0] * splat(1.4142135) + odd[1], even[1], odd[1] + odd[2],
+            even[2], odd[2] + odd[3], even[3], odd[3] + odd[4],
+        ],
+        [
+            even[4], odd[4] + odd[5], even[5], odd[5] + odd[6],
+            even[6], odd[6] + odd[7], even[7], odd[7],
+        ],
+    )
+}
+
+/// A DCT of the first `n` vectors, 16 or 32.
+priv fn dct_long(n: u64, mut v: [simd<f32, 8>; 32]) {
+    if n == 16 {
+        let (top, bottom) = dct16(eight_of(v, 0), eight_of(v, 8))
+        for i in 0..8u64 {
+            v[i] = top[i]
+            v[i + 8] = bottom[i]
+        }
+        return
+    }
+    let sums = [splat(0.0); 32]
+    // Eight pairs at a time lets the compiler feed both DCTs without a scratch copy.
+    for k in 0..8u64 {
+        for i in [k, k + 8] {
+            sums[i] = v[i] + v[31 - i]
+            sums[i + 16] = (v[i] - v[31 - i]) * splat(WC32[i])
+        }
+    }
+    let (a, b) = dct16(eight_of(sums, 0), eight_of(sums, 8))
+    let (c, d) = dct16(eight_of(sums, 16), eight_of(sums, 24))
+    for i in 0..8u64 {
+        v[2 * i] = a[i]
+        v[2 * i + 16] = b[i]
+        v[2 * i + 1] = if i == 0 { c[0] * splat(1.4142135) + c[1] } else { c[i] + (if i < 7 { c[i + 1] } else { d[0] }) }
+        v[2 * i + 17] = if i < 7 { d[i] + d[i + 1] } else { d[7] }
+    }
+}
+
+@inline(always)
+priv fn eight_of(v: [simd<f32, 8>; 32], from: u64) -> [simd<f32, 8>; 8] {
+    [v[from], v[from + 1], v[from + 2], v[from + 3], v[from + 4], v[from + 5], v[from + 6], v[from + 7]]
+}
+
+@inline(always)
+priv fn transpose(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = [v[0].to_array(), v[1].to_array(), v[2].to_array(), v[3].to_array(),
+        v[4].to_array(), v[5].to_array(), v[6].to_array(), v[7].to_array()]
+    let out = v
+    for i in 0..8 {
+        out[i] = std.simd.f32x8.from_array([
+            a[0][i], a[1][i], a[2][i], a[3][i], a[4][i], a[5][i], a[6][i], a[7][i],
+        ])
+    }
+    out
+}
+
+@inline(always)
+priv fn load8(px: [f32], at: u64) -> [simd<f32, 8>; 8] {
+    let out = [splat(0.0); 8]
+    for i in 0..8 { out[i] = std.simd.f32x8.load_slice(px, at + i * GROUP) }
+    out
+}
+
+/// Transforms the block whose top-left sample is `px[at]`. A square block comes out transposed;
+/// a rectangle always comes out with the long side horizontal. The small ones come out
+/// interleaved, as libjxl's enc_transforms-inl.h does it.
+priv fn forward(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
+    match shape {
+        .Square => {
+            let v = dct8(transpose(dct8(load8(px, at))))
+            for i in 0..8 { std.simd.f32x8.store_slice(v[i] * splat(0.015625), mut out, i * 8) }
+        }
+        .Tall => {
+            let (top, bottom) = dct16(load8(px, at), load8(px, at + 8 * GROUP))
+            let left = dct8(transpose(top))
+            let right = dct8(transpose(bottom))
+            store16(left, right, mut out)
+        }
+        .Wide => {
+            let left = transpose(dct8(load8(px, at)))
+            let right = transpose(dct8(load8(px, at + 8)))
+            let (top, bottom) = dct16(left, right)
+            store16(transpose(top), transpose(bottom), mut out)
+        }
+        .Square16 | .Tall32 | .Wide32 | .Square32 => forward_large(shape, px, at, mut out),
+        .Pixels => pixel_steps(px, at, mut out),
+        .Pairs => haar(px, at, mut out),
+        .Stacked => {
+            let v = load8(px, at)
+            let a = dct4([v[0], v[1], v[2], v[3]])
+            let b = dct4([v[4], v[5], v[6], v[7]])
+            let t = transpose(dct8(transpose([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])))
+            halves(t, mut out)
+        }
+        .Beside => {
+            let t = transpose(dct8(load8(px, at)))
+            let a = dct4([t[0], t[1], t[2], t[3]])
+            let b = dct4([t[4], t[5], t[6], t[7]])
+            halves([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]], mut out)
+        }
+    }
+}
+
+/// A DCT with sides of 16 or 32. [[undo_large]] undoes it.
+priv fn forward_large(shape: Shape, px: [f32], at: u64, mut out: [f32]) {
+    let w: u64 = if shape == .Wide32 || shape == .Square32 { 32 } else { 16 }
+    let h: u64 = if shape == .Tall32 || shape == .Square32 { 32 } else { 16 }
+    let scale = splat(1.0 / (w * h).to_f32())
+    let rows = [[splat(0.0); 32]; 4]
+    let v = [splat(0.0); 32]
+    for column in 0..w / 8 {
+        for row in 0..h / 8 {
+            let tile = load8(px, at + row * 8 * GROUP + column * 8)
+            for i in 0..8u64 { v[row * 8 + i] = tile[i] }
+        }
+        dct_long(h, mut v)
+        // Put each tile straight into the vectors for the horizontal transform.
+        for row in 0..h / 8 {
+            let tile = transpose(eight_of(v, row * 8))
+            for k in 0..8u64 { rows[row][column * 8 + k] = tile[k] * scale }
+        }
+    }
+    for row in 0..h / 8 {
+        dct_long(w, mut rows[row])
+        for i in 0..w / 8 {
+            let tile = eight_of(rows[row], i * 8)
+            // Coefficients are transposed if they are at least as high as wide.
+            if h >= w { store8(tile, mut out, i * 8 * h + row * 8, h) } else { store8(transpose(tile), mut out, row * 8 * w + i * 8, w) }
+        }
+    }
+}
+
+/// Stores two interleaved half-block DCTs, with the block's mean and their difference first.
+@inline(always)
+priv fn halves(v: [simd<f32, 8>; 8], mut out: [f32]) {
+    for i in 0..8 { std.simd.f32x8.store_slice(v[i] * splat(0.03125), mut out, i * 8) }
+    let (a, b) = (out[0], out[8])
+    out[0] = (a + b) * 0.5
+    out[8] = (a - b) * 0.5
+}
+
+/// The pixels of each quarter less the one at its (1, 1), whose place the first pixel takes. The
+/// first coefficients are the block's mean and how the means of the quarters differ.
+priv fn pixel_steps(px: [f32], at: u64, mut out: [f32]) {
+    for qy in 0..2u64 {
+        for qx in 0..2u64 {
+            let from = at + qy * 4 * GROUP + qx * 4
+            let base = px[from + GROUP + 1]
+            let sum: f32 = 0.0
+            for y in 0..4u64 {
+                for x in 0..4u64 {
+                    let v = px[from + y * GROUP + x]
+                    sum += v
+                    out[(qy + y * 2) * 8 + qx + x * 2] = v - base
+                }
+            }
+            out[(qy + 2) * 8 + qx + 2] = out[qy * 8 + qx]
+            out[qy * 8 + qx] = sum * 0.0625
+        }
+    }
+    let (a, b, c, d) = (out[0], out[1], out[8], out[9])
+    out[0] = (a + b + c + d) * 0.25
+    out[1] = (a + b - c - d) * 0.25
+    out[8] = (a - b + c - d) * 0.25
+    out[9] = (a - b - c + d) * 0.25
+}
+
+priv fn haar(px: [f32], at: u64, mut out: [f32]) {
+    for y in 0..8u64 {
+        for x in 0..8u64 { out[y * 8 + x] = px[at + y * GROUP + x] }
+    }
+    let half: u64 = 4
+    while half > 0 {
+        let from = [0.0f32; 64]
+        for i in 0..64u64 { from[i] = out[i] }
+        for y in 0..half {
+            for x in 0..half {
+                let a = from[y * 16 + x * 2]
+                let b = from[y * 16 + x * 2 + 1]
+                let c = from[y * 16 + 8 + x * 2]
+                let d = from[y * 16 + 8 + x * 2 + 1]
+                out[y * 8 + x] = (a + b + c + d) * 0.25
+                out[y * 8 + half + x] = (a + b - c - d) * 0.25
+                out[(y + half) * 8 + x] = (a - b + c - d) * 0.25
+                out[(y + half) * 8 + half + x] = (a - b - c + d) * 0.25
+            }
+        }
+        half /= 2
+    }
+}
+
+@inline(always)
+priv fn store16(left: [simd<f32, 8>; 8], right: [simd<f32, 8>; 8], mut out: [f32]) {
+    for i in 0..8 {
+        std.simd.f32x8.store_slice(left[i] * splat(0.0078125), mut out, i * 16)
+        std.simd.f32x8.store_slice(right[i] * splat(0.0078125), mut out, i * 16 + 8)
+    }
+}
+
+/// The averages of the 8x8 blocks a transform covers, in reading order. Undoes [[put_means]].
+priv fn block_means(b: Block, waves: [f32; 2048], coeffs: [f32]) -> [f32; 16] {
+    let out = [0.0f32; 16]
+    if b.across * b.down == 1 {
+        out[0] = coeffs[0]
+        return out
+    }
+    let side = b.long() * 8
+    for y in 0..b.down {
+        for x in 0..b.across {
+            let sum: f32 = 0.0
+            for v in 0..b.down {
+                let row: f32 = 0.0
+                for u in 0..b.across { row += coeffs[if b.down >= b.across { u * side + v } else { v * side + u }] * waves[(b.across + u) * 32 + x] }
+                sum += row * waves[(b.down + v) * 32 + y]
+            }
+            out[y * b.across + x] = sum
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn undo_dct4(v: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] {
+    let a = v[0] + v[2]
+    let b = v[0] - v[2]
+    let first = v[1] * splat(1.4142135)
+    let second = v[1] + v[3]
+    let c = (first + second) * splat(0.5411961)
+    let d = (first - second) * splat(1.306563)
+    [a + c, b + d, b - d, a - c]
+}
+
+@inline(always)
+priv fn undo_dct8(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let even = undo_dct4([v[0], v[2], v[4], v[6]])
+    let odd = undo_dct4([v[1] * splat(1.4142135), v[1] + v[3], v[3] + v[5], v[5] + v[7]])
+    let a = odd[0] * splat(0.5097956)
+    let b = odd[1] * splat(0.6013449)
+    let c = odd[2] * splat(0.8999762)
+    let d = odd[3] * splat(2.5629154)
+    [even[0] + a, even[1] + b, even[2] + c, even[3] + d, even[3] - d, even[2] - c, even[1] - b, even[0] - a]
+}
+
+@inline(always)
+priv fn undo_dct16(top: [simd<f32, 8>; 8], bottom: [simd<f32, 8>; 8]) -> ([simd<f32, 8>; 8], [simd<f32, 8>; 8]) {
+    let even = undo_dct8([top[0], top[2], top[4], top[6], bottom[0], bottom[2], bottom[4], bottom[6]])
+    let odd = undo_dct8([
+        top[1] * splat(1.4142135), top[1] + top[3], top[3] + top[5], top[5] + top[7],
+        top[7] + bottom[1], bottom[1] + bottom[3], bottom[3] + bottom[5], bottom[5] + bottom[7],
+    ])
+    let first = even
+    let second = even
+    for i in 0..8 {
+        let o = odd[i] * splat(WC16[i])
+        first[i] = even[i] + o
+        second[7 - i] = even[i] - o
+    }
+    (first, second)
+}
+
+/// Every `step`th row of a block of coefficients.
+@inline(always)
+priv fn rows8(coeffs: [f32], from: u64, step: u64) -> [simd<f32, 8>; 8] {
+    let out = [splat(0.0); 8]
+    for i in 0..8 { out[i] = std.simd.f32x8.load_slice(coeffs, from + i * step) }
+    out
+}
+
+@inline(always)
+priv fn store8(v: [simd<f32, 8>; 8], mut px: [f32], at: u64, stride: u64) {
+    for i in 0..8 { std.simd.f32x8.store_slice(v[i], mut px, at + i * stride) }
+}
+
+/// Undoes [[forward]]: turns coefficients back into samples, `stride` apart from row to row.
+priv fn backward(shape: Shape, coeffs: [f32], mut px: [f32], at: u64, stride: u64) {
+    match shape {
+        .Square => store8(undo_dct8(transpose(undo_dct8(rows8(coeffs, 0, 8)))), mut px, at, stride),
+        .Tall => {
+            let top = transpose(undo_dct8(rows8(coeffs, 0, 16)))
+            let bottom = transpose(undo_dct8(rows8(coeffs, 8, 16)))
+            let (first, second) = undo_dct16(top, bottom)
+            store8(first, mut px, at, stride)
+            store8(second, mut px, at + 8 * stride, stride)
+        }
+        .Wide => {
+            let (left, right) = undo_dct16(transpose(rows8(coeffs, 0, 16)), transpose(rows8(coeffs, 8, 16)))
+            store8(undo_dct8(transpose(left)), mut px, at, stride)
+            store8(undo_dct8(transpose(right)), mut px, at + 8, stride)
+        }
+        .Square16 | .Tall32 | .Wide32 | .Square32 => {
+            let space = Vec.filled<f32>(1024, 0.0)
+            undo_large(Block.of(shape.code().to_u64()), coeffs, mut space, mut px, at, stride)
+        }
+        .Pixels => undo_pixel_steps(coeffs, mut px, at, stride),
+        .Pairs => undo_haar(coeffs, mut px, at, stride),
+        .Stacked => {
+            let v = transpose(undo_dct8(transpose(unmixed_halves(coeffs))))
+            store8(undo_halves(v), mut px, at, stride)
+        }
+        .Beside => store8(undo_dct8(transpose(undo_halves(unmixed_halves(coeffs)))), mut px, at, stride),
+    }
+}
+
+@inline(always)
+priv fn first64(coeffs: [f32]) -> [f32; 64] {
+    let out = [0.0f32; 64]
+    for i in 0..64u64 { out[i] = coeffs[i] }
+    out
+}
+
+/// Two interleaved half-block DCTs, each with its own mean again.
+@inline(always)
+priv fn unmixed_halves(coeffs: [f32]) -> [simd<f32, 8>; 8] {
+    let own = first64(coeffs)
+    own[0] = coeffs[0] + coeffs[8]
+    own[8] = coeffs[0] - coeffs[8]
+    rows8(own, 0, 8)
+}
+
+@inline(always)
+priv fn undo_halves(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = undo_dct4([v[0], v[2], v[4], v[6]])
+    let b = undo_dct4([v[1], v[3], v[5], v[7]])
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+priv fn undo_pixel_steps(coeffs: [f32], mut px: [f32], at: u64, stride: u64) {
+    let (a, b, c, d) = (coeffs[0], coeffs[1], coeffs[8], coeffs[9])
+    let means = [a + b + c + d, a + b - c - d, a - b + c - d, a - b - c + d]
+    for qy in 0..2u64 {
+        for qx in 0..2u64 {
+            let to = at + qy * 4 * stride + qx * 4
+            let steps = [0.0f32; 16]
+            let sum: f32 = 0.0
+            for i in 1..16u64 {
+                steps[i] = coeffs[(qy + i / 4 * 2) * 8 + qx + i % 4 * 2]
+                sum += steps[i]
+            }
+            let base = means[qy * 2 + qx] - sum * 0.0625
+            // The first pixel's step is where that of the base would be.
+            steps[0] = steps[5]
+            steps[5] = 0.0
+            for i in 0..16u64 { px[to + i / 4 * stride + i % 4] = base + steps[i] }
+        }
+    }
+}
+
+priv fn undo_haar(coeffs: [f32], mut px: [f32], at: u64, stride: u64) {
+    let out = first64(coeffs)
+    let half: u64 = 1
+    while half < 8 {
+        let from = out
+        for y in 0..half {
+            for x in 0..half {
+                let a = from[y * 8 + x]
+                let b = from[y * 8 + half + x]
+                let c = from[(y + half) * 8 + x]
+                let d = from[(y + half) * 8 + half + x]
+                out[y * 16 + x * 2] = a + b + c + d
+                out[y * 16 + x * 2 + 1] = a + b - c - d
+                out[y * 16 + 8 + x * 2] = a - b + c - d
+                out[y * 16 + 8 + x * 2 + 1] = a - b - c + d
+            }
+        }
+        half *= 2
+    }
+    for i in 0..64u64 { px[at + i / 8 * stride + i % 8] = out[i] }
+}

@@ -1,0 +1,161 @@
+namespace app
+
+fn enh_gray_strip(values: [u8; 4]) -> image.Image {
+    let img = blank_image(4, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    let i: u32 = 0
+    while i < 4 {
+        let v = values[i]
+        set_px(mut dst, i, 0, 4, Rgba { r: v, g: v, b: v, a: 255 })
+        i += 1
+    }
+    img
+}
+
+test "equalize maps each luminance level linearly" {
+    let out = apply_equalize(enh_gray_strip([0, 64, 128, 255]))
+    assert px(out, 0, 0).r == 0
+    assert px(out, 1, 0).r == 85
+    assert px(out, 2, 0).r == 170
+    assert px(out, 3, 0).r == 255
+}
+
+test "equalize equalizes color channels independently" {
+    let img = blank_image(4, 1, Rgba { r: 0, g: 10, b: 20, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 0, 0, 4, Rgba { r: 0, g: 10, b: 20, a: 255 })
+    set_px(mut dst, 1, 0, 4, Rgba { r: 64, g: 20, b: 20, a: 255 })
+    set_px(mut dst, 2, 0, 4, Rgba { r: 128, g: 30, b: 20, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 255, g: 40, b: 20, a: 255 })
+    let out = apply_equalize(img)
+    assert px(out, 0, 0).r == 0
+    assert px(out, 1, 0).r == 85
+    assert px(out, 2, 0).r == 170
+    assert px(out, 3, 0).r == 255
+    assert px(out, 0, 0).g == 64
+    assert px(out, 1, 0).g == 128
+    assert px(out, 2, 0).g == 191
+    assert px(out, 3, 0).g == 255
+    assert px(out, 0, 0).b == 255
+}
+
+test "equalize preserves alpha" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 110, b: 120, a: 77 })
+    let out = apply_equalize(img)
+    assert out.pixels[3] == 77
+}
+
+test "linear stretch clips histogram ends" {
+    let img = blank_image(5, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 20)
+    set_px(mut dst, 0, 0, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 2, 0, 5, Rgba { r: 64, g: 64, b: 64, a: 255 })
+    set_px(mut dst, 3, 0, 5, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 4, 0, 5, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let out = apply_linear_stretch(img, 3.0, 2.0)
+    assert px(out, 0, 0).r == 0
+    assert px(out, 2, 0).r == 0
+    assert px(out, 3, 0).r == 255
+    assert px(out, 4, 0).r == 255
+}
+
+test "linear stretch with zero points is identity" {
+    let out = apply_linear_stretch(enh_gray_strip([0, 64, 128, 255]), 0.0, 0.0)
+    assert px(out, 0, 0).r == 0
+    assert px(out, 1, 0).r == 64
+    assert px(out, 2, 0).r == 128
+    assert px(out, 3, 0).r == 255
+}
+
+test "linear stretch preserves alpha" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 110, b: 120, a: 77 })
+    let out = apply_linear_stretch(img, 0.0, 0.0)
+    assert out.pixels[0] == 100 && out.pixels[1] == 110 && out.pixels[2] == 120
+    assert out.pixels[3] == 77
+}
+
+test "positive contrast darkens darks and lightens lights" {
+    let img = blank_image(5, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 20)
+    set_px(mut dst, 0, 0, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 5, Rgba { r: 64, g: 64, b: 64, a: 255 })
+    set_px(mut dst, 2, 0, 5, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 3, 0, 5, Rgba { r: 192, g: 192, b: 192, a: 255 })
+    set_px(mut dst, 4, 0, 5, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let out = apply_contrast(img, 1.0)
+    assert px(out, 0, 0).r == 0
+    assert px(out, 1, 0).r < 64
+    assert px(out, 2, 0).r == 128
+    assert px(out, 3, 0).r > 192
+    assert px(out, 4, 0).r == 255
+}
+
+test "negative contrast reduces contrast" {
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 64, g: 64, b: 64, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 192, g: 192, b: 192, a: 255 })
+    let out = apply_contrast(img, -1.0)
+    assert px(out, 0, 0).r > 64
+    assert px(out, 1, 0).r == 128
+    assert px(out, 2, 0).r < 192
+}
+
+test "contrast preserves alpha and zero amount is identity" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 150, b: 200, a: 77 })
+    let out = apply_contrast(img, 1.0)
+    assert out.pixels[3] == 77
+    let same = apply_contrast(img, 0.0)
+    assert same.pixels[0] == 100 && same.pixels[1] == 150 && same.pixels[2] == 200
+    assert same.pixels[3] == 77
+}
+
+test "tint tints midtones and leaves black and white" {
+    let tint = Rgba { r: 255, g: 0, b: 0, a: 255 }
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let out = apply_tint(img, tint)
+    assert px(out, 0, 0).r == 0 && px(out, 0, 0).g == 0 && px(out, 0, 0).b == 0
+    assert px(out, 1, 0).r == 255
+    assert px(out, 1, 0).g < 128 && px(out, 1, 0).b < 128
+    assert px(out, 2, 0).r == 255 && px(out, 2, 0).g == 255 && px(out, 2, 0).b == 255
+}
+
+test "tint with gray color is identity and preserves alpha" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 150, b: 200, a: 77 })
+    let out = apply_tint(img, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    assert out.pixels[0] == 100 && out.pixels[1] == 150 && out.pixels[2] == 200
+    assert out.pixels[3] == 77
+}
+
+test "tritone maps luminance through three colors" {
+    let dark = Rgba { r: 10, g: 20, b: 30, a: 255 }
+    let mid = Rgba { r: 100, g: 150, b: 200, a: 255 }
+    let light = Rgba { r: 250, g: 240, b: 230, a: 255 }
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let out = apply_tritone(img, light, mid, dark)
+    assert px(out, 0, 0).r == 10 && px(out, 0, 0).g == 20 && px(out, 0, 0).b == 30
+    assert px(out, 1, 0).r == 101 && px(out, 1, 0).g == 150 && px(out, 1, 0).b == 200
+    assert px(out, 2, 0).r == 250 && px(out, 2, 0).g == 240 && px(out, 2, 0).b == 230
+}
+
+test "tritone interpolates shadows and preserves alpha" {
+    let dark = Rgba { r: 10, g: 20, b: 30, a: 255 }
+    let mid = Rgba { r: 100, g: 150, b: 200, a: 255 }
+    let light = Rgba { r: 250, g: 240, b: 230, a: 255 }
+    let img = blank_image(1, 1, Rgba { r: 64, g: 64, b: 64, a: 77 })
+    let out = apply_tritone(img, light, mid, dark)
+    assert px(out, 0, 0).r == 55
+    assert px(out, 0, 0).g == 85
+    assert px(out, 0, 0).b == 115
+    assert out.pixels[3] == 77
+}

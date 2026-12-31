@@ -1,0 +1,202 @@
+namespace app
+
+priv fn pcx_t_header(w: u16, h: u16, bpp: u8, nplanes: u8, bpl: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128, 0)
+    out[0] = 0x0A
+    out[1] = 5
+    out[2] = 1
+    out[3] = bpp
+    out[8] = ((w - 1) & 255).to_u8()
+    out[9] = ((w - 1) >> 8).to_u8()
+    out[10] = ((h - 1) & 255).to_u8()
+    out[11] = ((h - 1) >> 8).to_u8()
+    out[65] = nplanes
+    out[66] = (bpl & 255).to_u8()
+    out[67] = (bpl >> 8).to_u8()
+    out
+}
+
+priv fn pcx_t_palette(mut out: Vec<u8>, index: u64, r: u8, g: u8, b: u8) {
+    out[16 + index * 3] = r
+    out[16 + index * 3 + 1] = g
+    out[16 + index * 3 + 2] = b
+}
+
+priv fn pcx_t_tail_palette(mut out: Vec<u8>) {
+    out.push(0x0C)
+    let j: u64 = 0
+    while j < 256 {
+        out.push(j.to_u8())
+        out.push((j * 2).to_u8())
+        out.push((j * 3).to_u8())
+        j += 1
+    }
+}
+
+test "pcx 16 color four plane decode" {
+    let file = pcx_t_header(4, 1, 1, 4, 1)
+    pcx_t_palette(mut file, 0, 1, 2, 3)
+    pcx_t_palette(mut file, 1, 10, 20, 30)
+    pcx_t_palette(mut file, 2, 40, 50, 60)
+    pcx_t_palette(mut file, 15, 70, 80, 90)
+    file.push(0x50)
+    file.push(0x30)
+    file.push(0x10)
+    file.push(0x10)
+    let img = decode_pcx(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 1 && a.g == 2 && a.b == 3
+    let b = px(img, 1, 0)
+    assert b.r == 10 && b.g == 20 && b.b == 30
+    let c = px(img, 2, 0)
+    assert c.r == 40 && c.g == 50 && c.b == 60
+    let d = px(img, 3, 0)
+    assert d.r == 70 && d.g == 80 && d.b == 90
+    assert d.a == 255
+}
+
+test "pcx 256 color indexed decode" {
+    let file = pcx_t_header(3, 1, 8, 1, 3)
+    file.push(5)
+    file.push(6)
+    file.push(7)
+    pcx_t_tail_palette(mut file)
+    let img = decode_pcx(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 5 && a.g == 10 && a.b == 15
+    let b = px(img, 1, 0)
+    assert b.r == 6 && b.g == 12 && b.b == 18
+    let c = px(img, 2, 0)
+    assert c.r == 7 && c.g == 14 && c.b == 21
+    assert c.a == 255
+}
+
+test "pcx 24 bit three plane decode" {
+    let file = pcx_t_header(2, 1, 8, 3, 2)
+    file.push(10)
+    file.push(20)
+    file.push(30)
+    file.push(40)
+    file.push(50)
+    file.push(60)
+    let img = decode_pcx(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 30 && a.b == 50 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 20 && b.g == 40 && b.b == 60 && b.a == 255
+}
+
+test "pcx rle c0 escape at line end" {
+    let file = pcx_t_header(8, 2, 1, 1, 1)
+    file.push(0xC1)
+    file.push(0xC0)
+    file.push(0x01)
+    let img = decode_pcx(file)?
+    assert px(img, 0, 0).r == 0 && px(img, 1, 0).r == 0
+    assert px(img, 2, 0).r == 255
+    assert px(img, 6, 1).r == 255 && px(img, 7, 1).r == 0
+}
+
+test "pcx rle run crossing scanline" {
+    let file = pcx_t_header(2, 2, 8, 1, 2)
+    file.push(0xC4)
+    file.push(5)
+    pcx_t_tail_palette(mut file)
+    let img = decode_pcx(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 5 && a.g == 10 && a.b == 15
+    let b = px(img, 1, 1)
+    assert b.r == 5 && b.g == 10 && b.b == 15
+}
+
+test "pcx uncompressed decode" {
+    let file = pcx_t_header(2, 1, 8, 3, 2)
+    file[2] = 0
+    file.push(10)
+    file.push(20)
+    file.push(30)
+    file.push(40)
+    file.push(50)
+    file.push(60)
+    let img = decode_pcx(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 30 && a.b == 50
+    let b = px(img, 1, 0)
+    assert b.r == 20 && b.g == 40 && b.b == 60
+}
+
+test "pcx encode 16 color four plane round trip" {
+    let img = blank_image(9, 2, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 9, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 8, 0, 9, Rgba { r: 40, g: 50, b: 60, a: 255 })
+    set_px(mut dst, 4, 1, 9, Rgba { r: 70, g: 80, b: 90, a: 255 })
+    set_px(mut dst, 8, 1, 9, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let enc = encode_pcx(img)?
+    assert enc[3] == 1 && enc[65] == 4
+    let back = decode_pcx(enc)?
+    assert back.w == 9 && back.h == 2
+    assert px(back, 0, 0).r == 10 && px(back, 0, 0).b == 30
+    assert px(back, 8, 0).g == 50
+    assert px(back, 4, 1).b == 90
+    assert px(back, 8, 1).r == 10 && px(back, 8, 1).g == 20
+}
+
+test "pcx encode 256 color indexed round trip" {
+    let img = blank_image(20, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let x: u32 = 0
+    while x < 20 {
+        set_px(mut dst, x, 0, 20, Rgba { r: (x * 10).to_u8(), g: (x * 3).to_u8(), b: 100, a: 255 })
+        x += 1
+    }
+    let enc = encode_pcx(img)?
+    assert enc[3] == 8 && enc[65] == 1
+    assert enc[enc.len() - 769] == 0x0C
+    let back = decode_pcx(enc)?
+    assert back.w == 20 && back.h == 1
+    assert px(back, 0, 0).r == 0 && px(back, 0, 0).g == 0 && px(back, 0, 0).b == 100
+    assert px(back, 7, 0).r == 70 && px(back, 7, 0).g == 21
+    assert px(back, 19, 0).r == 190 && px(back, 19, 0).b == 100
+}
+
+test "pcx encode monochrome one bit round trip" {
+    let img = blank_image(8, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 8, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 7, 1, 8, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let enc = encode_pcx(img)?
+    assert enc[3] == 1 && enc[65] == 1
+    let back = decode_pcx(enc)?
+    assert px(back, 0, 0).r == 0 && px(back, 1, 0).r == 255
+    assert px(back, 7, 1).r == 0 && px(back, 6, 1).r == 255
+}
+
+test "pcx alpha plane only when alpha present" {
+    let opaque = blank_image(17, 17, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = opaque.pixels.slice_mut(0, opaque.pixels.len())
+    let i: u64 = 0
+    while i < 289 {
+        let x = i % 17
+        let y = i / 17
+        set_px(mut dst, x.to_u32(), y.to_u32(), 17, Rgba { r: i.to_u8(), g: (i / 256).to_u8(), b: 100, a: 255 })
+        i += 1
+    }
+    let enc_opaque = encode_pcx(opaque)?
+    assert enc_opaque[3] == 8 && enc_opaque[65] == 3
+    let translucent = blank_image(17, 17, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let tdst = translucent.pixels.slice_mut(0, translucent.pixels.len())
+    i = 0
+    while i < 289 {
+        let x = i % 17
+        let y = i / 17
+        let a: u8 = if i == 5 { 128 } else { 255 }
+        set_px(mut tdst, x.to_u32(), y.to_u32(), 17, Rgba { r: i.to_u8(), g: (i / 256).to_u8(), b: 100, a: a })
+        i += 1
+    }
+    let enc_alpha = encode_pcx(translucent)?
+    assert enc_alpha[3] == 8 && enc_alpha[65] == 4
+    let back = decode_pcx(enc_alpha)?
+    assert px(back, 5, 0).r == 5 && px(back, 5, 0).a == 128
+    assert px(back, 6, 0).a == 255
+}

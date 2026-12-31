@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# -font / BDF bitmap font coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" -size 12x10 xc:white -font "$ROOT/tests/input/tiny.bdf" \
+  -annotate +0+5 A "$TMP/font.ppm" >/dev/null 2>&1
+
+pixel=$("$MAGICK" "$TMP/font.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "BDF glyph leaves empty corner white" "255 255 255" "$pixel"
+
+pixel=$("$MAGICK" "$TMP/font.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -j 3 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "BDF glyph sets its first row pixel" "0 0 0" "$pixel"
+
+"$MAGICK" -size 12x10 -font "$ROOT/tests/input/tiny.bdf" label:AB "$TMP/label.ppm" >/dev/null 2>&1
+tap_eq "BDF font drives label pseudo-image" "12x10" \
+  "$(identify -format '%wx%h' "$TMP/label.ppm" 2>/dev/null)"
+
+tap_finish

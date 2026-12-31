@@ -1,0 +1,73 @@
+namespace app
+
+fn ico_test_combine(a: [u8], b: [u8]) -> Vec<u8> {
+    let a_size = ico_u32(a, 14).to_u64()
+    let a_off = ico_u32(a, 18).to_u64()
+    let b_size = ico_u32(b, 14).to_u64()
+    let b_off = ico_u32(b, 18).to_u64()
+    let base: u64 = 6 + 32
+    let out = std.bytes.Bytes.with_capacity(base + a_size + b_size)
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    let i: u64 = 0
+    while i < 8 {
+        out.push_byte(a[6 + i])
+        i += 1
+    }
+    out.push_u32_le(a_size.to_u32())
+    out.push_u32_le(base.to_u32())
+    i = 0
+    while i < 8 {
+        out.push_byte(b[6 + i])
+        i += 1
+    }
+    out.push_u32_le(b_size.to_u32())
+    out.push_u32_le((base + a_size).to_u32())
+    out.push_bytes(a[a_off..a_off + a_size])
+    out.push_bytes(b[b_off..b_off + b_size])
+    out.into_vec()
+}
+
+test "ico decode frames single" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 128 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let encoded = encode_ico(img)?
+    let frames = decode_ico_frames(encoded)?
+    assert frames.len() == 1
+    assert frames[0].w == 2 && frames[0].h == 2
+    let a = px(frames[0], 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30 && a.a == 255
+    let b = px(frames[0], 1, 0)
+    assert b.r == 200 && b.g == 100 && b.b == 50 && b.a == 128
+    let single = decode_ico(encoded)?
+    assert px(single, 1, 1).r == 255
+}
+
+test "ico decode frames multiple" {
+    let first = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let fdst = first.pixels.slice_mut(0, first.pixels.len())
+    set_px(mut fdst, 0, 0, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut fdst, 1, 0, 2, Rgba { r: 40, g: 50, b: 60, a: 255 })
+    let second = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let sdst = second.pixels.slice_mut(0, second.pixels.len())
+    set_px(mut sdst, 0, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut sdst, 1, 0, 2, Rgba { r: 70, g: 80, b: 90, a: 255 })
+    let a = encode_ico(first)?
+    let b = encode_ico(second)?
+    let combined = ico_test_combine(a, b)
+    let frames = decode_ico_frames(combined)?
+    assert frames.len() == 2
+    assert frames[0].w == 2 && frames[0].h == 1
+    assert frames[1].w == 2 && frames[1].h == 1
+    let f0 = px(frames[0], 1, 0)
+    assert f0.r == 40 && f0.g == 50 && f0.b == 60
+    let f1 = px(frames[1], 0, 0)
+    assert f1.r == 200 && f1.g == 100 && f1.b == 50
+    let f2 = px(frames[1], 1, 0)
+    assert f2.r == 70 && f2.g == 80 && f2.b == 90
+}

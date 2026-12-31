@@ -1,0 +1,15 @@
+/// bloodymagick: an ImageMagick-compatible image processing CLI in pure Blood.
+Package {
+    name: "bloodymagick"
+    version: "0.1.0"
+    entry: "app.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Path { path: "pkg/svg" }, caps: [] }
+        Dep { name: "jxl", source: .Path { path: "pkg/jxl" }, caps: [.Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["heif_*", "libraw_*", "av_*", "avcodec_*", "avformat_*", "avutil_*", "swscale_*", "sws_*"]
+        common: Link { libs: ["heif", "raw", "avformat", "avcodec", "avutil", "swscale"] }
+    }
+}

@@ -1,0 +1,68 @@
+namespace app
+
+fn gradient_colors(arg: str) -> (Rgba, Rgba) fails { Error } {
+    let bytes = std.bytes.of_str(arg)
+    let dash = std.bytes.find_byte(bytes, 0, bytes.len(), '-')
+    if dash >= bytes.len() {
+        return (parse_color(arg)?, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    }
+    let a = arg[0..dash].clone()
+    let b = arg[dash + 1..].clone()
+    (parse_color(a)?, parse_color(b)?)
+}
+
+pub fn make_pseudo(kind: str, arg: str, w: u32, h: u32, font_path: str) -> image.Image needs { std.sys.Fs } fails { Error } {
+    if w == 0 || h == 0 { fail .NoOutput }
+    let lower = std.text.ascii_lower_str(kind.trim())
+    if lower == "xc" || lower == "canvas" {
+        let color: Rgba = if arg.trim().is_empty() { Rgba { r: 255, g: 255, b: 255, a: 255 } } else { parse_color(arg)? }
+        return blank_image(w, h, color)
+    }
+    if lower == "label" || lower == "caption" {
+        let bg = Rgba { r: 255, g: 255, b: 255, a: 255 }
+        let base = blank_image(w, h, bg)
+        if font_path.len() > 0 {
+            let font_lower = std.text.ascii_lower_str(font_path)
+            let fdata = read_file(font_path)?
+            if font_lower.ends_with(".ttf") || font_lower.ends_with(".otf") {
+                let font = load_ttf(fdata)?
+                let scale = 16.0 / font.units_per_em.to_f64()
+                let baseline = 2 + (font.ascent.to_f64() * scale).to_i64()
+                return draw_ttf_text(base, font, arg, 2, baseline, 16.0, Rgba { r: 0, g: 0, b: 0, a: 255 })
+            }
+            let font = load_bdf(fdata)?
+            return draw_bdf_text(base, font, arg, 2, 2 + font.ascent, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+        }
+        return draw_text(base, arg, 2, 2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    }
+    if lower == "gradient" || lower == "radial-gradient" {
+        let (c1, c2) = gradient_colors(arg)?
+        let count = w.to_u64() * h.to_u64() * 4
+        let pixels: Vec<u8> = Vec.filled(count, 0)
+        let dst = pixels.slice_mut(0, count)
+        let radial = lower == "radial-gradient"
+        let cx = (w.to_f64() - 1.0) / 2.0
+        let cy = (h.to_f64() - 1.0) / 2.0
+        let max_r = std.f64.sqrt(std.f64.max(cx * cx + cy * cy, 0.0001))
+        let y: u32 = 0
+        while y < h {
+            let x: u32 = 0
+            while x < w {
+                let t = if radial {
+                    let dx = x.to_f64() - cx
+                    let dy = y.to_f64() - cy
+                    std.f64.clamp(std.f64.sqrt(dx * dx + dy * dy) / max_r, 0.0, 1.0)
+                } else if h <= 1 {
+                    0.0
+                } else {
+                    y.to_f64() / (h.to_f64() - 1.0)
+                }
+                set_px(mut dst, x, y, w, mix(c1, c2, t))
+                x += 1
+            }
+            y += 1
+        }
+        return image.Image { w: w, h: h, pixels: move pixels }
+    }
+    fail .UnsupportedFormat
+}

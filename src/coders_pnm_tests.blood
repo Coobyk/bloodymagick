@@ -1,0 +1,88 @@
+namespace app
+
+fn pnm_test_starts_with(bytes: [u8], prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if bytes.len() < p.len() { return false }
+    let i: u64 = 0
+    while i < p.len() {
+        if bytes[i] != p[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn pnm_test_image() -> image.Image {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let pixels = img.pixels.slice_mut(0, 24)
+    set_px(mut pixels, 0, 0, 3, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut pixels, 1, 0, 3, Rgba { r: 128, g: 64, b: 192, a: 255 })
+    set_px(mut pixels, 2, 1, 3, Rgba { r: 255, g: 0, b: 100, a: 255 })
+    img
+}
+
+test "ppm depth 16 writes maxval 65535 and round trips" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = pnm_test_image()
+        let bytes = encode_ppm_depth(img, 16)?
+        assert pnm_test_starts_with(bytes, "P6\n3 2\n65535\n")
+        let base: u64 = 13
+        assert bytes.len() == base + 3 * 2 * 6
+        assert bytes[base] == 0x01 && bytes[base + 1] == 0x01
+        assert bytes[base + 2] == 0x02 && bytes[base + 3] == 0x02
+        assert bytes[base + 4] == 0x03 && bytes[base + 5] == 0x03
+        let back = decode_image(bytes, 0, 0)?
+        assert back.w == 3 && back.h == 2
+        let p0 = px(back, 0, 0)
+        assert p0.r == 1 && p0.g == 2 && p0.b == 3 && p0.a == 255
+        let p1 = px(back, 1, 0)
+        assert p1.r == 128 && p1.g == 64 && p1.b == 192
+        let p2 = px(back, 2, 1)
+        assert p2.r == 255 && p2.g == 0 && p2.b == 100
+    }
+}
+
+test "pgm depth 16 writes maxval 65535 and round trips" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(2, 1, Rgba { r: 64, g: 64, b: 64, a: 255 })
+        let bytes = encode_pgm_depth(img, 16)?
+        assert pnm_test_starts_with(bytes, "P5\n2 1\n65535\n")
+        let base: u64 = 13
+        assert bytes.len() == base + 4
+        assert bytes[base] == 0x40 && bytes[base + 1] == 0x40
+        let back = decode_pnm(bytes)?
+        assert back.w == 2 && back.h == 1
+        assert px(back, 0, 0).r == 64 && px(back, 1, 0).r == 64
+    }
+}
+
+test "pam depth 16 writes maxval 65535 and round trips" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(1, 1, Rgba { r: 128, g: 64, b: 32, a: 16 })
+        let bytes = encode_pam_depth(img, 16)?
+        assert pnm_test_starts_with(bytes, "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+        let back = decode_pnm(bytes)?
+        let p = px(back, 0, 0)
+        assert p.r == 128 && p.g == 64 && p.b == 32 && p.a == 16
+        let opaque = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+        let bytes3 = encode_pam_depth(opaque, 16)?
+        assert pnm_test_starts_with(bytes3, "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 65535\nTUPLTYPE RGB\nENDHDR\n")
+        let back3 = decode_pnm(bytes3)?
+        assert px(back3, 0, 0).r == 10 && px(back3, 0, 0).a == 255
+    }
+}
+
+test "pnm depth 8 stays unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = pnm_test_image()
+        let ppm8 = encode_ppm_depth(img, 8)?
+        let ppm_ref = encode_image(img, .Ppm, 0)?
+        assert ppm8.len() == ppm_ref.len()
+        for i in 0..ppm8.len() { assert ppm8[i] == ppm_ref[i] }
+        let pgm8 = encode_pgm_depth(img, 8)?
+        let pgm_ref = encode_image(img, .Pgm, 0)?
+        for i in 0..pgm8.len() { assert pgm8[i] == pgm_ref[i] }
+        let pam8 = encode_pam_depth(img, 8)?
+        let pam_ref = encode_image(img, .Pam, 0)?
+        for i in 0..pam8.len() { assert pam8[i] == pam_ref[i] }
+    }
+}

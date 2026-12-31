@@ -1,0 +1,209 @@
+namespace app
+
+fn mat_test_push_element(mut out: std.bytes.Bytes, kind: u32, data: [u8]) {
+    out.push_u32_le(kind)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    let pad = (8 - (data.len() % 8)) % 8
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte(0)
+        i += 1
+    }
+}
+
+fn mat_test_header() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let text = std.bytes.of_str("MATLAB 5.0 MAT-file, synthetic test payload")
+    let i: u64 = 0
+    while i < 116 {
+        if i < text.len() { out.push_byte(text[i]) } else { out.push_byte(' ') }
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_byte(0)
+    out.push_byte(1)
+    out.push_byte('I')
+    out.push_byte('M')
+    out
+}
+
+fn mat_test_matrix(class: u32, d0: u32, d1: u32, d2: u32, kind: u32, data: [u8]) -> Vec<u8> {
+    let out = mat_test_header()
+    let body = std.bytes.Bytes.with_capacity(64 + data.len())
+    let flags = std.bytes.Bytes.with_capacity(8)
+    flags.push_u32_le(class)
+    flags.push_u32_le(0)
+    mat_test_push_element(mut body, MAT_MI_UINT32, flags.into_vec())
+    let dims = std.bytes.Bytes.with_capacity(12)
+    dims.push_u32_le(d0)
+    dims.push_u32_le(d1)
+    if d2 > 0 { dims.push_u32_le(d2) }
+    mat_test_push_element(mut body, MAT_MI_INT32, dims.into_vec())
+    let name: Vec<u8> = Vec.with_capacity(0)
+    mat_test_push_element(mut body, MAT_MI_INT8, name)
+    mat_test_push_element(mut body, kind, data)
+    let payload = body.into_vec()
+    out.push_u32_le(MAT_MI_MATRIX)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    let pad = (8 - (payload.len() % 8)) % 8
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte(0)
+        i += 1
+    }
+    out.into_vec()
+}
+
+test "mat uint8 rgb round trip" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 255, g: 128, b: 64, a: 255 })
+    let encoded = encode_mat(img)?
+    assert encoded.len() >= 128
+    let sig = std.bytes.of_str("MATLAB 5.0 MAT-file")
+    let i: u64 = 0
+    while i < sig.len() {
+        assert encoded[i] == sig[i]
+        i += 1
+    }
+    assert encoded[126] == 'I' && encoded[127] == 'M'
+    let decoded = decode_mat(encoded)?
+    assert decoded.w == 2 && decoded.h == 2
+    let a = px(decoded, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 200 && b.g == 100 && b.b == 50
+    let c = px(decoded, 0, 1)
+    assert c.r == 1 && c.g == 2 && c.b == 3
+    let d = px(decoded, 1, 1)
+    assert d.r == 255 && d.g == 128 && d.b == 64
+}
+
+test "mat uint8 grayscale round trip" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 2, Rgba { r: 40, g: 40, b: 40, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 210, g: 210, b: 210, a: 255 })
+    let encoded = encode_mat(img)?
+    let decoded = decode_mat(encoded)?
+    assert decoded.w == 2 && decoded.h == 1
+    let a = px(decoded, 0, 0)
+    assert a.r == 40 && a.g == 40 && a.b == 40 && a.a == 255
+    assert px(decoded, 1, 0).r == 210
+}
+
+test "mat decodes double 2d matrix" {
+    let d = std.bytes.Bytes.with_capacity(32)
+    d.push_u32_le(0)
+    d.push_u32_le(0)
+    d.push_u32_le(0)
+    d.push_u32_le(0x3FE00000)
+    d.push_u32_le(0)
+    d.push_u32_le(0x3FF00000)
+    d.push_u32_le(0)
+    d.push_u32_le(0x3FD00000)
+    let bytes = mat_test_matrix(MAT_MX_DOUBLE, 2, 2, 0, MAT_MI_DOUBLE, d.into_vec())
+    let img = decode_mat(bytes)?
+    assert img.w == 2 && img.h == 2
+    assert px(img, 0, 0).r == 0
+    assert px(img, 0, 1).r == 128
+    assert px(img, 1, 0).r == 255
+    assert px(img, 1, 1).r == 64
+    assert px(img, 0, 0).a == 255
+}
+
+test "mat decodes single 2d matrix" {
+    let d = std.bytes.Bytes.with_capacity(8)
+    d.push_u32_le(0x3F800000)
+    d.push_u32_le(0)
+    let bytes = mat_test_matrix(MAT_MX_SINGLE, 2, 1, 0, MAT_MI_SINGLE, d.into_vec())
+    let img = decode_mat(bytes)?
+    assert img.w == 1 && img.h == 2
+    assert px(img, 0, 0).r == 255
+    assert px(img, 0, 1).r == 0
+}
+
+test "mat decodes uint16 rgb 3d matrix" {
+    let d = std.bytes.Bytes.with_capacity(12)
+    d.push_u16_le(0xFFFF)
+    d.push_u16_le(0)
+    d.push_u16_le(0)
+    d.push_u16_le(0xFFFF)
+    d.push_u16_le(0x8000)
+    d.push_u16_le(0xFFFF)
+    let bytes = mat_test_matrix(MAT_MX_UINT16, 1, 2, 3, MAT_MI_UINT16, d.into_vec())
+    let img = decode_mat(bytes)?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 128 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 0 && b.g == 255 && b.b == 255
+}
+
+test "mat decodes big endian double matrix" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let text = std.bytes.of_str("MATLAB 5.0 MAT-file, big endian")
+    let i: u64 = 0
+    while i < 116 {
+        if i < text.len() { out.push_byte(text[i]) } else { out.push_byte(' ') }
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_byte('M')
+    out.push_byte('I')
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_u32_be(MAT_MI_UINT32)
+    body.push_u32_be(8)
+    body.push_u32_be(MAT_MX_DOUBLE)
+    body.push_u32_be(0)
+    body.push_u32_be(MAT_MI_INT32)
+    body.push_u32_be(8)
+    body.push_u32_be(1)
+    body.push_u32_be(1)
+    body.push_u32_be(MAT_MI_INT8)
+    body.push_u32_be(0)
+    body.push_u32_be(MAT_MI_DOUBLE)
+    body.push_u32_be(8)
+    body.push_u32_be(0x3FF00000)
+    body.push_u32_be(0)
+    let payload = body.into_vec()
+    out.push_u32_be(MAT_MI_MATRIX)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    let img = decode_mat(out.into_vec())?
+    assert img.w == 1 && img.h == 1
+    assert px(img, 0, 0).r == 255
+}
+
+test "mat rejects invalid header and truncated input" {
+    let bad = std.bytes.of_str("not a mat file at all")
+    let bad_outcome: Result<image.Image, Error> = try { .Ok(decode_mat(bad)?) } catch { err => .Err(err) }
+    assert bad_outcome is .Err(.Malformed)
+    let header_only = mat_test_header()
+    let hdr_bytes = header_only.into_vec()
+    let short_outcome: Result<image.Image, Error> = try { .Ok(decode_mat(hdr_bytes)?) } catch { err => .Err(err) }
+    assert short_outcome is .Err(.Malformed)
+    let wrong_sig = std.bytes.Bytes.with_capacity(128)
+    let i: u64 = 0
+    while i < 128 {
+        wrong_sig.push_byte('x')
+        i += 1
+    }
+    let sig_outcome: Result<image.Image, Error> = try { .Ok(decode_mat(wrong_sig.into_vec())?) } catch { err => .Err(err) }
+    assert sig_outcome is .Err(.UnsupportedFormat)
+}

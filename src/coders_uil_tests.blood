@@ -1,0 +1,74 @@
+namespace app
+
+test "uil encode writes color table and icon rows" {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 0, 1, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 1, 3, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    let encoded = encode_uil(img, "Sample Icon")?
+    let text = std.text.from_utf8_lossy(encoded)
+    assert text.starts_with("/* UIL */\n")
+    assert text.contains("Sample_Icon_ct : color_table(")
+    assert text.contains("color('#FF0000',background) = ' '")
+    assert text.contains("color('#00FF00',foreground) = '.'")
+    assert text.contains("color('#0000FF',background) = 'X'")
+    assert text.contains("Sample_Icon_icon : icon(color_table = Sample_Icon_ct,")
+    assert text.contains("    \" .X\",\n")
+    assert text.contains("    \" .X\");\n")
+    let decoded = decode_uil(encoded)?
+    assert decoded.w == 3 && decoded.h == 2
+    let a = px(decoded, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0
+    let b = px(decoded, 1, 0)
+    assert b.r == 0 && b.g == 255 && b.b == 0
+    let c = px(decoded, 2, 1)
+    assert c.r == 0 && c.g == 0 && c.b == 255
+}
+
+fn uil_test_many_colors() -> image.Image {
+    let img = blank_image(10, 10, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let y: u32 = 0
+    while y < 10 {
+        let x: u32 = 0
+        while x < 10 {
+            set_px(mut dst, x, y, 10, Rgba { r: (x * 25).to_u8(), g: (y * 25).to_u8(), b: 7, a: 255 })
+            x += 1
+        }
+        y += 1
+    }
+    img
+}
+
+test "uil two character cixels round trip more than 92 colors" {
+    let img = uil_test_many_colors()
+    let encoded = encode_uil(img, "many")?
+    let text = std.text.from_utf8_lossy(encoded)
+    assert text.contains("many_ct : color_table(")
+    let decoded = decode_uil(encoded)?
+    assert decoded.w == 10 && decoded.h == 10
+    let y: u32 = 0
+    while y < 10 {
+        let x: u32 = 0
+        while x < 10 {
+            let c = px(decoded, x, y)
+            assert c.r == (x * 25).to_u8() && c.g == (y * 25).to_u8() && c.b == 7
+            x += 1
+        }
+        y += 1
+    }
+}
+
+test "uil rejects malformed input" {
+    let empty: Vec<u8> = Vec.filled(0, 0)
+    let r: Result<image.Image, Error> = try { .Ok(decode_uil(empty)?) } catch { err => .Err(err) }
+    assert r is .Err(.Malformed)
+    let junk = std.bytes.Bytes.with_capacity(8)
+    junk.push_str("not ul")
+    let r2: Result<image.Image, Error> = try { .Ok(decode_uil(junk.into_vec())?) } catch { err => .Err(err) }
+    assert r2 is .Err(.Malformed)
+}

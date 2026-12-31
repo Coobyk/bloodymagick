@@ -1,0 +1,141 @@
+namespace app
+
+fn pdf_digit_count(n: u64) -> u64 {
+    if n == 0 { return 1 }
+    let v = n
+    let count: u64 = 0
+    while v > 0 {
+        count += 1
+        v = v / 10
+    }
+    count
+}
+
+fn pdf_push_padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let digits = pdf_digit_count(value)
+    let pad = if width > digits { width - digits } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_u64(value)
+}
+
+fn pdf_hex_digit(v: u32) -> u8 {
+    let n = v & 15
+    if n < 10 { (48u32 + n).to_u8() } else { (65u32 + n - 10).to_u8() }
+}
+
+fn pdf_push_hex_byte(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(pdf_hex_digit((v >> 4).to_u32()))
+    out.push_byte(pdf_hex_digit(v.to_u32()))
+}
+
+fn pdf_push_rgb(mut out: std.bytes.Bytes, img: view image.Image) {
+    let count = img.w.to_u64() * img.h.to_u64()
+    let p: u64 = 0
+    while p < count {
+        let base = p * 4
+        out.push_byte(img.pixels[base])
+        out.push_byte(img.pixels[base + 1])
+        out.push_byte(img.pixels[base + 2])
+        p += 1
+    }
+}
+
+pub fn encode_pdf(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let rgb_len = w * h * 3
+    let content = "q\n${w} 0 0 ${h} 0 0 cm\n/Im0 Do\nQ\n"
+    let out = std.bytes.Bytes.with_capacity(rgb_len + 1024 + content.len())
+    let offsets: [u64; 5] = [0; 5]
+
+    out.push_str("%PDF-1.4\n")
+    out.push_byte('%')
+    out.push_byte(0xe2)
+    out.push_byte(0xe3)
+    out.push_byte(0xcf)
+    out.push_byte(0xd3)
+    out.push_byte('\n')
+
+    offsets[0] = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    offsets[1] = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+
+    offsets[2] = out.len()
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+
+    offsets[3] = out.len()
+    out.push_str("4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${rgb_len} >>\nstream\n")
+    pdf_push_rgb(mut out, img)
+    out.push_str("\nendstream\nendobj\n")
+
+    offsets[4] = out.len()
+    out.push_str("5 0 obj\n<< /Length ${content.len()} >>\nstream\n")
+    out.push_str(content)
+    out.push_str("\nendstream\nendobj\n")
+
+    let xref_at = out.len()
+    out.push_str("xref\n0 6\n0000000000 65535 f \n")
+    for i in 0..5 {
+        pdf_push_padded(mut out, offsets[i], 10)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_at)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+pub fn encode_ps(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let out = std.bytes.Bytes.with_capacity(w * h * 6 + 2048)
+
+    out.push_str("%!PS-Adobe-3.0 EPSF-3.0\n")
+    out.push_str("%%Creator: (bloodymagick)\n")
+    out.push_str("%%Title: (image)\n")
+    out.push_str("%%BoundingBox: 0 0 ${w} ${h}\n")
+    out.push_str("%%HiResBoundingBox: 0 0 ${w} ${h}\n")
+    out.push_str("%%DocumentData: Clean7Bit\n")
+    out.push_str("%%LanguageLevel: 2\n")
+    out.push_str("%%Pages: 1\n")
+    out.push_str("%%EndComments\n")
+    out.push_str("%%BeginDefaults\n")
+    out.push_str("%%EndDefaults\n")
+    out.push_str("%%BeginProlog\n")
+    out.push_str("%\n% Display a color image.\n%\n")
+    out.push_str("/color_packet 3 string def\n")
+    out.push_str("/columns ${w} def\n")
+    out.push_str("/rows ${h} def\n")
+    out.push_str("/DirectClassPacket\n{\ncurrentfile color_packet readhexstring pop pop\ncolor_packet\n} bind def\n")
+    out.push_str("/DirectClassImage\n{\ncolumns rows 8\n[\ncolumns 0 0\nrows neg 0 rows\n]\n{ DirectClassPacket } false 3 colorimage\n} bind def\n")
+    out.push_str("%%EndProlog\n")
+    out.push_str("%%Page: 1 1\n")
+    out.push_str("%%PageBoundingBox: 0 0 ${w} ${h}\n")
+    out.push_str("userdict begin\nDirectClassImage\n")
+
+    let count = w * h
+    let p: u64 = 0
+    let col: u64 = 0
+    while p < count {
+        let base = p * 4
+        pdf_push_hex_byte(mut out, img.pixels[base])
+        pdf_push_hex_byte(mut out, img.pixels[base + 1])
+        pdf_push_hex_byte(mut out, img.pixels[base + 2])
+        col += 1
+        if col == 12 {
+            out.push_byte('\n')
+            col = 0
+        }
+        p += 1
+    }
+    out.push_str("\nend\n%%Trailer\n%%EOF\n")
+    out.into_vec()
+}

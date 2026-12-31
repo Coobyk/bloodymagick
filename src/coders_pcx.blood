@@ -1,0 +1,378 @@
+namespace app
+
+fn pcx_rle_line(mut out: std.bytes.Bytes, line: [u8]) {
+    let i: u64 = 0
+    while i < line.len() {
+        let value = line[i]
+        let run: u64 = 1
+        while i + run < line.len() && run < 63 && line[i + run] == value { run += 1 }
+        if run > 1 || value >= 0xC0 {
+            out.push_byte((0xC0u32 | run.to_u32()).to_u8())
+            out.push_byte(value)
+        } else {
+            out.push_byte(value)
+        }
+        i += run
+    }
+}
+
+pub fn encode_pcx(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let has_alpha = image_has_alpha(img)
+    let mono = !has_alpha && pcx_is_monochrome(img)
+    let (too_many, colors, indexes) = bmp_palette(img)
+    let palette = !has_alpha && !mono && !too_many
+    let planes16 = palette && colors.len() <= 16
+    let bpp: u8 = if mono || planes16 { 1 } else { 8 }
+    let nplanes: u8 = if mono { 1 } else if planes16 { 4 } else if palette { 1 } else if has_alpha { 4 } else { 3 }
+    let bpl: u64 = if bpp == 1 { (img.w.to_u64() + 7) / 8 } else { img.w.to_u64() }
+    let out = std.bytes.Bytes.with_capacity(img.pixels.len() + 1024)
+    out.push_byte(0x0A)
+    out.push_byte(0x05)
+    out.push_byte(0x01)
+    out.push_byte(bpp)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le((img.w - 1).to_u16())
+    out.push_u16_le((img.h - 1).to_u16())
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    let i: u64 = 0
+    while i < 16 {
+        if palette && i < colors.len() {
+            out.push_byte(colors[i].r)
+            out.push_byte(colors[i].g)
+            out.push_byte(colors[i].b)
+        } else {
+            out.push_byte(0)
+            out.push_byte(0)
+            out.push_byte(0)
+        }
+        i += 1
+    }
+    out.push_byte(0)
+    out.push_byte(nplanes)
+    out.push_u16_le(bpl.to_u16())
+    out.push_u16_le(1)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    let pad: u64 = 0
+    while pad < 54 {
+        out.push_byte(0)
+        pad += 1
+    }
+    let y: u32 = 0
+    while y < img.h {
+        if mono || planes16 {
+            let plane: u32 = 0
+            while plane < nplanes.to_u32() {
+                let line: Vec<u8> = Vec.filled(bpl, 0)
+                let dst = line.slice_mut(0, bpl)
+                let x: u32 = 0
+                while x < img.w {
+                    if mono {
+                        let base = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+                        let luma = img.pixels[base].to_f64() * 0.299
+                            + img.pixels[base + 1].to_f64() * 0.587
+                            + img.pixels[base + 2].to_f64() * 0.114
+                        if luma < 127.5 {
+                            let mask = (128u32 >> (x % 8)).to_u8()
+                            dst[x.to_u64() / 8] = dst[x.to_u64() / 8] | mask
+                        }
+                    } else {
+                        let idx = indexes[y.to_u64() * img.w.to_u64() + x.to_u64()]
+                        if ((idx >> plane.to_u64()) & 1) != 0 {
+                            let mask = (128u32 >> (x % 8)).to_u8()
+                            dst[x.to_u64() / 8] = dst[x.to_u64() / 8] | mask
+                        }
+                    }
+                    x += 1
+                }
+                pcx_rle_line(mut out, line)
+                plane += 1
+            }
+        } else if palette {
+            let line: Vec<u8> = Vec.filled(bpl, 0)
+            let dst = line.slice_mut(0, bpl)
+            let x: u32 = 0
+            while x < img.w {
+                dst[x.to_u64()] = indexes[y.to_u64() * img.w.to_u64() + x.to_u64()].to_u8()
+                x += 1
+            }
+            pcx_rle_line(mut out, line)
+        } else {
+            let plane: u32 = 0
+            while plane < nplanes.to_u32() {
+                let line: Vec<u8> = Vec.filled(img.w.to_u64(), 0)
+                let dst = line.slice_mut(0, img.w.to_u64())
+                let x: u32 = 0
+                while x < img.w {
+                    let src = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+                    dst[x.to_u64()] = img.pixels[src + plane.to_u64()]
+                    x += 1
+                }
+                pcx_rle_line(mut out, line)
+                plane += 1
+            }
+        }
+        y += 1
+    }
+    if palette {
+        out.push_byte(0x0C)
+        let j: u64 = 0
+        while j < 256 {
+            if j < colors.len() {
+                out.push_byte(colors[j].r)
+                out.push_byte(colors[j].g)
+                out.push_byte(colors[j].b)
+            } else {
+                out.push_byte(0)
+                out.push_byte(0)
+                out.push_byte(0)
+            }
+            j += 1
+        }
+    }
+    out.into_vec()
+}
+
+fn pcx_tail_palette_at(bytes: [u8], at: u64) -> u64 {
+    if at + 769 <= bytes.len() && bytes[at] == 0x0C { return at + 1 }
+    if bytes.len() >= 769 && bytes[bytes.len() - 769] == 0x0C { return bytes.len() - 768 }
+    0
+}
+
+fn pcx_is_monochrome(img: view image.Image) -> bool {
+    let i: u64 = 0
+    while i < img.pixels.len() {
+        let r = img.pixels[i]
+        let g = img.pixels[i + 1]
+        let b = img.pixels[i + 2]
+        if r != g || g != b { return false }
+        if r != 0 && r != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+pub fn decode_pcx(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 128 { fail .Malformed }
+    if bytes[0] != 0x0A { fail .UnsupportedFormat }
+    let encoding = bytes[2]
+    if encoding != 0 && encoding != 1 { fail .UnsupportedFormat }
+    let bpp = bytes[3].to_u64()
+    let xmin = le16(bytes, 4).to_u32()
+    let ymin = le16(bytes, 6).to_u32()
+    let xmax = le16(bytes, 8).to_u32()
+    let ymax = le16(bytes, 10).to_u32()
+    let nplanes = bytes[65].to_u64()
+    let bytes_per_line = le16(bytes, 66).to_u64()
+    if xmax < xmin || ymax < ymin || bytes_per_line == 0 { fail .Malformed }
+    if bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 { fail .UnsupportedFormat }
+    if nplanes == 0 || nplanes > 4 { fail .UnsupportedFormat }
+    let w = xmax - xmin + 1
+    let h = ymax - ymin + 1
+    let min_bpl = (w.to_u64() * bpp + 7) / 8
+    if bytes_per_line < min_bpl { fail .Malformed }
+    let needed = h.to_u64() * nplanes * bytes_per_line
+    let raw: Vec<u8> = Vec.with_capacity(needed)
+    let at = 128u64
+    if encoding == 0 {
+        if at + needed > bytes.len() { fail .Malformed }
+        let i: u64 = 0
+        while i < needed {
+            raw.push(bytes[at + i])
+            i += 1
+        }
+        at += needed
+    } else {
+        while raw.len() < needed {
+            if at >= bytes.len() { fail .Malformed }
+            let code = bytes[at]
+            at += 1
+            if (code & 0xC0) == 0xC0 {
+                if at >= bytes.len() { fail .Malformed }
+                let count = (code & 0x3F).to_u64()
+                let value = bytes[at]
+                at += 1
+                let n = 0
+                while n < count && raw.len() < needed {
+                    raw.push(value)
+                    n += 1
+                }
+            } else {
+                raw.push(code)
+            }
+        }
+    }
+    let total = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let indexed = (nplanes == 1 && (bpp == 1 || bpp == 2 || bpp == 4 || bpp == 8))
+        || (bpp == 1 && nplanes >= 2 && nplanes <= 4)
+    if indexed {
+        let colors = 1u64 << (bpp * nplanes)
+        let monochrome = bpp * nplanes == 1
+        let pal: Vec<u8> = Vec.filled(colors * 3, 0)
+        let pdst = pal.slice_mut(0, pal.len())
+        if monochrome {
+            pdst[3] = 255
+            pdst[4] = 255
+            pdst[5] = 255
+        } else if colors <= 16 {
+            let j: u64 = 0
+            while j < colors * 3 {
+                pdst[j] = bytes[16 + j]
+                j += 1
+            }
+        } else {
+            let pal_at = pcx_tail_palette_at(bytes, at)
+            if pal_at == 0 { fail .Malformed }
+            let j: u64 = 0
+            while j < colors * 3 {
+                pdst[j] = bytes[pal_at + j]
+                j += 1
+            }
+        }
+        let mask = (1u64 << bpp) - 1
+        let y: u32 = 0
+        while y < h {
+            let x: u32 = 0
+            while x < w {
+                let bit_offset = x.to_u64() * bpp
+                let byte_x = bit_offset / 8
+                let shift = (8 - bpp - (bit_offset % 8)).to_u32()
+                let idx: u64 = 0
+                let plane: u64 = 0
+                while plane < nplanes {
+                    let pos = (y.to_u64() * nplanes + plane) * bytes_per_line + byte_x
+                    let val = (raw[pos].to_u32() >> shift).to_u64() & mask
+                    idx = idx | (val << (plane * bpp))
+                    plane += 1
+                }
+                let index = if monochrome { 1 - idx } else { idx }
+                let p = index * 3
+                let c = Rgba { r: pal[p], g: pal[p + 1], b: pal[p + 2], a: 255 }
+                set_px(mut dst, x, y, w, c)
+                x += 1
+            }
+            y += 1
+        }
+        return image.Image { w: w, h: h, pixels: move pixels }
+    }
+    if bpp == 8 && nplanes >= 3 {
+        if w.to_u64() > bytes_per_line { fail .Malformed }
+        let has_alpha = nplanes >= 4
+        let y: u32 = 0
+        while y < h {
+            let x: u32 = 0
+            while x < w {
+                let base = y.to_u64() * nplanes * bytes_per_line + x.to_u64()
+                let c = Rgba {
+                    r: raw[base],
+                    g: raw[base + bytes_per_line],
+                    b: raw[base + bytes_per_line * 2],
+                    a: if has_alpha { raw[base + bytes_per_line * 3] } else { 255 },
+                }
+                set_px(mut dst, x, y, w, c)
+                x += 1
+            }
+            y += 1
+        }
+        return image.Image { w: w, h: h, pixels: move pixels }
+    }
+    fail .UnsupportedFormat
+}
+
+priv fn pcx_test_header(w: u16, h: u16, bpp: u8, nplanes: u8, bpl: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(128, 0)
+    out[0] = 0x0A
+    out[1] = 5
+    out[2] = 1
+    out[3] = bpp
+    out[8] = ((w - 1) & 255).to_u8()
+    out[9] = ((w - 1) >> 8).to_u8()
+    out[10] = ((h - 1) & 255).to_u8()
+    out[11] = ((h - 1) >> 8).to_u8()
+    out[65] = nplanes
+    out[66] = (bpl & 255).to_u8()
+    out[67] = (bpl >> 8).to_u8()
+    out
+}
+
+priv fn pcx_test_palette_color(mut out: Vec<u8>, index: u64, r: u8, g: u8, b: u8) {
+    out[16 + index * 3] = r
+    out[16 + index * 3 + 1] = g
+    out[16 + index * 3 + 2] = b
+}
+
+test "pcx 1 bit monochrome decode" {
+    let file = pcx_test_header(8, 1, 1, 1, 1)
+    file.push(0xAA)
+    let img = decode_pcx(file)?
+    assert img.w == 8 && img.h == 1
+    assert px(img, 0, 0).r == 0 && px(img, 0, 0).a == 255
+    assert px(img, 1, 0).r == 255
+    assert px(img, 7, 0).r == 255
+}
+
+test "pcx 2 plane palette decode" {
+    let file = pcx_test_header(4, 1, 1, 2, 1)
+    pcx_test_palette_color(mut file, 1, 255, 0, 0)
+    pcx_test_palette_color(mut file, 2, 0, 255, 0)
+    pcx_test_palette_color(mut file, 3, 0, 0, 255)
+    file.push(0x50)
+    file.push(0x30)
+    let img = decode_pcx(file)?
+    assert px(img, 0, 0).r == 0 && px(img, 0, 0).g == 0 && px(img, 0, 0).b == 0
+    assert px(img, 1, 0).r == 255 && px(img, 1, 0).g == 0
+    assert px(img, 2, 0).g == 255 && px(img, 2, 0).r == 0
+    assert px(img, 3, 0).b == 255 && px(img, 3, 0).r == 0
+}
+
+test "pcx 4 bit plane palette decode" {
+    let file = pcx_test_header(2, 1, 4, 1, 1)
+    pcx_test_palette_color(mut file, 1, 10, 20, 30)
+    pcx_test_palette_color(mut file, 2, 40, 50, 60)
+    file.push(0x12)
+    let img = decode_pcx(file)?
+    assert px(img, 0, 0).r == 10 && px(img, 0, 0).g == 20 && px(img, 0, 0).b == 30
+    assert px(img, 1, 0).r == 40 && px(img, 1, 0).g == 50 && px(img, 1, 0).b == 60
+}
+
+test "pcx 2 bit palette decode" {
+    let file = pcx_test_header(4, 1, 2, 1, 1)
+    pcx_test_palette_color(mut file, 1, 100, 0, 0)
+    pcx_test_palette_color(mut file, 2, 0, 100, 0)
+    pcx_test_palette_color(mut file, 3, 0, 0, 100)
+    file.push(0x1B)
+    let img = decode_pcx(file)?
+    assert px(img, 0, 0).r == 0 && px(img, 0, 0).g == 0 && px(img, 0, 0).b == 0
+    assert px(img, 1, 0).r == 100
+    assert px(img, 2, 0).g == 100
+    assert px(img, 3, 0).b == 100
+}
+
+test "pcx 4 plane 8 bit alpha decode" {
+    let file = pcx_test_header(2, 1, 8, 4, 2)
+    let data: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80]
+    let i: u64 = 0
+    while i < 8 {
+        file.push(data[i])
+        i += 1
+    }
+    let img = decode_pcx(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 30 && a.b == 50 && a.a == 70
+    let b = px(img, 1, 0)
+    assert b.r == 20 && b.g == 40 && b.b == 60 && b.a == 80
+}
+
+test "pcx 4 plane 8 bit alpha round trip" {
+    let img = blank_image(4, 3, Rgba { r: 12, g: 34, b: 56, a: 78 })
+    let bytes = encode_pcx(img)?
+    let back = decode_pcx(bytes)?
+    assert back.w == 4 && back.h == 3
+    let c = px(back, 2, 1)
+    assert c.r == 12 && c.g == 34 && c.b == 56 && c.a == 78
+}

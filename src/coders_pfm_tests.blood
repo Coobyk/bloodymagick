@@ -1,0 +1,78 @@
+namespace app
+
+test "pfm decode rgb little endian unit range" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("PF\n2 1\n-1.0\n")
+    out.push_u32_le(0x0000_0000)
+    out.push_u32_le(0x3F00_0000)
+    out.push_u32_le(0x3F80_0000)
+    out.push_u32_le(0x3E80_0000)
+    out.push_u32_le(0x3F40_0000)
+    out.push_u32_le(0x3F80_0000)
+    let img = decode_pfm(out.into_vec())?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 0 && a.g == 128 && a.b == 255 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 64 && b.g == 191 && b.b == 255
+}
+
+test "pfm decode gray big endian" {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("Pf\n2 1\n1.0\n")
+    out.push_u32_be(0x3E80_0000)
+    out.push_u32_be(0x3F80_0000)
+    let img = decode_pfm(out.into_vec())?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 64 && a.g == 64 && a.b == 64 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 255 && b.g == 255 && b.b == 255
+}
+
+test "pfm decode normalizes out of range values" {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("Pf\n2 1\n-1.0\n")
+    out.push_u32_le(0x4000_0000)
+    out.push_u32_le(0xBF80_0000)
+    let img = decode_pfm(out.into_vec())?
+    assert px(img, 0, 0).r == 255
+    assert px(img, 1, 0).r == 0
+}
+
+test "pfm encode and decode round trip" {
+    let img = blank_image(4, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 1, 0, 4, Rgba { r: 64, g: 64, b: 64, a: 255 })
+    set_px(mut dst, 2, 0, 4, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let enc = encode_pfm(img)?
+    assert enc[0] == 'P' && enc[1] == 'F' && enc[2] == '\n'
+    assert enc[3] == '4' && enc[4] == ' ' && enc[5] == '1' && enc[6] == '\n'
+    assert enc.len() == 12 + 4 * 12
+    let back = decode_pfm(enc)?
+    assert back.w == 4 && back.h == 1
+    assert px(back, 0, 0).r == 0 && px(back, 1, 0).r == 64
+    assert px(back, 2, 0).r == 128 && px(back, 3, 0).r == 255
+    assert px(back, 2, 0).g == 128 && px(back, 2, 0).b == 128 && px(back, 2, 0).a == 255
+}
+
+test "pfm encode gray round trip" {
+    let img = blank_image(2, 1, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let enc = encode_pfm_gray(img)?
+    assert enc[0] == 'P' && enc[1] == 'f' && enc[2] == '\n'
+    let back = decode_pfm(enc)?
+    assert px(back, 0, 0).r == 255
+    assert px(back, 1, 0).r == 0
+}
+
+test "pfm rejects bad magic and truncated payloads" {
+    let bad_magic = std.bytes.of_str("PX\n2 1\n-1.0\n")
+    let magic_outcome: Result<image.Image, Error> = try { .Ok(decode_pfm(bad_magic)?) } catch { err => .Err(err) }
+    assert magic_outcome is .Err(.UnsupportedFormat)
+    let short = std.bytes.of_str("PF\n2 1\n-1.0\n")
+    let short_outcome: Result<image.Image, Error> = try { .Ok(decode_pfm(short)?) } catch { err => .Err(err) }
+    assert short_outcome is .Err(.Malformed)
+}

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# -filter resize kernel selection coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 2
+
+"$MAGICK" "$FIXTURES/checker.png" -filter point -resize 50% "$TMP/point.ppm" >/dev/null 2>&1
+tap_eq "point filter resize geometry" "32x32" "$(identify -format '%wx%h' "$TMP/point.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -filter mitchell -resize 50% "$TMP/mitchell.ppm" >/dev/null 2>&1
+tap_eq "mitchell filter resize geometry" "32x32" "$(identify -format '%wx%h' "$TMP/mitchell.ppm" 2>/dev/null)"
+
+tap_finish

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# -statistic and extra -distort kinds coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" -statistic maximum 1 "$TMP/stat.ppm" >/dev/null 2>&1
+tap_eq "statistic maximum keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/stat.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -statistic median 2 "$TMP/stat2.ppm" >/dev/null 2>&1
+tap_eq "statistic median keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/stat2.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -distort Barrel "0.1" "$TMP/barrel.ppm" >/dev/null 2>&1
+tap_eq "distort Barrel keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/barrel.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -distort Polar "0" "$TMP/polar.ppm" >/dev/null 2>&1
+tap_eq "distort Polar keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/polar.ppm" 2>/dev/null)"
+
+tap_finish

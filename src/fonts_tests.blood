@@ -1,0 +1,158 @@
+namespace app
+
+const FONTS_TEST_BDF: str = """
+STARTFONT 2.1
+FONT test-font
+SIZE 8 75 75
+FONTBOUNDINGBOX 6 8 0 -1
+STARTPROPERTIES 1
+FAMILY_NAME "Test"
+ENDPROPERTIES
+CHARS 3
+STARTCHAR space
+ENCODING 32
+SWIDTH 500 0
+DWIDTH 6 0
+BBX 0 0 0 0
+BITMAP
+ENDCHAR
+STARTCHAR A
+ENCODING 65
+SWIDTH 500 0
+DWIDTH 6 0
+BBX 4 5 0 0
+BITMAP
+80
+80
+F0
+80
+80
+ENDCHAR
+STARTCHAR i
+ENCODING 105
+SWIDTH 500 0
+DWIDTH 6 0
+BBX 1 6 0 -1
+BITMAP
+80
+00
+80
+80
+80
+80
+ENDCHAR
+ENDFONT
+"""
+
+fn fonts_test_canvas(w: u32, h: u32) -> image.Image {
+    blank_image(w, h, Rgba { r: 255, g: 255, b: 255, a: 255 })
+}
+
+fn fonts_test_font() -> BdfFont fails { Error } {
+    load_bdf(std.bytes.of_str(FONTS_TEST_BDF))?
+}
+
+test "bdf parses metrics and glyphs" {
+    let font = fonts_test_font()?
+    assert font.default_advance == 6
+    assert font.ascent == 7
+    assert font.descent == 1
+    assert font.glyphs.len() == 3
+    assert font.glyphs.get_view(65).is_some()
+    if font.glyphs.get_view(65) is .Some(a) {
+        assert a.width == 4 && a.height == 5
+        assert a.advance == 6
+        assert a.x_offset == 0 && a.y_offset == 0
+    }
+    assert font.glyphs.get_view(105).is_some()
+    if font.glyphs.get_view(105) is .Some(i) {
+        assert i.width == 1 && i.height == 6
+        assert i.y_offset == -1
+    }
+}
+
+test "bdf renders glyph bitmap at baseline" {
+    let font = fonts_test_font()?
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let out = draw_bdf_text(fonts_test_canvas(16, 16), font, "A", 0, 8, 1, black)
+    assert px(out, 0, 3).r == 0
+    assert px(out, 1, 3).r == 255
+    assert px(out, 0, 5).r == 0
+    assert px(out, 3, 5).r == 0
+    assert px(out, 4, 5).r == 255
+    assert px(out, 0, 7).r == 0
+}
+
+test "bdf handles spacing newlines and descenders" {
+    let font = fonts_test_font()?
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let pair = draw_bdf_text(fonts_test_canvas(16, 16), font, "Ai", 0, 8, 1, black)
+    assert px(pair, 0, 3).r == 0
+    assert px(pair, 6, 3).r == 0
+    assert px(pair, 6, 4).r == 255
+    assert px(pair, 6, 5).r == 0
+    assert px(pair, 6, 8).r == 0
+    assert px(pair, 6, 9).r == 255
+    assert px(pair, 5, 5).r == 255
+    let multi = draw_bdf_text(fonts_test_canvas(16, 24), font, "A\ni", 0, 8, 1, black)
+    assert px(multi, 0, 5).r == 0
+    assert px(multi, 0, 11).r == 0
+    assert px(multi, 0, 12).r == 255
+    assert px(multi, 0, 13).r == 0
+    assert px(multi, 0, 16).r == 0
+    assert px(multi, 0, 17).r == 255
+}
+
+test "bdf scales by integer blocks" {
+    let font = fonts_test_font()?
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let out = draw_bdf_text(fonts_test_canvas(16, 16), font, "A", 1, 10, 2, black)
+    assert px(out, 1, 0).r == 0 && px(out, 2, 0).r == 0
+    assert px(out, 3, 0).r == 255
+    assert px(out, 1, 4).r == 0
+    assert px(out, 8, 5).r == 0
+    assert px(out, 9, 5).r == 255
+}
+
+test "bdf clips to image bounds" {
+    let font = fonts_test_font()?
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let left = draw_bdf_text(fonts_test_canvas(8, 8), font, "A", -2, 8, 1, black)
+    assert px(left, 0, 5).r == 0
+    assert px(left, 0, 3).r == 255
+    let off = draw_bdf_text(fonts_test_canvas(8, 8), font, "A", 30, 8, 1, black)
+    assert px(off, 0, 0).r == 255
+    assert px(off, 7, 7).r == 255
+}
+
+test "bdf measure matches advances and line height" {
+    let font = fonts_test_font()?
+    assert measure_bdf_text(font, "A") == (6, 8)
+    assert measure_bdf_text(font, "Ai") == (12, 8)
+    assert measure_bdf_text(font, "A\ni") == (6, 16)
+    assert measure_bdf_text(font, "Z") == (6, 8)
+    assert measure_bdf_text(font, "") == (0, 0)
+}
+
+test "bdf blends translucent fill" {
+    let font = fonts_test_font()?
+    let half = Rgba { r: 0, g: 0, b: 0, a: 128 }
+    let out = draw_bdf_text(fonts_test_canvas(8, 8), font, "A", 0, 8, 1, half)
+    let c = px(out, 0, 5)
+    assert c.r >= 126 && c.r <= 129
+    assert c.r == c.g && c.g == c.b
+    assert c.a == 255
+}
+
+test "bdf rejects malformed data" {
+    let r1: Result<BdfFont, Error> = try { .Ok(load_bdf(std.bytes.of_str("not a font"))?) } catch { err => .Err(err) }
+    assert r1.is_err()
+    let missing_end: Result<BdfFont, Error> = try {
+        .Ok(load_bdf(std.bytes.of_str("STARTFONT 2.1\nFONTBOUNDINGBOX 6 8 0 -1\nCHARS 1\nSTARTCHAR A\nENCODING 65\nDWIDTH 6 0\nBBX 1 1 0 0\nBITMAP\n80\nENDFONT\n"))?)
+    } catch { err => .Err(err) }
+    assert missing_end.is_err()
+    let bad_hex: Result<BdfFont, Error> = try {
+        .Ok(load_bdf(std.bytes.of_str("STARTFONT 2.1\nFONTBOUNDINGBOX 6 8 0 -1\nCHARS 1\nSTARTCHAR A\nENCODING 65\nDWIDTH 6 0\nBBX 1 1 0 0\nBITMAP\nZZ\nENDCHAR\nENDFONT\n"))?)
+    } catch { err => .Err(err) }
+    assert bad_hex.is_err()
+}

@@ -1,0 +1,803 @@
+namespace app
+
+@derive(Eq, Show, Copy)
+pub enum Format { Png, Jpeg, Gif, Webp, Bmp, Bmp2, Bmp3, Qoi, Ppm, Pgm, Pbm, Pam, Svg, Tga, Tiff, Sun, Pcx, Farbfeld, Ico, Viff, Psd, Miff, Sgi, Xwd, Heic, Jxl, Raw, Video, Dds, Fits, Exr, Pict, Hdr, Cin, Palm, Sixel, Dpx, Cur, Mat, Xcf, Cut, Xv, Picon, Rgf, Jp2, Mtv, Uil, Pwp, Vicar, Pfm, Wbmp, Pgx, Rle, Tim, Jng, Pdf, Eps, Rgb, Rgba, Bgr, Bgra, Gray, Graya, Rgbo, Yuv, Txt, Xpm, Xbm, Sct, Pix, Rla, Pdb, Dcm, Dcx, Unknown }
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Png => "PNG",
+        .Jpeg => "JPEG",
+        .Gif => "GIF",
+        .Webp => "WEBP",
+        .Bmp => "BMP",
+        .Bmp2 => "BMP2",
+        .Bmp3 => "BMP3",
+        .Qoi => "QOI",
+        .Ppm => "PPM",
+        .Pgm => "PGM",
+        .Pbm => "PBM",
+        .Pam => "PAM",
+        .Svg => "SVG",
+        .Tga => "TGA",
+        .Tiff => "TIFF",
+        .Sun => "SUN",
+        .Pcx => "PCX",
+        .Farbfeld => "FARBFELD",
+        .Ico => "ICO",
+        .Viff => "VIFF",
+        .Psd => "PSD",
+        .Miff => "MIFF",
+        .Sgi => "SGI",
+        .Xwd => "XWD",
+        .Heic => "HEIC",
+        .Jxl => "JXL",
+        .Raw => "RAW",
+        .Video => "VIDEO",
+        .Dds => "DDS",
+        .Fits => "FITS",
+        .Exr => "EXR",
+        .Pict => "PICT",
+        .Hdr => "HDR",
+        .Cin => "CIN",
+        .Palm => "PALM",
+        .Sixel => "SIXEL",
+        .Dpx => "DPX",
+        .Cur => "CUR",
+        .Mat => "MAT",
+        .Xcf => "XCF",
+        .Cut => "CUT",
+        .Xv => "XV",
+        .Picon => "PICON",
+        .Rgf => "RGF",
+        .Jp2 => "JP2",
+        .Mtv => "MTV",
+        .Uil => "UIL",
+        .Pwp => "PWP",
+        .Vicar => "VICAR",
+        .Pfm => "PFM",
+        .Wbmp => "WBMP",
+        .Pgx => "PGX",
+        .Rle => "RLE",
+        .Tim => "TIM",
+        .Jng => "JNG",
+        .Pdf => "PDF",
+        .Eps => "EPS",
+        .Rgb => "RGB",
+        .Rgba => "RGBA",
+        .Bgr => "BGR",
+        .Bgra => "BGRA",
+        .Gray => "GRAY",
+        .Graya => "GRAYA",
+        .Rgbo => "RGBO",
+        .Yuv => "YUV",
+        .Txt => "TXT",
+        .Xpm => "XPM",
+        .Xbm => "XBM",
+        .Sct => "SCT",
+        .Pix => "PIX",
+        .Rla => "RLA",
+        .Pdb => "PDB",
+        .Dcm => "DCM",
+        .Dcx => "DCX",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Png => "png",
+        .Jpeg => "jpg",
+        .Gif => "gif",
+        .Webp => "webp",
+        .Bmp => "bmp",
+        .Bmp2 => "bmp2",
+        .Bmp3 => "bmp3",
+        .Qoi => "qoi",
+        .Ppm => "ppm",
+        .Pgm => "pgm",
+        .Pbm => "pbm",
+        .Pam => "pam",
+        .Svg => "svg",
+        .Tga => "tga",
+        .Tiff => "tiff",
+        .Sun => "sun",
+        .Pcx => "pcx",
+        .Farbfeld => "ff",
+        .Ico => "ico",
+        .Viff => "viff",
+        .Psd => "psd",
+        .Miff => "miff",
+        .Sgi => "sgi",
+        .Xwd => "xwd",
+        .Heic => "heic",
+        .Jxl => "jxl",
+        .Raw => "dng",
+        .Video => "mp4",
+        .Dds => "dds",
+        .Fits => "fits",
+        .Exr => "exr",
+        .Pict => "pict",
+        .Hdr => "hdr",
+        .Cin => "cin",
+        .Palm => "palm",
+        .Sixel => "sixel",
+        .Dpx => "dpx",
+        .Cur => "cur",
+        .Mat => "mat",
+        .Xcf => "xcf",
+        .Cut => "cut",
+        .Xv => "xv",
+        .Picon => "picon",
+        .Rgf => "rgf",
+        .Jp2 => "jp2",
+        .Mtv => "mtv",
+        .Uil => "uil",
+        .Pwp => "pwp",
+        .Vicar => "vicar",
+        .Pfm => "pfm",
+        .Wbmp => "wbmp",
+        .Pgx => "pgx",
+        .Rle => "rle",
+        .Tim => "tim",
+        .Jng => "jng",
+        .Pdf => "pdf",
+        .Eps => "eps",
+        .Rgb => "rgb",
+        .Rgba => "rgba",
+        .Bgr => "bgr",
+        .Bgra => "bgra",
+        .Gray => "gray",
+        .Graya => "graya",
+        .Rgbo => "rgbo",
+        .Yuv => "yuv",
+        .Txt => "txt",
+        .Xpm => "xpm",
+        .Xbm => "xbm",
+        .Sct => "sct",
+        .Pix => "pix",
+        .Rla => "rla",
+        .Pdb => "pdb",
+        .Dcm => "dcm",
+        .Dcx => "dcx",
+        .Unknown => "bin",
+    }
+}
+
+pub fn format_from_name(name: str) -> Format {
+    let lower = std.text.ascii_lower_str(name.trim())
+    match lower {
+        "png" | "png8" | "png24" | "png32" => .Png,
+        "jpg" | "jpeg" | "jpe" => .Jpeg,
+        "gif" => .Gif,
+        "webp" => .Webp,
+        "bmp" => .Bmp,
+        "bmp2" => .Bmp2,
+        "bmp3" => .Bmp3,
+        "qoi" => .Qoi,
+        "ppm" | "pnm" => .Ppm,
+        "pgm" => .Pgm,
+        "pbm" => .Pbm,
+        "pam" => .Pam,
+        "svg" => .Svg,
+        "tga" | "targa" => .Tga,
+        "tif" | "tiff" => .Tiff,
+        "sun" | "ras" => .Sun,
+        "pcx" => .Pcx,
+        "ff" | "farbfeld" => .Farbfeld,
+        "ico" => .Ico,
+        "viff" | "vff" => .Viff,
+        "psd" => .Psd,
+        "miff" => .Miff,
+        "sgi" => .Sgi,
+        "xwd" => .Xwd,
+        "heic" | "heif" | "avif" => .Heic,
+        "jxl" => .Jxl,
+        "dng" | "cr2" | "nef" | "arw" | "raw" => .Raw,
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => .Video,
+        "dds" => .Dds,
+        "fits" | "fts" | "fit" => .Fits,
+        "exr" => .Exr,
+        "pict" | "pct" | "pic" => .Pict,
+        "hdr" => .Hdr,
+        "cin" => .Cin,
+        "palm" => .Palm,
+        "sixel" | "s6" => .Sixel,
+        "dpx" => .Dpx,
+        "cur" => .Cur,
+        "mat" => .Mat,
+        "xcf" => .Xcf,
+        "cut" => .Cut,
+        "xv" => .Xv,
+        "picon" => .Picon,
+        "rgf" => .Rgf,
+        "jp2" | "j2k" | "j2c" => .Jp2,
+        "mtv" => .Mtv,
+        "uil" => .Uil,
+        "pwp" | "sfw" => .Pwp,
+        "vicar" => .Vicar,
+        "pfm" => .Pfm,
+        "wbmp" => .Wbmp,
+        "pgx" => .Pgx,
+        "rle" => .Rle,
+        "tim" => .Tim,
+        "jng" => .Jng,
+        "pdf" => .Pdf,
+        "eps" | "ps" => .Eps,
+        "rgb" => .Rgb,
+        "rgba" => .Rgba,
+        "bgr" => .Bgr,
+        "bgra" => .Bgra,
+        "gray" | "grey" => .Gray,
+        "graya" | "greya" => .Graya,
+        "rgbo" => .Rgbo,
+        "yuv" => .Yuv,
+        "txt" => .Txt,
+        "xpm" => .Xpm,
+        "xbm" => .Xbm,
+        "sct" => .Sct,
+        "pix" => .Pix,
+        "rla" => .Rla,
+        "pdb" => .Pdb,
+        "dcm" | "dicom" => .Dcm,
+        "dcx" => .Dcx,
+        _ => .Unknown,
+    }
+}
+
+pub fn split_format_prefix(text: str) -> (Format, str) {
+    let bytes = std.bytes.of_str(text)
+    let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+    if colon < bytes.len() {
+        let prefix = text[0..colon].clone()
+        let lower = std.text.ascii_lower_str(prefix)
+        let fmt = format_from_name(lower)
+        if fmt != .Unknown || lower == "xc" || lower == "canvas" || lower == "gradient" || lower == "radial-gradient" {
+            return (fmt, text[colon + 1..].clone())
+        }
+    }
+    (.Unknown, text.clone())
+}
+
+pub fn path_wants_avif(path: str) -> bool {
+    let bytes = std.bytes.of_str(path)
+    let dot: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' { dot = 0 }
+        else if bytes[i] == '.' { dot = i }
+        i += 1
+    }
+    if dot == 0 { return false }
+    std.text.ascii_lower_str(path[dot + 1..].clone()) == "avif"
+}
+
+pub fn format_from_path(path: str) -> Format {
+    let bytes = std.bytes.of_str(path)
+    let last_dot: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '/' || c == '\\' { last_dot = 0 }
+        else if c == '.' { last_dot = i }
+        i += 1
+    }
+    if last_dot == 0 { return .Unknown }
+    format_from_name(path[last_dot + 1..])
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read(path) catch { _ => fail .Io }
+}
+
+pub fn write_file(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write(path, bytes) catch { _ => fail .Io }
+}
+
+pub fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if path == "-" { return read_stdin()? }
+    let (_, rest) = split_format_prefix(path)
+    if rest == "-" { return read_stdin()? }
+    read_file(rest)?
+}
+
+pub fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { Error } {
+    let data = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { _ => fail .Io }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+pub fn write_stdout(bytes: Vec<u8>) -> () needs { std.sys.Stdio } fails { Error } {
+    std.sys.Stdio.write_out(bytes) catch { _ => fail .Io }
+}
+
+pub fn decode_svg(bytes: Vec<u8>, req_w: u32, req_h: u32) -> image.Image fails { Error } {
+    let surface = svg.render(bytes, req_w.to_u64(), req_h.to_u64()) catch { _ => fail .Malformed }
+    let out_w = surface.width
+    let out_h = surface.height
+    if out_w == 0 || out_h == 0 { fail .Malformed }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: move surface.pixels }
+}
+
+fn tiff_has_dng_tag(bytes: [u8]) -> bool {
+    if bytes.len() < 8 { return false }
+    let little = bytes[0] == 'I' && bytes[1] == 'I'
+    let big = bytes[0] == 'M' && bytes[1] == 'M'
+    if !little && !big { return false }
+    let off: u64 = if little {
+        bytes[4].to_u64() | (bytes[5].to_u64() << 8) | (bytes[6].to_u64() << 16) | (bytes[7].to_u64() << 24)
+    } else {
+        (bytes[4].to_u64() << 24) | (bytes[5].to_u64() << 16) | (bytes[6].to_u64() << 8) | bytes[7].to_u64()
+    }
+    if off + 2 > bytes.len() { return false }
+    let count: u64 = if little {
+        bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8)
+    } else {
+        (bytes[off].to_u64() << 8) | bytes[off + 1].to_u64()
+    }
+    let i: u64 = 0
+    while i < count {
+        if off + 2 + i * 12 + 12 > bytes.len() { return false }
+        let base = off + 2 + i * 12
+        let tag: u64 = if little {
+            bytes[base].to_u64() | (bytes[base + 1].to_u64() << 8)
+        } else {
+            (bytes[base].to_u64() << 8) | bytes[base + 1].to_u64()
+        }
+        if tag == 50706 { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn decode_image(bytes: Vec<u8>, req_w: u32, req_h: u32) -> image.Image needs { LibHeif, RawLib, VideoFfi, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if bytes.len() == 0 { fail .Malformed }
+    let prefix_len = std.num.min(bytes.len(), 1024)
+    let prefix_text = std.text.from_utf8_lossy(bytes[0..prefix_len])
+    let lower = std.text.ascii_lower_str(prefix_text)
+    let lower_bytes = std.bytes.of_str(lower)
+    if std.bytes.find(lower_bytes, 0, lower_bytes.len(), "<svg") < lower_bytes.len()
+        || std.bytes.find(lower_bytes, 0, lower_bytes.len(), "<?xml") < lower_bytes.len()
+    {
+        return decode_svg(bytes, req_w, req_h)?
+    }
+    if bytes.len() >= 12 && bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p' {
+        let brand = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[8..12]))
+        if brand == "avif" || brand == "avis" || brand == "heic" || brand == "heix" || brand == "hevc" || brand == "hevx" || brand == "mif1" || brand == "msf1" {
+            return decode_heif(bytes)?
+        }
+        if brand == "crx " {
+            return decode_camera_raw(bytes)?
+        }
+        if brand == "isom" || brand == "iso2" || brand == "mp41" || brand == "mp42" || brand == "avc1" || brand == "qt  " || brand == "m4v " {
+            return decode_video(bytes)?
+        }
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A {
+        return decode_jxl(bytes)?
+    }
+    if bytes.len() >= 12 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 12 && bytes[4] == 0x4A && bytes[5] == 0x58 && bytes[6] == 0x4C && bytes[7] == 0x20 && bytes[8] == 0x0D && bytes[9] == 0x0A && bytes[10] == 0x87 && bytes[11] == 0x0A {
+        return decode_jxl(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3 {
+        return decode_video(bytes)?
+    }
+    if bytes.len() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' && bytes[8] == 'A' && bytes[9] == 'V' && bytes[10] == 'I' && bytes[11] == ' ' {
+        return decode_video(bytes)?
+    }
+    if bytes.len() >= 10 && bytes[0] == 'I' && bytes[1] == 'I' && bytes[2] == 42 && bytes[3] == 0 && bytes[8] == 'C' && bytes[9] == 'R' {
+        return decode_camera_raw(bytes)?
+    }
+    if bytes.len() >= 8 && bytes[0] == 'I' && (bytes[1] == 'I' || bytes[1] == 'M') && (bytes[2] == 42 || bytes[3] == 42) && tiff_has_dng_tag(bytes) {
+        return decode_camera_raw(bytes)?
+    }
+    if bytes.len() >= 8 && bytes[0] == 'I' && (bytes[1] == 'I' || bytes[1] == 'M') && (bytes[2] == 42 || bytes[3] == 42) {
+        return decode_tiff(bytes)?
+    }
+    if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '4' || bytes[1] == '5' || bytes[1] == '7') {
+        return decode_pnm(bytes)?
+    }
+    if bytes.len() >= 8 && bytes[0] == '/' && bytes[1] == '*' {
+        return decode_xpm(bytes)?
+    }
+    if bytes.len() >= 8 && bytes[0] == '#' && bytes[1] == 'd' && bytes[2] == 'e' && bytes[3] == 'f' && bytes[4] == 'i' && bytes[5] == 'n' && bytes[6] == 'e' {
+        return decode_xbm(bytes)?
+    }
+    if bytes.len() >= 8 && bytes[0] == '#' && bytes[1] == ' ' && bytes[2] == 'I' && bytes[3] == 'm' && bytes[4] == 'a' && bytes[5] == 'g' && bytes[6] == 'e' {
+        return decode_txt(bytes)?
+    }
+    if bytes.len() >= 5 && bytes[0] == '%' && bytes[1] == 'P' && bytes[2] == 'D' && bytes[3] == 'F' {
+        return decode_pdf(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == '%' && bytes[1] == '!' && bytes[2] == 'P' && bytes[3] == 'S' {
+        return decode_ps(bytes)?
+    }
+    if bytes.len() >= 16 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 && bytes[12] == 'J' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R' {
+        return decode_jng(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x52 && bytes[1] == 0xCC {
+        return decode_rle(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x10 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 {
+        return decode_tim(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 'P' && (bytes[1] == 'F' || bytes[1] == 'f') && bytes[2] == 10 {
+        return decode_pfm(bytes)?
+    }
+    if bytes.len() >= 3 && bytes[0] == 'P' && bytes[1] == 'G' && bytes[2] == ' ' {
+        return decode_pgx(bytes)?
+    }
+    if is_jp2(bytes) {
+        return decode_jp2(bytes)?
+    }
+    if bytes.len() >= 8 && bytes[0] == 'L' && bytes[1] == 'B' && bytes[2] == 'L' && bytes[3] == 'S' && bytes[4] == 'I' && bytes[5] == 'Z' && bytes[6] == 'E' && bytes[7] == '=' {
+        return decode_vicar(bytes)?
+    }
+    if bytes.len() >= 6 && bytes[0] == 'S' && bytes[1] == 'F' && bytes[2] == 'W' && bytes[3] == '9' {
+        return decode_pwp(bytes)?
+    }
+    if bytes.len() >= 6 && bytes[0] == 'P' && bytes[1] == '7' && bytes[2] == ' ' && bytes[3] == '3' && bytes[4] == '3' && bytes[5] == '2' {
+        return decode_xv(bytes)?
+    }
+    if bytes.len() >= 10 && bytes[0] == 'g' && bytes[1] == 'i' && bytes[2] == 'm' && bytes[3] == 'p' && bytes[4] == ' ' && bytes[5] == 'x' && bytes[6] == 'c' && bytes[7] == 'f' {
+        return decode_xcf(bytes)?
+    }
+    if bytes.len() >= 19 && bytes[0] == 'M' && bytes[1] == 'A' && bytes[2] == 'T' && bytes[3] == 'L' && bytes[4] == 'A' && bytes[5] == 'B' {
+        return decode_mat(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 'S' && bytes[1] == 'D' && bytes[2] == 'P' && bytes[3] == 'X' {
+        return decode_dpx(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x80 && bytes[1] == 0x2A && bytes[2] == 0x5F && bytes[3] == 0xD7 {
+        return decode_cin(bytes)?
+    }
+    if bytes.len() >= 2 && bytes[0] == 0x1B && bytes[1] == 0x50 {
+        return decode_sixel(bytes)?
+    }
+    if bytes.len() >= 2 && bytes[0] == '#' && bytes[1] == '?' {
+        let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 16)])
+        let hl = std.text.ascii_lower_str(head)
+        if hl.starts_with("#?radiance") || hl.starts_with("#?rgbe") {
+            return decode_hdr(bytes)?
+        }
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x76 && bytes[1] == 0x2F && bytes[2] == 0x31 && bytes[3] == 0x01 {
+        return decode_exr(bytes)?
+    }
+    if bytes.len() >= 526 && bytes[522] == 0 && bytes[523] == 0x11 && bytes[524] == 0x02 && bytes[525] == 0xFF {
+        return decode_pict(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 'D' && bytes[1] == 'D' && bytes[2] == 'S' && bytes[3] == ' ' {
+        return decode_dds(bytes)?
+    }
+    if bytes.len() >= 6 && bytes[0] == 'S' && bytes[1] == 'I' && bytes[2] == 'M' && bytes[3] == 'P' && bytes[4] == 'L' && bytes[5] == 'E' {
+        return decode_fits(bytes)?
+    }
+    if bytes.len() >= 2 && bytes[0] == 0x01 && bytes[1] == 0xDA {
+        return decode_sgi(bytes)?
+    }
+    if bytes.len() >= 8 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 100 && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 7 {
+        return decode_xwd(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == '8' && bytes[1] == 'B' && bytes[2] == 'P' && bytes[3] == 'S' {
+        return decode_psd(bytes)?
+    }
+    if bytes.len() >= 16 {
+        let head = std.text.from_utf8_lossy(bytes[0..16])
+        if head.starts_with("id=ImageMagick") { return decode_miff(bytes)? }
+    }
+    if bytes.len() >= 16 && bytes[0] == 'f' && bytes[1] == 'a' && bytes[2] == 'r' && bytes[3] == 'b' && bytes[4] == 'f' && bytes[5] == 'e' && bytes[6] == 'l' && bytes[7] == 'd' {
+        return decode_farbfeld(bytes)?
+    }
+    if bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0 {
+        return decode_ico(bytes)?
+    }
+    if bytes.len() >= 1024 && bytes[0] == 0xAB && bytes[1] == 1 {
+        return decode_viff(bytes)?
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x59 && bytes[1] == 0xa6 && bytes[2] == 0x6a && bytes[3] == 0x95 {
+        return decode_sun(bytes)?
+    }
+    if bytes.len() >= 128 && bytes[0] == 0x0A && bytes[2] == 1 {
+        return decode_pcx(bytes)?
+    }
+    if bytes.len() >= 18 {
+        let tga_type = bytes[2]
+        let tga_bpp = bytes[16]
+        let tga_ok = (bytes[1] == 1 && tga_type == 1 && tga_bpp == 8 && (bytes[7] == 24 || bytes[7] == 32))
+            || (bytes[1] == 0 && (tga_type == 2 || tga_type == 3 || tga_type == 10 || tga_type == 11)
+                && (tga_bpp == 8 || tga_bpp == 24 || tga_bpp == 32))
+        if tga_ok { return decode_tga(bytes)? }
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xB1 && bytes[1] == 0x68 && bytes[2] == 0xDE && bytes[3] == 0x3A {
+        let pages = decode_dcx_pages(bytes)?
+        for page in move pages { return page }
+        fail .Malformed
+    }
+    if bytes.len() >= 68 && bytes[60] == 'v' && bytes[61] == 'I' && bytes[62] == 'M' && bytes[63] == 'G'
+        && bytes[64] == 'V' && bytes[65] == 'i' && bytes[66] == 'e' && bytes[67] == 'w'
+    {
+        return decode_pdb(bytes)?
+    }
+    if bytes.len() >= 132 && bytes[128] == 'D' && bytes[129] == 'I' && bytes[130] == 'C' && bytes[131] == 'M' {
+        return decode_dcm(bytes)?
+    }
+    if bytes.len() >= 82 && bytes[80] == 'C' && bytes[81] == 'T' {
+        return decode_sct(bytes)?
+    }
+    image.decode(bytes, image.Caps.default()) catch {
+        image.Error.Malformed => fail .Malformed,
+        image.Error.Unsupported => fail .UnsupportedFormat,
+        image.Error.PixelLimit { .. } => fail .PixelLimit,
+    }
+}
+
+pub fn decode_frames(bytes: Vec<u8>, hinted: Format, w: u32, h: u32) -> Vec<image.Image> needs { LibHeif, RawLib, VideoFfi, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let is_dcx = hinted == .Dcx || (bytes.len() >= 4 && bytes[0] == 0xB1 && bytes[1] == 0x68 && bytes[2] == 0xDE && bytes[3] == 0x3A);
+    if is_dcx {
+        let pages = decode_dcx_pages(bytes)?
+        if pages.len() > 0 { return pages }
+    }
+    let is_gif = hinted == .Gif || (bytes.len() >= 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F');
+    if is_gif {
+        let frames = decode_gif(bytes)?
+        let out: Vec<image.Image> = Vec.with_capacity(frames.len())
+        for f in move frames { out.push(f.image) }
+        if out.len() == 0 { fail .Malformed }
+        return out
+    }
+    let is_tiff = hinted == .Tiff || (bytes.len() >= 4 && bytes[0] == 'I' && (bytes[1] == 'I' || bytes[1] == 'M') && (bytes[2] == 42 || bytes[3] == 42));
+    if is_tiff {
+        let pages = decode_tiff_pages(bytes)?
+        if pages.len() > 0 { return pages }
+    }
+    let is_ico = hinted == .Ico || (bytes.len() >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0);
+    if is_ico {
+        let frames = decode_ico_frames(bytes)?
+        if frames.len() > 0 { return frames }
+    }
+    let is_psd = hinted == .Psd || (bytes.len() >= 4 && bytes[0] == '8' && bytes[1] == 'B' && bytes[2] == 'P' && bytes[3] == 'S');
+    if is_psd {
+        let pages = decode_psd_pages(bytes)?
+        if pages.len() > 0 { return pages }
+    }
+    let is_webp = hinted == .Webp || (bytes.len() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P');
+    if is_webp && is_animated_webp(bytes) {
+        let anim = decode_webp_animation(bytes)?
+        let out: Vec<image.Image> = Vec.with_capacity(anim.frames.len())
+        for f in move anim.frames { out.push(f.image) }
+        if out.len() == 0 { fail .Malformed }
+        return out
+    }
+    let img = decode_image(bytes, w, h)?
+    let out: Vec<image.Image> = Vec.with_capacity(1)
+    out.push(img)
+    out
+}
+
+pub fn decode_raw(bytes: Vec<u8>, fmt: Format, w: u32, h: u32) -> image.Image fails { Error } {
+    if w == 0 || h == 0 { fail .BadGeometry }
+    let channels: u64 = match fmt {
+        .Rgb | .Bgr => 3,
+        .Rgba | .Bgra | .Rgbo => 4,
+        .Gray => 1,
+        .Graya => 2,
+        _ => fail .UnsupportedFormat,
+    }
+    let pixels_count = w.to_u64() * h.to_u64()
+    if bytes.len() != pixels_count * channels { fail .Malformed }
+    let out: Vec<u8> = Vec.filled(pixels_count * 4, 0)
+    let dst = out.slice_mut(0, out.len())
+    let i: u64 = 0
+    while i < pixels_count {
+        let at = i * channels
+        let base = i * 4
+        let c: Rgba = if fmt == .Gray {
+            Rgba { r: bytes[at], g: bytes[at], b: bytes[at], a: 255 }
+        } else if fmt == .Graya {
+            Rgba { r: bytes[at], g: bytes[at], b: bytes[at], a: bytes[at + 1] }
+        } else if fmt == .Rgb {
+            Rgba { r: bytes[at], g: bytes[at + 1], b: bytes[at + 2], a: 255 }
+        } else if fmt == .Bgr {
+            Rgba { r: bytes[at + 2], g: bytes[at + 1], b: bytes[at], a: 255 }
+        } else if fmt == .Rgba {
+            Rgba { r: bytes[at], g: bytes[at + 1], b: bytes[at + 2], a: bytes[at + 3] }
+        } else if fmt == .Bgra {
+            Rgba { r: bytes[at + 2], g: bytes[at + 1], b: bytes[at], a: bytes[at + 3] }
+        } else {
+            Rgba { r: bytes[at], g: bytes[at + 1], b: bytes[at + 2], a: 255 - bytes[at + 3] }
+        }
+        dst[base] = c.r
+        dst[base + 1] = c.g
+        dst[base + 2] = c.b
+        dst[base + 3] = c.a
+        i += 1
+    }
+    image.Image { w: w, h: h, pixels: move out }
+}
+
+fn encode_raw(img: view image.Image, fmt: Format) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let channels: u64 = match fmt {
+        .Rgb | .Bgr => 3,
+        .Rgba | .Bgra | .Rgbo => 4,
+        .Gray => 1,
+        .Graya => 2,
+        _ => fail .UnsupportedFormat,
+    }
+    let pixels_count = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u8> = Vec.filled(pixels_count * channels, 0)
+    let dst = out.slice_mut(0, out.len())
+    let i: u64 = 0
+    while i < pixels_count {
+        let src = i * 4
+        let at = i * channels
+        let c = Rgba { r: img.pixels[src], g: img.pixels[src + 1], b: img.pixels[src + 2], a: img.pixels[src + 3] }
+        if fmt == .Rgb {
+            dst[at] = c.r
+            dst[at + 1] = c.g
+            dst[at + 2] = c.b
+        } else if fmt == .Bgr {
+            dst[at] = c.b
+            dst[at + 1] = c.g
+            dst[at + 2] = c.r
+        } else if fmt == .Rgba {
+            dst[at] = c.r
+            dst[at + 1] = c.g
+            dst[at + 2] = c.b
+            dst[at + 3] = c.a
+        } else if fmt == .Bgra {
+            dst[at] = c.b
+            dst[at + 1] = c.g
+            dst[at + 2] = c.r
+            dst[at + 3] = c.a
+        } else if fmt == .Rgbo {
+            dst[at] = c.r
+            dst[at + 1] = c.g
+            dst[at + 2] = c.b
+            dst[at + 3] = 255 - c.a
+        } else if fmt == .Gray {
+            dst[at] = clamp_channel(luma(c, true))
+        } else {
+            dst[at] = clamp_channel(luma(c, true))
+            dst[at + 1] = c.a
+        }
+        i += 1
+    }
+    out
+}
+
+fn gif_match_imagemagick(encoded: Vec<u8>) -> Vec<u8> fails { Error } {
+    if encoded.len() < 13 { fail .Malformed }
+    let packed = encoded[10]
+    let gct_entries = 1u64 << ((packed & 7).to_u64() + 1)
+    let gct_end = 13 + gct_entries * 3
+    if gct_end > encoded.len() { fail .Malformed }
+    let already_gce = gct_end + 1 < encoded.len() && encoded[gct_end] == 0x21 && encoded[gct_end + 1] == 0xF9
+    let extra: u64 = if already_gce { 0 } else { 8 }
+    let out: Vec<u8> = Vec.filled(encoded.len() + extra, 0)
+    let dst = out.slice_mut(0, out.len())
+    let i: u64 = 0
+    while i < gct_end {
+        dst[i] = encoded[i]
+        i += 1
+    }
+    dst[10] = (packed & 0x8F) | 0x70
+    let mut_at = gct_end
+    if !already_gce {
+        let gce = [0x21u8, 0xF9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]
+        for j in 0..8 { dst[mut_at + j] = gce[j] }
+        mut_at += 8
+    }
+    let rest = gct_end
+    while rest < encoded.len() {
+        dst[mut_at] = encoded[rest]
+        mut_at += 1
+        rest += 1
+    }
+    out
+}
+
+pub fn output_stem(path: str) -> str {
+    if path == "-" { return "image" }
+    let bytes = std.bytes.of_str(path)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' { start = i + 1 }
+        i += 1
+    }
+    let end = bytes.len()
+    let dot: u64 = 0
+    let have_dot = false
+    let j = start
+    while j < end {
+        if bytes[j] == '.' {
+            dot = j
+            have_dot = true
+        }
+        j += 1
+    }
+    if have_dot && dot > start { end = dot }
+    path[start..end].clone()
+}
+
+pub fn encode_image(img: view image.Image, fmt: Format, quality: u32) -> Vec<u8> needs { std.tasks.Tasks, LibHeif, std.Unsafe, std.sys.Fs } fails { Error } {
+    encode_image_named(img, fmt, quality, "image")?
+}
+
+pub fn encode_image_depth(img: view image.Image, fmt: Format, quality: u32, depth: u32) -> Vec<u8> needs { std.tasks.Tasks, LibHeif, std.Unsafe, std.sys.Fs } fails { Error } {
+    encode_image_named_depth(img, fmt, quality, "image", depth)?
+}
+
+pub fn encode_image_named(img: view image.Image, fmt: Format, quality: u32, name: str) -> Vec<u8> needs { std.tasks.Tasks, LibHeif, std.Unsafe, std.sys.Fs } fails { Error } {
+    encode_image_named_depth(img, fmt, quality, name, 8)?
+}
+
+pub fn encode_image_named_depth(img: view image.Image, fmt: Format, quality: u32, name: str, depth: u32) -> Vec<u8> needs { std.tasks.Tasks, LibHeif, std.Unsafe, std.sys.Fs } fails { Error } {
+    validate_image(img)?
+    let q = if quality == 0 { 92 } else { std.num.clamp(quality, 1, 100) }
+    match fmt {
+        .Png => image.png_encode(img) catch { _ => fail .Malformed },
+        .Jpeg => image.jpeg_encode_420(img, q) catch { _ => fail .Malformed },
+        .Gif => {
+            let encoded = image.gif_encode(img) catch { _ => image.gif_encode(apply_colors(img, 256)) catch { _ => fail .Unsupported } }
+            gif_match_imagemagick(encoded)?
+        },
+        .Webp => image.webp_encode(img) catch { _ => fail .Malformed },
+        .Bmp => encode_bmp_v5(img)?,
+        .Bmp2 => encode_bmp_v2(img)?,
+        .Bmp3 => encode_bmp_v3(img)?,
+        .Qoi => {
+            let encoded = image.qoi_encode(img) catch { _ => fail .Malformed }
+            if encoded.len() > 13 && !image_has_alpha(img) {
+                encoded[12] = 3
+            }
+            encoded
+        },
+        .Ppm => encode_ppm_depth(img, depth)?,
+        .Pgm => encode_pgm_depth(img, depth)?,
+        .Pbm => encode_pbm(img)?,
+        .Pam => encode_pam_depth(img, depth)?,
+        .Tga => encode_tga(img)?,
+        .Tiff => if depth == 16 { encode_tiff_with_compression_depth(img, TIFF_COMPRESSION_NONE, 16)? } else { encode_tiff(img)? },
+        .Sun => encode_sun(img)?,
+        .Pcx => encode_pcx(img)?,
+        .Dcx => {
+            let imgs: Vec<image.Image> = Vec.with_capacity(1)
+            imgs.push(image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() })
+            encode_dcx(imgs)?
+        },
+        .Farbfeld => encode_farbfeld(img)?,
+        .Ico => encode_ico(img)?,
+        .Viff => encode_viff(img)?,
+        .Psd => encode_psd(img)?,
+        .Miff => encode_miff(img)?,
+        .Jxl => encode_jxl(img, q)?,
+        .Heic => encode_heif(img, q, path_wants_avif(name))?,
+        .Sgi => encode_sgi(img)?,
+        .Xwd => encode_xwd(img)?,
+        .Dds => encode_dds(img)?,
+        .Fits => encode_fits(img)?,
+        .Exr => encode_exr(img)?,
+        .Pict => encode_pict(img)?,
+        .Hdr => encode_hdr(img)?,
+        .Cin => encode_cin(img)?,
+        .Palm => encode_palm(img)?,
+        .Sixel => encode_sixel(img)?,
+        .Dpx => encode_dpx(img)?,
+        .Cur => encode_cur(img)?,
+        .Mat => encode_mat(img)?,
+        .Xcf => encode_xcf(img)?,
+        .Cut => encode_cut(img)?,
+        .Xv => encode_xv(img)?,
+        .Picon => encode_picon(img)?,
+        .Rgf => encode_rgf(img)?,
+        .Pdf => encode_pdf(img)?,
+        .Eps => encode_ps(img)?,
+        .Rgb | .Rgba | .Bgr | .Bgra | .Gray | .Graya | .Rgbo => encode_raw(img, fmt)?,
+        .Yuv => encode_yuv(img)?,
+        .Txt => encode_txt(img)?,
+        .Xpm => encode_xpm(img, name)?,
+        .Xbm => encode_xbm(img, name)?,
+        _ => fail .UnsupportedFormat,
+    }
+}

@@ -1,0 +1,202 @@
+namespace app
+
+test "png round trip through memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(3, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+        let bytes = encode_image(img, .Png, 0)?
+        let decoded = decode_image(bytes, 0, 0)?
+        assert decoded.w == 3 && decoded.h == 2
+        let c = px(decoded, 2, 1)
+        assert c.r == 10 && c.g == 20 && c.b == 30 && c.a == 255
+    }
+}
+
+test "format detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        assert format_from_path("foo.PNG") == .Png
+        assert format_from_path("photo.jpeg") == .Jpeg
+        assert format_from_path("scan.pgm") == .Pgm
+        assert format_from_path("art.pcx") == .Pcx
+        assert format_from_path("frame.sun") == .Sun
+        assert format_from_path("art.ff") == .Farbfeld
+        assert format_from_path("icon.ico") == .Ico
+        assert format_from_path("frame.viff") == .Viff
+        assert format_from_path("layer.psd") == .Psd
+        assert format_from_path("frame.yuv") == .Yuv
+        let (fmt, rest) = split_format_prefix("png:-")
+        assert fmt == .Png && rest == "-"
+    }
+}
+
+test "qoi bytes match ImageMagick reference" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(1, 1, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        let got = encode_image(img, .Qoi, 0)?
+        let want: [u8; 23] = [
+            0x71, 0x6f, 0x69, 0x66,
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x01,
+            0x03, 0x00,
+            0x5a,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ]
+        assert got.len() == want.len()
+        for i in 0..want.len() { assert got[i] == want[i] }
+    }
+}
+
+test "ppm bytes match ImageMagick reference" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(2, 1, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        let got = encode_image(img, .Ppm, 0)?
+        let want: [u8; 17] = [
+            0x50, 0x36, 0x0a, 0x32, 0x20, 0x31, 0x0a, 0x32, 0x35, 0x35, 0x0a,
+            0xff, 0x00, 0x00, 0xff, 0x00, 0x00,
+        ]
+        assert got.len() == want.len()
+        for i in 0..want.len() { assert got[i] == want[i] }
+    }
+}
+
+test "pnm formats round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(4, 2, Rgba { r: 90, g: 80, b: 70, a: 255 })
+        let pgm = encode_image(img, .Pgm, 0)?
+        let pgm_out = decode_image(pgm, 0, 0)?
+        assert pgm_out.w == 4 && pgm_out.h == 2
+        assert px(pgm_out, 3, 1).r == px(pgm_out, 3, 1).g
+        let pam = encode_image(img, .Pam, 0)?
+        let pam_out = decode_image(pam, 0, 0)?
+        assert px(pam_out, 0, 0).r == 90 && px(pam_out, 0, 0).a == 255
+        let pbm = encode_image(img, .Pbm, 0)?
+        let pbm_out = decode_image(pbm, 0, 0)?
+        assert pbm_out.w == 4 && pbm_out.h == 2
+    }
+}
+
+test "text coders round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(4, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        let txt = encode_image(img, .Txt, 0)?
+        let txt_out = decode_image(txt, 0, 0)?
+        assert txt_out.w == 4 && txt_out.h == 3
+        assert px(txt_out, 2, 1).r == 255 && px(txt_out, 2, 1).g == 0
+        let xbm = encode_image_named(img, .Xbm, 0, "solid")?
+        let xbm_out = decode_image(xbm, 0, 0)?
+        assert xbm_out.w == 4 && xbm_out.h == 3
+        assert px(xbm_out, 0, 0).r == 0
+        let xpm = encode_image_named(img, .Xpm, 0, "solid")?
+        let xpm_out = decode_image(xpm, 0, 0)?
+        assert xpm_out.w == 4 && xpm_out.h == 3
+        assert px(xpm_out, 3, 2).r == 255
+    }
+}
+
+test "sun and pcx round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(4, 3, Rgba { r: 200, g: 10, b: 30, a: 255 })
+        let sun = encode_image(img, .Sun, 0)?
+        let sun_out = decode_image(sun, 0, 0)?
+        assert sun_out.w == 4 && sun_out.h == 3
+        assert px(sun_out, 2, 1).r == 200 && px(sun_out, 2, 1).a == 255
+        let pcx = encode_image(img, .Pcx, 0)?
+        let pcx_out = decode_image(pcx, 0, 0)?
+        assert pcx_out.w == 4 && pcx_out.h == 3
+        assert px(pcx_out, 1, 2).b == 30
+    }
+}
+
+test "palette tga and tiff round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(4, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        let tga = encode_image(img, .Tga, 0)?
+        let tga_out = decode_image(tga, 0, 0)?
+        assert px(tga_out, 3, 2).r == 255 && px(tga_out, 3, 2).a == 255
+        let tif = encode_image(img, .Tiff, 0)?
+        let tif_out = decode_image(tif, 0, 0)?
+        assert px(tif_out, 3, 2).r == 255 && px(tif_out, 3, 2).a == 255
+    }
+}
+
+test "farbfeld, ico, and viff round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(4, 3, Rgba { r: 12, g: 34, b: 56, a: 128 })
+        let ff = encode_image(img, .Farbfeld, 0)?
+        let ff_out = decode_image(ff, 0, 0)?
+        assert ff_out.w == 4 && ff_out.h == 3
+        assert px(ff_out, 3, 2).r == 12 && px(ff_out, 3, 2).a == 128
+        let ico = encode_image(img, .Ico, 0)?
+        let ico_out = decode_image(ico, 0, 0)?
+        assert px(ico_out, 1, 1).g == 34 && px(ico_out, 1, 1).a == 128
+        let viff = encode_image(img, .Viff, 0)?
+        let viff_out = decode_image(viff, 0, 0)?
+        assert px(viff_out, 2, 1).b == 56 && px(viff_out, 2, 1).a == 128
+    }
+}
+
+test "psd and yuv round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(4, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        let psd = encode_image(img, .Psd, 0)?
+        let psd_out = decode_image(psd, 0, 0)?
+        assert psd_out.w == 4 && psd_out.h == 3
+        assert px(psd_out, 3, 2).r == 255 && px(psd_out, 3, 2).g == 0
+        let yuv = encode_image(img, .Yuv, 0)?
+        let yuv_out = decode_yuv(yuv, 4, 3)?
+        assert yuv_out.w == 4 && yuv_out.h == 3
+        assert px(yuv_out, 1, 1).r > 240 && px(yuv_out, 1, 1).g < 20
+    }
+}
+
+test "gif round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(8, 8, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        let gif = encode_image(img, .Gif, 0)?
+        let out = decode_image(gif, 0, 0)?
+        assert out.w == 8 && out.h == 8
+        assert px(out, 7, 7).r == 255 && px(out, 7, 7).g == 0
+    }
+}
+
+test "raw channel variants round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 200 })
+        let bgr = encode_image(img, .Bgr, 0)?
+        assert bgr[0] == 30 && bgr[1] == 20 && bgr[2] == 10
+        let bgra = encode_image(img, .Bgra, 0)?
+        assert bgra[3] == 200
+        let graya = encode_image(img, .Graya, 0)?
+        assert graya.len() == 4 && graya[1] == 200
+        let rgbo = encode_image(img, .Rgbo, 0)?
+        assert rgbo[3] == 55
+        let decoded = decode_raw(bgra, .Bgra, 2, 1)?
+        assert px(decoded, 1, 0).a == 200
+    }
+}
+
+test "raw rgb encode and decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(2, 1, Rgba { r: 1, g: 2, b: 3, a: 255 })
+        let rgb = encode_image(img, .Rgb, 0)?
+        assert rgb.len() == 6
+        assert rgb[0] == 1 && rgb[1] == 2 && rgb[2] == 3
+        let decoded = decode_raw(rgb, .Rgb, 2, 1)?
+        assert px(decoded, 1, 0).b == 3 && px(decoded, 1, 0).a == 255
+        let rgba = encode_image(img, .Rgba, 0)?
+        assert rgba.len() == 8
+    }
+}
+
+test "tga and tiff round trips" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = blank_image(4, 3, Rgba { r: 12, g: 34, b: 56, a: 128 })
+        let tga = encode_image(img, .Tga, 0)?
+        let tga_out = decode_image(tga, 0, 0)?
+        assert tga_out.w == 4 && tga_out.h == 3
+        assert px(tga_out, 3, 2).a == 128
+        let tif = encode_image(img, .Tiff, 0)?
+        let tif_out = decode_image(tif, 0, 0)?
+        assert tif_out.w == 4 && tif_out.h == 3
+        assert px(tif_out, 1, 1).b == 56
+    }
+}

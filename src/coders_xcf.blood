@@ -1,0 +1,427 @@
+namespace app
+
+// GIMP XCF (.xcf): decodes the first usable layer (or flattened single-layer
+// image) of an 8-bit RGB/GRAY/INDEXED document, and writes a minimal
+// single-layer RGBA XCF. Tiles are 64x64, uncompressed or GIMP RLE.
+
+const XCF_TILE: u64 = 64
+const XCF_PROP_END: u32 = 0
+const XCF_PROP_COLORMAP: u32 = 1
+const XCF_PROP_COMPRESSION: u32 = 17
+const XCF_COMPRESS_NONE: u64 = 0
+const XCF_COMPRESS_RLE: u64 = 1
+
+fn xcf_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+fn xcf_ptr(bytes: [u8], at: u64, wide: bool) -> u64 {
+    if wide {
+        let hi = xcf_u32(bytes, at).to_u64()
+        let lo = xcf_u32(bytes, at + 4).to_u64()
+        (hi << 32) | lo
+    } else {
+        xcf_u32(bytes, at).to_u64()
+    }
+}
+
+fn xcf_version(bytes: [u8]) -> u32 {
+    if bytes[9] != 'v' { return 0 }
+    let major = (bytes[10] - 48).to_u32()
+    let minor = (bytes[11] - 48).to_u32()
+    let patch = (bytes[12] - 48).to_u32()
+    major * 100 + minor * 10 + patch
+}
+
+fn xcf_is_magic(bytes: [u8]) -> bool {
+    bytes[0] == 'g' && bytes[1] == 'i' && bytes[2] == 'm' && bytes[3] == 'p'
+        && bytes[4] == ' ' && bytes[5] == 'x' && bytes[6] == 'c' && bytes[7] == 'f'
+        && bytes[8] == ' '
+}
+
+// Decodes one RLE plane of `count` bytes into `plane`; returns the position
+// after the plane, or 0 on malformed input.
+fn xcf_rle_plane(bytes: [u8], at_in: u64, count: u64, mut plane: [u8]) -> u64 {
+    let at = at_in
+    let filled: u64 = 0
+    while filled < count {
+        if at >= bytes.len() { return 0 }
+        let control = bytes[at]
+        at += 1
+        if control < 128 {
+            let run: u64 = control.to_u64() + 1
+            if control == 127 {
+                if at + 2 > bytes.len() { return 0 }
+                let hi = bytes[at].to_u64() << 8
+                run = hi | bytes[at + 1].to_u64()
+                at += 2
+            }
+            if at >= bytes.len() { return 0 }
+            let value = bytes[at]
+            at += 1
+            let j: u64 = 0
+            while j < run && filled < count {
+                plane[filled] = value
+                filled += 1
+                j += 1
+            }
+        } else {
+            let run: u64 = 256 - control.to_u64()
+            if control == 128 {
+                if at + 2 > bytes.len() { return 0 }
+                let hi = bytes[at].to_u64() << 8
+                run = hi | bytes[at + 1].to_u64()
+                at += 2
+            }
+            if at + run > bytes.len() { return 0 }
+            let j: u64 = 0
+            while j < run && filled < count {
+                plane[filled] = bytes[at + j]
+                filled += 1
+                j += 1
+            }
+            at += run
+        }
+    }
+    at
+}
+
+// Returns the tile as planar channel data: channel c occupies
+// [c*count, (c+1)*count).
+fn xcf_decode_tile(bytes: [u8], tile_off: u64, tw: u64, th: u64, bpp: u64, compression: u64) -> Vec<u8> fails { Error } {
+    let count = tw * th
+    let size = count * bpp
+    let buf: Vec<u8> = Vec.filled(size, 0)
+    let dst = buf.slice_mut(0, size)
+    if compression == XCF_COMPRESS_NONE {
+        if tile_off > bytes.len() || tile_off + size > bytes.len() { fail .Malformed }
+        let i: u64 = 0
+        while i < count {
+            let c: u64 = 0
+            while c < bpp {
+                dst[c * count + i] = bytes[tile_off + i * bpp + c]
+                c += 1
+            }
+            i += 1
+        }
+        return buf
+    }
+    let plane: Vec<u8> = Vec.filled(count, 0)
+    let pdst = plane.slice_mut(0, count)
+    let at = tile_off
+    let c: u64 = 0
+    while c < bpp {
+        let next = xcf_rle_plane(bytes, at, count, mut pdst)
+        if next == 0 { fail .Malformed }
+        at = next
+        let i: u64 = 0
+        while i < count {
+            dst[c * count + i] = pdst[i]
+            i += 1
+        }
+        c += 1
+    }
+    buf
+}
+
+fn xcf_decode_layer(bytes: [u8], off: u64, wide: bool, base_type: u32, compression: u64, colormap: [u8], colors: u64) -> image.Image fails { Error } {
+    let ptr_size: u64 = if wide { 8 } else { 4 }
+    if off == 0 || off > bytes.len() || off + 12 > bytes.len() { fail .Malformed }
+    let lw = xcf_u32(bytes, off)
+    let lh = xcf_u32(bytes, off + 4)
+    if lw == 0 || lh == 0 { fail .Malformed }
+    let at = off + 12
+    if at + 4 > bytes.len() { fail .Malformed }
+    let name_len = xcf_u32(bytes, at).to_u64()
+    at += 4
+    if at + name_len > bytes.len() { fail .Malformed }
+    at += name_len
+    let more_props = true
+    while more_props {
+        if at + 8 > bytes.len() { fail .Malformed }
+        let prop_type = xcf_u32(bytes, at)
+        let prop_size = xcf_u32(bytes, at + 4).to_u64()
+        at += 8
+        if prop_type == XCF_PROP_END {
+            more_props = false
+        } else {
+            if at + prop_size > bytes.len() { fail .Malformed }
+            at += prop_size
+        }
+    }
+    if at + ptr_size + ptr_size > bytes.len() { fail .Malformed }
+    let hierarchy_off = xcf_ptr(bytes, at, wide)
+    if hierarchy_off == 0 || hierarchy_off > bytes.len() || hierarchy_off + 12 > bytes.len() { fail .Malformed }
+
+    let hw = xcf_u32(bytes, hierarchy_off)
+    let hh = xcf_u32(bytes, hierarchy_off + 4)
+    let bpp = xcf_u32(bytes, hierarchy_off + 8).to_u64()
+    if hw == 0 || hh == 0 { fail .Malformed }
+    if base_type == 0 {
+        if bpp < 3 || bpp > 4 { fail .Malformed }
+    } else {
+        if bpp < 1 || bpp > 2 { fail .Malformed }
+    }
+
+    let hat = hierarchy_off + 12
+    let level_off: u64 = 0
+    let more_levels = true
+    while more_levels {
+        if hat + ptr_size > bytes.len() { fail .Malformed }
+        let lo = xcf_ptr(bytes, hat, wide)
+        hat += ptr_size
+        if lo == 0 {
+            more_levels = false
+        } else if level_off == 0 {
+            level_off = lo
+        }
+    }
+    if level_off == 0 || level_off > bytes.len() || level_off + 8 > bytes.len() { fail .Malformed }
+
+    let vw = xcf_u32(bytes, level_off)
+    let vh = xcf_u32(bytes, level_off + 4)
+    if vw == 0 || vh == 0 { fail .Malformed }
+
+    let tiles: Vec<u64> = Vec.with_capacity(8)
+    let tat = level_off + 8
+    let more_tiles = true
+    while more_tiles {
+        if tat + ptr_size > bytes.len() { fail .Malformed }
+        let to = xcf_ptr(bytes, tat, wide)
+        tat += ptr_size
+        if to == 0 {
+            more_tiles = false
+        } else {
+            tiles.push(to)
+        }
+    }
+    let vw64 = vw.to_u64()
+    let vh64 = vh.to_u64()
+    let ntx = (vw64 + XCF_TILE - 1) / XCF_TILE
+    let nty = (vh64 + XCF_TILE - 1) / XCF_TILE
+    if tiles.len() < ntx * nty { fail .Malformed }
+
+    let total = vw64 * vh64
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let ty: u64 = 0
+    while ty < nty {
+        let tx: u64 = 0
+        while tx < ntx {
+            let tile_off = tiles[ty * ntx + tx]
+            let rem_w = vw64 - tx * XCF_TILE
+            let rem_h = vh64 - ty * XCF_TILE
+            let tw = if rem_w < XCF_TILE { rem_w } else { XCF_TILE }
+            let th = if rem_h < XCF_TILE { rem_h } else { XCF_TILE }
+            let tile = xcf_decode_tile(bytes, tile_off, tw, th, bpp, compression)?
+            let count = tw * th
+            let i: u64 = 0
+            while i < count {
+                let px_x = tx * XCF_TILE + i % tw
+                let px_y = ty * XCF_TILE + i / tw
+                let pos = (px_y * vw64 + px_x) * 4
+                if base_type == 0 {
+                    dst[pos] = tile[i]
+                    dst[pos + 1] = tile[count + i]
+                    dst[pos + 2] = tile[2 * count + i]
+                    dst[pos + 3] = if bpp >= 4 { tile[3 * count + i] } else { 255 }
+                } else if base_type == 1 {
+                    let v = tile[i]
+                    dst[pos] = v
+                    dst[pos + 1] = v
+                    dst[pos + 2] = v
+                    dst[pos + 3] = if bpp >= 2 { tile[count + i] } else { 255 }
+                } else {
+                    let index = tile[i].to_u64()
+                    if index >= colors || index * 3 + 2 >= colormap.len() { fail .Malformed }
+                    dst[pos] = colormap[index * 3]
+                    dst[pos + 1] = colormap[index * 3 + 1]
+                    dst[pos + 2] = colormap[index * 3 + 2]
+                    dst[pos + 3] = if bpp >= 2 { tile[count + i] } else { 255 }
+                }
+                i += 1
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+    image.Image { w: vw, h: vh, pixels: move pixels }
+}
+
+pub fn decode_xcf(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 26 { fail .Malformed }
+    if !xcf_is_magic(bytes) { fail .UnsupportedFormat }
+    if bytes[13] != 0 { fail .Malformed }
+    let version = xcf_version(bytes)
+    let base_type = xcf_u32(bytes, 22)
+    if base_type > 2 { fail .Unsupported }
+    let at: u64 = 26
+    if version >= 4 {
+        if bytes.len() < 30 { fail .Malformed }
+        let precision = xcf_u32(bytes, 26)
+        at = 30
+        if precision != 0 && precision != 100 && precision != 150 && precision != 200 {
+            fail .Unsupported
+        }
+    }
+    let wide = version >= 11
+    let ptr_size: u64 = if wide { 8 } else { 4 }
+
+    let compression: u64 = XCF_COMPRESS_NONE
+    let colormap: Vec<u8> = Vec.with_capacity(768)
+    let colors: u64 = 0
+    let more_props = true
+    while more_props {
+        if at + 8 > bytes.len() { fail .Malformed }
+        let prop_type = xcf_u32(bytes, at)
+        let prop_size = xcf_u32(bytes, at + 4).to_u64()
+        at += 8
+        if prop_type == XCF_PROP_END {
+            more_props = false
+        } else if prop_type == XCF_PROP_COMPRESSION {
+            if prop_size >= 1 && at < bytes.len() {
+                compression = bytes[at].to_u64()
+            }
+            if at + prop_size > bytes.len() { fail .Malformed }
+            at += prop_size
+        } else if prop_type == XCF_PROP_COLORMAP {
+            if at + 4 > bytes.len() { fail .Malformed }
+            let n = xcf_u32(bytes, at).to_u64()
+            at += 4
+            if n > 256 || at + n * 3 > bytes.len() { fail .Malformed }
+            let i: u64 = 0
+            while i < n * 3 {
+                colormap.push(bytes[at + i])
+                i += 1
+            }
+            at += n * 3
+            colors = n
+        } else {
+            if at + prop_size > bytes.len() { fail .Malformed }
+            at += prop_size
+        }
+    }
+    if compression != XCF_COMPRESS_NONE && compression != XCF_COMPRESS_RLE { fail .Unsupported }
+
+    let layers: Vec<u64> = Vec.with_capacity(4)
+    let more_layers = true
+    while more_layers {
+        if at + ptr_size > bytes.len() { fail .Malformed }
+        let off = xcf_ptr(bytes, at, wide)
+        at += ptr_size
+        if off == 0 {
+            more_layers = false
+        } else {
+            layers.push(off)
+        }
+    }
+    if layers.len() == 0 { fail .Malformed }
+
+    let i: u64 = 0
+    while i < layers.len() {
+        let outcome: Result<image.Image, Error> = try {
+            .Ok(xcf_decode_layer(bytes, layers[i], wide, base_type, compression, colormap, colors)?)
+        } catch { err => .Err(err) }
+        if outcome is .Ok(img) { return img }
+        i += 1
+    }
+    fail .Malformed
+}
+
+pub fn encode_xcf(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let ntx = (w + XCF_TILE - 1) / XCF_TILE
+    let nty = (h + XCF_TILE - 1) / XCF_TILE
+    let ntiles = ntx * nty
+    let out = std.bytes.Bytes.with_capacity(1024 + w * h * 4)
+    out.push_str("gimp xcf v004")
+    out.push_byte(0)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_u32_be(0)
+    out.push_u32_be(150)
+    out.push_u32_be(XCF_PROP_COMPRESSION)
+    out.push_u32_be(1)
+    out.push_byte(0)
+    out.push_u32_be(XCF_PROP_END)
+    out.push_u32_be(0)
+    let layer_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let layer_off = out.len().to_u32()
+    out.put_u32_be(layer_ptr_pos, layer_off)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_u32_be(0)
+    out.push_u32_be(6)
+    out.push_str("Layer")
+    out.push_byte(0)
+    out.push_u32_be(6)
+    out.push_u32_be(4)
+    out.push_u32_be(255)
+    out.push_u32_be(8)
+    out.push_u32_be(4)
+    out.push_u32_be(1)
+    out.push_u32_be(15)
+    out.push_u32_be(8)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(7)
+    out.push_u32_be(4)
+    out.push_u32_be(0)
+    out.push_u32_be(XCF_PROP_END)
+    out.push_u32_be(0)
+    let hierarchy_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let hierarchy_off = out.len().to_u32()
+    out.put_u32_be(hierarchy_ptr_pos, hierarchy_off)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_u32_be(4)
+    let level_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let level_off = out.len().to_u32()
+    out.put_u32_be(level_ptr_pos, level_off)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    let tile_table_pos = out.len()
+    let t: u64 = 0
+    while t < ntiles + 1 {
+        out.push_u32_be(0)
+        t += 1
+    }
+    let ty: u64 = 0
+    while ty < nty {
+        let tx: u64 = 0
+        while tx < ntx {
+            let tile_index = ty * ntx + tx
+            out.put_u32_be(tile_table_pos + tile_index * 4, out.len().to_u32())
+            let rem_w = w - tx * XCF_TILE
+            let rem_h = h - ty * XCF_TILE
+            let tw = if rem_w < XCF_TILE { rem_w } else { XCF_TILE }
+            let th = if rem_h < XCF_TILE { rem_h } else { XCF_TILE }
+            let y: u64 = 0
+            while y < th {
+                let x: u64 = 0
+                while x < tw {
+                    let base = ((ty * XCF_TILE + y) * w + (tx * XCF_TILE + x)) * 4
+                    out.push_byte(img.pixels[base])
+                    out.push_byte(img.pixels[base + 1])
+                    out.push_byte(img.pixels[base + 2])
+                    out.push_byte(img.pixels[base + 3])
+                    x += 1
+                }
+                y += 1
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+    out.into_vec()
+}

@@ -1,0 +1,183 @@
+namespace app
+
+// JNG (JPEG Network Graphics) decoder, following the JNG 1.0 container: the
+// usual PNG signature followed by a JHDR header chunk, a JPEG datastream
+// split across JDAT chunks, an optional alpha channel carried either as
+// zlib-compressed PNG-style scanlines (IDAT) or as a second JPEG stream
+// (JDAA), and a terminating IEND chunk.
+
+fn jng_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn jng_chunk_is(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[at] == a && bytes[at + 1] == b && bytes[at + 2] == c && bytes[at + 3] == d
+}
+
+fn jng_paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = std.num.max(p - a, a - p)
+    let pb = std.num.max(p - b, b - p)
+    let pc = std.num.max(p - c, c - p)
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+fn jng_unfilter(mut raw: [u8], row_bytes: u64, height: u64, bpp: u64) fails { Error } {
+    let stride = row_bytes + 1
+    let y: u64 = 0
+    while y < height {
+        let row = y * stride
+        let kind = raw[row]
+        if kind > 4 { fail .Malformed }
+        let data = row + 1
+        let i: u64 = 0
+        while i < row_bytes {
+            let cur = raw[data + i].to_i32()
+            let left: i32 = if i >= bpp { raw[data + i - bpp].to_i32() } else { 0 }
+            let up: i32 = if y > 0 { raw[row - stride + 1 + i].to_i32() } else { 0 }
+            let upleft: i32 = if y > 0 && i >= bpp { raw[row - stride + 1 + i - bpp].to_i32() } else { 0 }
+            let pred: i32 = if kind == 0 { 0 }
+                else if kind == 1 { left }
+                else if kind == 2 { up }
+                else if kind == 3 { (left + up) / 2 }
+                else { jng_paeth(left, up, upleft) }
+            raw[data + i] = ((cur + pred) & 255).to_u8()
+            i += 1
+        }
+        y += 1
+    }
+}
+
+fn jng_decode_alpha_idat(packed: [u8], w: u64, h: u64, depth: u64) -> Vec<u8> fails { Error } {
+    if depth != 8 && depth != 16 { fail .UnsupportedFormat }
+    let bps = depth / 8
+    let total = w * h
+    if total > 67_108_864 { fail .Malformed }
+    let opts = std.compress.deflate.Options.default()
+    let raw = std.compress.deflate.inflate_zlib(packed, opts) catch { _ => fail .Malformed }
+    let row_bytes = w * bps
+    let expected = (row_bytes + 1) * h
+    if raw.len() < expected { fail .Malformed }
+    jng_unfilter(mut raw.slice_mut(0, raw.len()), row_bytes, h, bps)?
+    let alpha: Vec<u8> = Vec.filled(total, 255)
+    let dst = alpha.slice_mut(0, total)
+    let stride = row_bytes + 1
+    let y: u64 = 0
+    while y < h {
+        let row = y * stride + 1
+        let x: u64 = 0
+        while x < w {
+            dst[y * w + x] = if bps == 1 { raw[row + x] } else { raw[row + x * 2] }
+            x += 1
+        }
+        y += 1
+    }
+    alpha
+}
+
+fn jng_decode_alpha_jpeg(packed: [u8], w: u64, h: u64) -> Vec<u8> fails { Error } {
+    let decoded = image.decode(packed, image.Caps.default()) catch {
+        image.Error.Malformed => fail .Malformed,
+        image.Error.Unsupported => fail .UnsupportedFormat,
+        image.Error.PixelLimit { .. } => fail .PixelLimit,
+    }
+    if decoded.w.to_u64() != w || decoded.h.to_u64() != h { fail .Malformed }
+    let total = w * h
+    let alpha: Vec<u8> = Vec.filled(total, 255)
+    let dst = alpha.slice_mut(0, total)
+    let i: u64 = 0
+    while i < total {
+        dst[i] = decoded.pixels[i * 4]
+        i += 1
+    }
+    alpha
+}
+
+pub fn decode_jng(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 8 + 12 { fail .Malformed }
+    if bytes[0] != 0x89 || bytes[1] != 0x50 || bytes[2] != 0x4E || bytes[3] != 0x47
+        || bytes[4] != 0x0D || bytes[5] != 0x0A || bytes[6] != 0x1A || bytes[7] != 0x0A {
+        fail .Malformed
+    }
+    let at: u64 = 8
+    let have_jhdr = false
+    let jw: u64 = 0
+    let jh: u64 = 0
+    let alpha_depth: u32 = 0
+    let alpha_comp: u32 = 0
+    let jdat = std.bytes.Bytes.with_capacity(bytes.len())
+    let idat = std.bytes.Bytes.with_capacity(bytes.len() / 4)
+    let jdaa = std.bytes.Bytes.with_capacity(bytes.len() / 4)
+    let done = false
+    while at + 12 <= bytes.len() && !done {
+        let len = jng_u32_be(bytes, at).to_u64()
+        if len > bytes.len() - at - 12 { fail .Malformed }
+        let data_at = at + 8
+        if jng_chunk_is(bytes, at + 4, 74, 72, 68, 82) {
+            if len != 16 { fail .Malformed }
+            if have_jhdr { fail .Malformed }
+            jw = jng_u32_be(bytes, data_at).to_u64()
+            jh = jng_u32_be(bytes, data_at + 4).to_u64()
+            let color_type = bytes[data_at + 8].to_u32()
+            let sample_depth = bytes[data_at + 9].to_u32()
+            let color_comp = bytes[data_at + 10].to_u32()
+            let interlace = bytes[data_at + 11].to_u32()
+            alpha_depth = bytes[data_at + 12].to_u32()
+            alpha_comp = bytes[data_at + 13].to_u32()
+            let alpha_filter = bytes[data_at + 14].to_u32()
+            let alpha_interlace = bytes[data_at + 15].to_u32()
+            if color_type != 8 && color_type != 10 { fail .UnsupportedFormat }
+            if sample_depth != 8 && sample_depth != 12 && sample_depth != 16 && sample_depth != 20 { fail .UnsupportedFormat }
+            if color_comp != 8 { fail .UnsupportedFormat }
+            if interlace != 0 { fail .UnsupportedFormat }
+            if alpha_comp != 0 && alpha_comp != 8 { fail .UnsupportedFormat }
+            if alpha_filter != 0 || alpha_interlace != 0 { fail .UnsupportedFormat }
+            have_jhdr = true
+        } else if jng_chunk_is(bytes, at + 4, 74, 68, 65, 84) {
+            jdat.push_bytes(bytes[data_at..data_at + len])
+        } else if jng_chunk_is(bytes, at + 4, 73, 68, 65, 84) {
+            idat.push_bytes(bytes[data_at..data_at + len])
+        } else if jng_chunk_is(bytes, at + 4, 74, 68, 65, 65) {
+            jdaa.push_bytes(bytes[data_at..data_at + len])
+        } else if jng_chunk_is(bytes, at + 4, 73, 69, 78, 68) {
+            done = true
+        }
+        at += 12 + len
+    }
+    if !have_jhdr { fail .Malformed }
+    if jw == 0 || jh == 0 { fail .Malformed }
+    if jw * jh > 67_108_864 { fail .Malformed }
+    if jdat.len() == 0 { fail .Malformed }
+    let color = image.decode(jdat.into_vec(), image.Caps.default()) catch {
+        image.Error.Malformed => fail .Malformed,
+        image.Error.Unsupported => fail .UnsupportedFormat,
+        image.Error.PixelLimit { .. } => fail .PixelLimit,
+    }
+    if color.w.to_u64() != jw || color.h.to_u64() != jh { fail .Malformed }
+    if alpha_depth == 0 { return color }
+    let alpha: Vec<u8> = if alpha_comp == 8 {
+        if jdaa.len() == 0 { fail .Malformed }
+        jng_decode_alpha_jpeg(jdaa.into_vec(), jw, jh)?
+    } else {
+        if idat.len() == 0 { fail .Malformed }
+        jng_decode_alpha_idat(idat.into_vec(), jw, jh, alpha_depth.to_u64())?
+    }
+    let total = jw * jh
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let i: u64 = 0
+    while i < total {
+        let base = i * 4
+        dst[base] = color.pixels[base]
+        dst[base + 1] = color.pixels[base + 1]
+        dst[base + 2] = color.pixels[base + 2]
+        dst[base + 3] = alpha[i]
+        i += 1
+    }
+    image.Image { w: jw.to_u32(), h: jh.to_u32(), pixels: move pixels }
+}

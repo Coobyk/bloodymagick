@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# PDF and EPS decoder coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.ppm" >/dev/null 2>&1
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.pdf" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker.pdf" "$TMP/from-pdf.ppm" >/dev/null 2>&1
+tap_run "PDF decodes its own writer output" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/from-pdf.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.eps" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker.eps" "$TMP/from-eps.ppm" >/dev/null 2>&1
+tap_run "EPS decodes its own writer output" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/from-eps.ppm"
+
+tap_eq "PDF identify reports dimensions" "64x64" \
+  "$(identify -format '%wx%h' "$TMP/checker.pdf" 2>/dev/null)"
+tap_eq "EPS identify reports dimensions" "64x64" \
+  "$(identify -format '%wx%h' "$TMP/checker.eps" 2>/dev/null)"
+
+tap_finish

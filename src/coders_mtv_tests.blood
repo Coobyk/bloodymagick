@@ -1,0 +1,55 @@
+namespace app
+
+test "mtv encode writes dimensions header and rgb rows" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let encoded = encode_mtv(img)?
+    assert encoded.len() == 16
+    let header = std.text.from_utf8_lossy(encoded[0..4])
+    assert header == "2 2\n"
+    assert encoded[4] == 255 && encoded[5] == 0 && encoded[6] == 0
+    assert encoded[7] == 0 && encoded[8] == 255 && encoded[9] == 0
+    assert encoded[10] == 0 && encoded[11] == 0 && encoded[12] == 255
+    assert encoded[13] == 10 && encoded[14] == 20 && encoded[15] == 30
+    let decoded = decode_mtv(encoded)?
+    assert decoded.w == 2 && decoded.h == 2
+    let a = px(decoded, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 0 && b.g == 255 && b.b == 0 && b.a == 255
+    let c = px(decoded, 0, 1)
+    assert c.r == 0 && c.g == 0 && c.b == 255 && c.a == 255
+    let d = px(decoded, 1, 1)
+    assert d.r == 10 && d.g == 20 && d.b == 30 && d.a == 255
+}
+
+test "mtv decodes p6 style header with maxval line" {
+    let file = std.bytes.Bytes.with_capacity(32)
+    file.push_str("P6\n2 1\n255\n")
+    for b in [1u8, 2, 3, 250, 251, 252] {
+        file.push_byte(b)
+    }
+    let decoded = decode_mtv(file.into_vec())?
+    assert decoded.w == 2 && decoded.h == 1
+    let a = px(decoded, 0, 0)
+    assert a.r == 1 && a.g == 2 && a.b == 3 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 250 && b.g == 251 && b.b == 252 && b.a == 255
+}
+
+test "mtv rejects malformed input" {
+    let short: Vec<u8> = Vec.filled(3, 0)
+    let r: Result<image.Image, Error> = try { .Ok(decode_mtv(short)?) } catch { err => .Err(err) }
+    assert r is .Err(.Malformed)
+    let truncated = std.bytes.Bytes.with_capacity(16)
+    truncated.push_str("3 2\n")
+    for b in [1u8, 2, 3] {
+        truncated.push_byte(b)
+    }
+    let r2: Result<image.Image, Error> = try { .Ok(decode_mtv(truncated.into_vec())?) } catch { err => .Err(err) }
+    assert r2 is .Err(.Malformed)
+}

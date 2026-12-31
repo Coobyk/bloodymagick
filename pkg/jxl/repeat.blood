@@ -1,0 +1,320 @@
+/// Replaces runs of tokens that repeat earlier ones with copies. After libjxl's enc_lz77.cc.
+namespace jxl
+
+/// How far back a copy can start.
+priv const WINDOW: u64 = 1_048_576
+/// Earlier places with the same three values to compare at each token.
+priv const TRIES: u64 = 32
+/// Copies up to this long are also considered at every shorter length, and longer ones at lengths up to
+/// this that are the longest of a symbol.
+priv const SHORT: u64 = 32
+/// Copies above this length are only considered where they start.
+priv const LONG: u64 = 256
+/// How many of the nearest places above and to the left to compare as well.
+priv const NEAR_TRIED: u64 = 8
+/// Bits that hold which of those it is, plus 1.
+priv const NEAR_BITS: u32 = 4
+/// How many tokens ahead what they take is kept for each one. Few copies are longer.
+priv const AHEAD: u64 = 65_536
+/// Tokens between those where what all before them take is kept.
+priv const MARKED: u64 = 4
+
+/// Places near a pixel, as steps left and up. Their distances have codes of their own.
+priv const NEAR: [i8; 240] = [
+    0, 1, 1, 0, 1, 1, -1, 1, 0, 2, 2, 0, 1, 2, -1, 2, 2, 1, -2, 1, 2, 2, -2, 2, 0, 3, 3, 0, 1, 3, -1, 3,
+    3, 1, -3, 1, 2, 3, -2, 3, 3, 2, -3, 2, 0, 4, 4, 0, 1, 4, -1, 4, 4, 1, -4, 1, 3, 3, -3, 3, 2, 4, -2, 4,
+    4, 2, -4, 2, 0, 5, 3, 4, -3, 4, 4, 3, -4, 3, 5, 0, 1, 5, -1, 5, 5, 1, -5, 1, 2, 5, -2, 5, 5, 2, -5, 2,
+    4, 4, -4, 4, 3, 5, -3, 5, 5, 3, -5, 3, 0, 6, 6, 0, 1, 6, -1, 6, 6, 1, -6, 1, 2, 6, -2, 6, 6, 2, -6, 2,
+    4, 5, -4, 5, 5, 4, -5, 4, 3, 6, -3, 6, 6, 3, -6, 3, 0, 7, 7, 0, 1, 7, -1, 7, 5, 5, -5, 5, 7, 1, -7, 1,
+    4, 6, -4, 6, 6, 4, -6, 4, 2, 7, -2, 7, 7, 2, -7, 2, 3, 7, -3, 7, 7, 3, -7, 3, 5, 6, -5, 6, 6, 5, -6, 5,
+    8, 0, 4, 7, -4, 7, 7, 4, -7, 4, 8, 1, 8, 2, 6, 6, -6, 6, 8, 3, 5, 7, -5, 7, 7, 5, -7, 5, 8, 4, 6, 7,
+    -6, 7, 7, 6, -7, 6, 8, 5, 7, 7, -7, 7, 8, 6, 8, 7,
+]
+
+/// A copy that could start at any token up to where it ends: the code of its distance plus 1, or 0 for none, and the
+/// bits that this code takes, and all tokens up to its end without copies.
+@derive(Copy)
+priv struct Run { priv code: u32, priv end: u64, priv price: f64, priv plain: f64 }
+
+/// The tokens with copies in place of whatever is cheaper to copy. `width` is that of the widest
+/// plane, or 0 if they aren't pixels, and distances get the context `contexts`. Stops looking for better
+/// ones when they are sure to take more than `limit` bytes.
+priv fn with_copies(tokens: Vec<u32>, width: u64, contexts: u64, limit: u64) -> Vec<u32> {
+    let copies = find_copies(tokens, width)
+    let prices = first_prices(tokens, contexts)
+    let out: Vec<u32> = []
+    for _ in 0..3 {
+        // Two of these at once would take more memory than anything else.
+        out = []
+        out = cheapest(tokens, copies, width, prices, contexts)
+        // Later rounds save a few percent.
+        if size_of(out, contexts + 1) > limit.to_f64() * 1.1 { break }
+        prices = prices_of(out, contexts)
+    }
+    out
+}
+
+/// How many values back the place number `i` of `NEAR` is. Without a width, distances are in order.
+priv fn near_distance(i: u64, width: u64) -> u64 {
+    if width == 0 { return i + 1 }
+    std.num.max(NEAR[2 * i].to_i64() + NEAR[2 * i + 1].to_i64() * width.to_i64(), 1).to_u64()
+}
+
+/// How far back the copies of a code start.
+priv fn distance_of(code: u64, width: u64) -> u64 {
+    if width == 0 || code < 120 { near_distance(code, width) } else { code - 119 }
+}
+
+/// For every token, the longest copy from one of the nearest places in the low `NEAR_BITS`, and the longest from any
+/// above them. Both are codes of distances plus 1, or 0 for none, as their lengths follow from that. This and
+/// [[cheapest]] take the most memory of all when they keep more for each token.
+priv fn find_copies(tokens: Vec<u32>, width: u64) -> Vec<u32> {
+    let n = tokens.len()
+    let distances: Vec<u64> = []
+    let codes = Vec.filled<u32>(std.num.max(8 * width + 9, 121), 0)
+    for i in 0..120u64 { distances.push(near_distance(i, width)) }
+    for back in 0..120u64 { codes[distances[119 - back]] = 120 - back.to_u32() }
+
+    let copies = Vec.with_capacity<u32>(n)
+    // Where the copy from each near distance ends, and the longest other one.
+    let ends = Vec.filled<u64>(NEAR_TRIED, 0)
+    let far_end: u64 = 0
+    let far_distance: u64 = 0
+    let head = Vec.filled<u32>(65_536, 0)
+    let previous = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        let (best, near) = (0u64, 0u32)
+        for k in 0..NEAR_TRIED {
+            let d = distances[k]
+            if d > i { continue }
+            if ends[k] <= i {
+                let e = i
+                while e < n && same(tokens[e], tokens[e - d]) { e += 1 }
+                ends[k] = e
+            }
+            if ends[k] - i > best {
+                best = ends[k] - i
+                near = k.to_u32() + 1
+            }
+        }
+        if best < MIN_COPY { near = 0 }
+
+        let longest = if far_end > i { far_end - i } else { 0 }
+        if i + MIN_COPY <= n {
+            let h = hash(tokens, i)
+            let at = head[h]
+            head[h] = i.to_u32() + 1
+            previous[i] = at
+            let tries = TRIES
+            // Nothing found inside a long copy would beat it.
+            if longest > 256 || best > 256 { tries = 0 }
+            while at > 0 && tries > 0 {
+                let from = at.to_u64() - 1
+                if i - from > WINDOW { break }
+                if i + longest < n && same(tokens[from + longest], tokens[i + longest]) {
+                    let length: u64 = 0
+                    while i + length < n && same(tokens[from + length], tokens[i + length]) { length += 1 }
+                    if length > longest {
+                        longest = length
+                        far_end = i + length
+                        far_distance = i - from
+                    }
+                }
+                at = previous[from]
+                tries -= 1
+            }
+        }
+        let far: u32 = 0
+        if longest >= MIN_COPY {
+            let near_code = if far_distance < codes.len() { codes[far_distance] } else { 0 }
+            far = if near_code > 0 { near_code } else { far_distance.to_u32() + (if width == 0 { 0 } else { 120 }) }
+        }
+        copies.push(far << NEAR_BITS | near)
+    }
+    copies
+}
+
+/// Whether two tokens hold the same value. Their contexts don't matter.
+@inline(always)
+priv fn same(a: u32, b: u32) -> bool { (a ^ b) & 0xff_ffff == 0 }
+
+@inline(always)
+@overflow(wrap)
+priv fn hash(tokens: [u32], i: u64) -> u64 {
+    let h = (tokens[i] & 0xff_ffff) * 0x9e37_79b1
+    h = (h ^ (h >> 15) ^ (tokens[i + 1] & 0xff_ffff)) * 0x85eb_ca6b
+    h = (h ^ (h >> 13) ^ (tokens[i + 2] & 0xff_ffff)) * 0xc2b2_ae35
+    (h >> 16).to_u64()
+}
+
+/// Bits each symbol takes in each context.
+priv fn prices_of(tokens: Vec<u32>, contexts: u64) -> Vec<f32> {
+    let histograms = Vec.filled<Histogram>(contexts + 1, no_counts())
+    count_tokens(tokens, mut histograms)
+    let out = Vec.with_capacity<f32>((contexts + 1) * ALPHABET)
+    for h in histograms {
+        let whole = std.f64.log2(std.num.max(h.total, 1).to_f64())
+        for c in h.counts {
+            out.push(if c == 0 { 12.0 } else { std.num.min(whole - std.f64.log2(c.to_f64()), 12.0).to_f32() })
+        }
+    }
+    out
+}
+
+/// Prices before any copies are known: guesses for those.
+priv fn first_prices(tokens: Vec<u32>, contexts: u64) -> Vec<f32> {
+    let out = prices_of(tokens, contexts)
+    for c in 0..contexts + 1 {
+        let from = if c == contexts { 0 } else { FIRST_LENGTH.to_u64() }
+        for s in from..ALPHABET { out[c * ALPHABET + s] = 5.0 }
+    }
+    out
+}
+
+@inline(always)
+priv fn price(prices: [f32], context: u64, value: u32) -> f32 {
+    let c = encode_uint(value)
+    prices[context * ALPHABET + c.token.to_u64()] + c.nbits.to_f32()
+}
+
+/// Bits that a token takes by itself.
+@inline(always)
+priv fn price_of(prices: [f32], token: u32) -> f64 { price(prices, (token >> 24).to_u64(), token & 0xff_ffff).to_f64() }
+
+/// The copy with this code plus 1 that starts at `i`. `marks` is as in [[cheapest]].
+priv fn run_from(tokens: [u32], i: u64, code: u32, width: u64, prices: [f32], contexts: u64, marks: [f64]) -> Run {
+    if code == 0 { return Run { code, end: 0, price: 0.0, plain: 0.0 } }
+    let back = distance_of(code.to_u64() - 1, width)
+    let end = i
+    while end < tokens.len() && same(tokens[end], tokens[end - back]) { end += 1 }
+    let plain = marks[end / MARKED]
+    for t in tokens[end / MARKED * MARKED..end] { plain += price_of(prices, t) }
+    Run { code, end, price: price(prices, contexts, code - 1).to_f64(), plain }
+}
+
+/// The way through all tokens that takes the fewest bits. `copies` is what [[find_copies]] returned.
+priv fn cheapest(tokens: [u32], copies: [u32], width: u64, prices: [f32], contexts: u64) -> Vec<u32> {
+    let n = tokens.len()
+    // Bits of all tokens before one in `MARKED` without copies, and of short copies in each context.
+    let marks = Vec.with_capacity<f64>(n / MARKED + 1)
+    let (sum, one) = (0.0f64, 0.0f64)
+    marks.push(sum)
+    for i in 0..n {
+        // Most tokens equal the last one here.
+        if i == 0 || tokens[i] != tokens[i - 1] { one = price_of(prices, tokens[i]) }
+        sum += one
+        if (i + 1) % MARKED == 0 { marks.push(sum) }
+    }
+    let short = Vec.with_capacity<f64>(contexts * SHORT)
+    for c in 0..contexts {
+        for j in 0..SHORT { short.push(price(prices, c, COPY + j.to_u32()).to_f64()) }
+    }
+
+    // What the tokens before each of the next ones take, by the low bits of its number, and before those further on
+    // where a copy ends, of which there are few at a time.
+    let ahead = std.num.min(1u64 << ceil_log2(n + 1), AHEAD)
+    let total = Vec.filled<f64>(ahead, std.f64.MAX)
+    let later = Map.new<u64, f64>()
+    // The last step to each token: 0 for a single one, or twice the length of a copy, plus 1 if it is a far one.
+    let steps = Vec.filled<u32>(n + 1, 0)
+    total[0] = 0.0
+    let none = Run { code: 0, end: 0, price: 0.0, plain: 0.0 }
+    let runs = [none, none]
+    let next: f64 = 0.0
+    for i in 0..n {
+        if i == 0 || tokens[i] != tokens[i - 1] { one = price_of(prices, tokens[i]) }
+        let taken = total[i & (ahead - 1)]
+        total[i & (ahead - 1)] = if later.len() == 0 { std.f64.MAX } else { later.remove(i + ahead) ?? std.f64.MAX }
+        let plain = next
+        next += one
+        let alone = taken + next - plain
+        if alone < total[(i + 1) & (ahead - 1)] {
+            total[(i + 1) & (ahead - 1)] = alone
+            steps[i + 1] = 0
+        }
+        let near = copies[i] & ((1u32 << NEAR_BITS) - 1)
+        let starts = near != runs[0].code
+        if starts { runs[0] = run_from(tokens, i, near, width, prices, contexts, marks) }
+        let far = copies[i] >> NEAR_BITS
+        if far != runs[1].code { runs[1] = run_from(tokens, i, far, width, prices, contexts, marks) }
+        // Nothing is gained by starting inside a long copy instead of where it starts.
+        if !starts && runs[0].end > i + LONG { continue }
+        let context = (tokens[i] >> 24).to_u64()
+        for k in 0..2u64 {
+            let c = runs[k]
+            if c.code == 0 || c.price >= c.plain - plain { continue }
+            // The near one is as good at any length.
+            if c.end <= runs[0].end && c.code != near && c.price >= runs[0].price { continue }
+            let length = c.end - i
+            let start = c.price + taken
+            // Any short length, or all of it.
+            let j: u64 = 0
+            while j < SHORT && j <= length - MIN_COPY {
+                let t = start + short[context * SHORT + j]
+                let to = i + j + MIN_COPY
+                if t < total[to & (ahead - 1)] {
+                    total[to & (ahead - 1)] = t
+                    steps[to] = ((j + MIN_COPY) * 2 + k).to_u32()
+                }
+                j = if length > SHORT { 2 * j + 1 } else { j + 1 }
+            }
+            let t = start + price(prices, context, COPY + (length - MIN_COPY).to_u32()).to_f64()
+            if length > ahead {
+                if t >= (later.lookup(c.end) ?? std.f64.MAX) { continue }
+                later.insert(c.end, t)
+            } else {
+                if t >= total[c.end & (ahead - 1)] { continue }
+                total[c.end & (ahead - 1)] = t
+            }
+            steps[c.end] = (length * 2 + k).to_u32()
+        }
+    }
+
+    // From the last step to the first, once to count them and once to write them.
+    let count: u64 = 0
+    let at = n
+    while at > 0 {
+        count += if steps[at] == 0 { 1 } else { 2 }
+        at -= std.num.max(steps[at] / 2, 1).to_u64()
+    }
+    let out = Vec.filled<u32>(count, 0)
+    at = n
+    while at > 0 {
+        let step = steps[at]
+        at -= std.num.max(step / 2, 1).to_u64()
+        if step == 0 {
+            count -= 1
+            out[count] = tokens[at]
+        } else {
+            count -= 2
+            out[count] = word(tokens[at] >> 24, COPY + step / 2 - 3)
+            let code = if step & 1 == 1 { copies[at] >> NEAR_BITS } else { copies[at] & ((1u32 << NEAR_BITS) - 1) }
+            out[count + 1] = word(contexts.to_u32(), code - 1)
+        }
+    }
+    out
+}
+
+/// Up to this share of new runs, copies can beat a learned tree. In 156 groups of drawings, screenshots and pages of
+/// text, they did so at 0.65 at most, and shaded drawings had 0.7 to 0.97.
+priv const MOST_NEW: f64 = 0.8
+
+/// Whether nearly all runs of 8 tokens are the first of their kind, going by one in 16, so that looking for copies is
+/// a waste. The runs are picked by what is in them, which finds repeats at any distance. Those of one value don't count.
+@overflow(wrap)
+priv fn is_mostly_new(tokens: Vec<u32>) -> bool {
+    let seen = Map.new<u64, bool>()
+    let picked: u64 = 0
+    // Shifted by a byte per token, so that the last 8 make the number.
+    let run: u64 = 0
+    let equal: u64 = 0
+    for i in 1..tokens.len() {
+        let mixed = ((tokens[i] & 0xff_ffff).to_u64() + 1) * 0x9e37_79b9_7f4a_7c15
+        run = (run << 8) + (mixed ^ (mixed >> 29))
+        equal = if same(tokens[i], tokens[i - 1]) { equal + 1 } else { 0 }
+        if equal >= 7 || (run * 0x9e37_79b9_7f4a_7c15) >> 60 != 0 { continue }
+        picked += 1
+        seen.insert(run, true)
+    }
+    seen.len().to_f64() > picked.to_f64() * MOST_NEW
+}

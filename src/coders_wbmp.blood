@@ -1,0 +1,103 @@
+namespace app
+
+priv const WBMP_MAX_PIXELS: u64 = 100_000_000
+
+fn wbmp_read_uint(bytes: [u8], at_in: u64) -> (u64, u64) fails { Error } {
+    let at = at_in
+    let value: u64 = 0
+    let done = false
+    let count: u32 = 0
+    while !done {
+        if at >= bytes.len() || count >= 10 { fail .Malformed }
+        let b = bytes[at]
+        at += 1
+        value = (value << 7) | (b & 0x7F).to_u64()
+        count += 1
+        if (b & 0x80) == 0 { done = true }
+    }
+    (value, at)
+}
+
+fn wbmp_push_uint(mut out: std.bytes.Bytes, value_in: u64) {
+    let groups: Vec<u8> = Vec.new()
+    let value = value_in
+    groups.push((value & 0x7F).to_u8())
+    let q = value >> 7
+    let rest = q
+    while rest != 0 {
+        groups.push((rest & 0x7F).to_u8())
+        rest = rest >> 7
+    }
+    let i = groups.len()
+    while i > 0 {
+        i -= 1
+        if i > 0 {
+            out.push_byte(groups[i] | 0x80)
+        } else {
+            out.push_byte(groups[i])
+        }
+    }
+}
+
+/// Decode a level-0 Wireless Bitmap: a zero type/header pair, multibyte
+/// width and height varints, then one bit per pixel (1 = white), each row
+/// padded to a whole byte.
+pub fn decode_wbmp(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 4 { fail .Malformed }
+    if bytes[0] != 0 || bytes[1] != 0 { fail .Unsupported }
+    let (w, at0) = wbmp_read_uint(bytes, 2)?
+    let (h, at1) = wbmp_read_uint(bytes, at0)?
+    if w == 0 || h == 0 || w > 4_294_967_295 || h > 4_294_967_295 { fail .Malformed }
+    let total = w * h
+    if total > WBMP_MAX_PIXELS { fail .PixelLimit }
+    let row_bytes = (w + 7) / 8
+    if at1 + row_bytes * h > bytes.len() { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let y: u32 = 0
+    while y < h.to_u32() {
+        let row = at1 + y.to_u64() * row_bytes
+        let x: u32 = 0
+        while x < w.to_u32() {
+            let shift: u8 = (7 - (x % 8)).to_u8()
+            let bit = (bytes[row + x.to_u64() / 8] >> shift) & 1
+            let base = (y.to_u64() * w + x.to_u64()) * 4
+            let v: u8 = if bit != 0 { 255 } else { 0 }
+            dst[base] = v
+            dst[base + 1] = v
+            dst[base + 2] = v
+            dst[base + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}
+
+/// Encode a level-0 Wireless Bitmap, thresholding the luma at mid-gray.
+pub fn encode_wbmp(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let row_bytes = (img.w.to_u64() + 7) / 8
+    let out = std.bytes.Bytes.with_capacity(16 + row_bytes * img.h.to_u64())
+    out.push_u16_be(0)
+    wbmp_push_uint(mut out, img.w.to_u64())
+    wbmp_push_uint(mut out, img.h.to_u64())
+    let y: u32 = 0
+    while y < img.h {
+        let row: Vec<u8> = Vec.filled(row_bytes, 0)
+        let dst = row.slice_mut(0, row_bytes)
+        let x: u32 = 0
+        while x < img.w {
+            let base = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+            if luma(c, true) >= 127.5 {
+                let pos = x.to_u64() / 8
+                dst[pos] = dst[pos] | (128 >> (x % 8)).to_u8()
+            }
+            x += 1
+        }
+        out.push_bytes(row)
+        y += 1
+    }
+    out.into_vec()
+}

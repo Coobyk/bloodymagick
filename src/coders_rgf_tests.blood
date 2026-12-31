@@ -1,0 +1,72 @@
+namespace app
+
+test "rgf 1 bit decode" {
+    // 10x2: two bytes per row, least significant bit first.
+    let file = std.bytes.Bytes.with_capacity(8)
+    file.push_byte(10)
+    file.push_byte(2)
+    file.push_byte(0x55)
+    file.push_byte(0x01)
+    file.push_byte(0xFF)
+    file.push_byte(0x00)
+    let img = decode_rgf(file.into_vec())?
+    assert img.w == 10 && img.h == 2
+    let a = px(img, 0, 0)
+    assert a.r == 0 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 255 && b.g == 255 && b.b == 255
+    let c = px(img, 8, 0)
+    assert c.r == 0
+    let d = px(img, 9, 0)
+    assert d.r == 255
+    let e = px(img, 7, 1)
+    assert e.r == 0
+    let f = px(img, 8, 1)
+    assert f.r == 255
+    let g = px(img, 9, 1)
+    assert g.r == 255
+}
+
+test "rgf encode decode round trip" {
+    let img = blank_image(9, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 9, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 8, 0, 9, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 4, 1, 9, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 0, 2, 9, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 7, 2, 9, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let encoded = encode_rgf(img)?
+    assert encoded.len() == 2 + 2 * 3
+    assert encoded[0] == 9 && encoded[1] == 3
+    assert encoded[2] == 1
+    let back = decode_rgf(encoded)?
+    assert back.w == 9 && back.h == 3
+    assert px(back, 0, 0).r == 0
+    assert px(back, 1, 0).r == 255
+    assert px(back, 8, 0).r == 0
+    assert px(back, 4, 1).r == 0
+    assert px(back, 3, 1).r == 255
+    assert px(back, 0, 2).r == 0
+    assert px(back, 7, 2).r == 0
+    assert px(back, 8, 2).r == 255
+    assert px(back, 0, 0).a == 255
+}
+
+test "rgf rejects short and zero sized input" {
+    let empty = std.bytes.of_str("")
+    let no_header: Result<image.Image, Error> = try { .Ok(decode_rgf(empty)?) } catch { err => .Err(err) }
+    assert no_header is .Err(.Malformed)
+
+    let zero = std.bytes.Bytes.with_capacity(4)
+    zero.push_byte(0)
+    zero.push_byte(2)
+    let zero_outcome: Result<image.Image, Error> = try { .Ok(decode_rgf(zero.into_vec())?) } catch { err => .Err(err) }
+    assert zero_outcome is .Err(.Malformed)
+
+    let truncated = std.bytes.Bytes.with_capacity(4)
+    truncated.push_byte(8)
+    truncated.push_byte(8)
+    truncated.push_byte(0)
+    let truncated_outcome: Result<image.Image, Error> = try { .Ok(decode_rgf(truncated.into_vec())?) } catch { err => .Err(err) }
+    assert truncated_outcome is .Err(.Malformed)
+}

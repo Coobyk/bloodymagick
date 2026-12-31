@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Metadata preservation and -strip coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 2
+
+"$MAGICK" "$ROOT/tests/input/orient6.jpg" "$TMP/kept.jpg" >/dev/null 2>&1
+tap_eq "metadata survives re-encode by default" "2x4" \
+  "$("$MAGICK" "$TMP/kept.jpg" -auto-orient "$TMP/oriented.ppm" >/dev/null 2>&1; identify -format '%wx%h' "$TMP/oriented.ppm" 2>/dev/null)"
+
+"$MAGICK" "$ROOT/tests/input/orient6.jpg" -strip "$TMP/stripped.jpg" >/dev/null 2>&1
+tap_eq "-strip drops the EXIF orientation" "4x2" \
+  "$("$MAGICK" "$TMP/stripped.jpg" -auto-orient "$TMP/stripped-orient.ppm" >/dev/null 2>&1; identify -format '%wx%h' "$TMP/stripped-orient.ppm" 2>/dev/null)"
+
+tap_finish

@@ -1,0 +1,144 @@
+namespace app
+
+fn pr_pad10(mut out: std.bytes.Bytes, value: u64) {
+    let digits: u64 = 0
+    let v = value
+    if v == 0 { digits = 1 } else {
+        while v > 0 {
+            digits += 1
+            v = v / 10
+        }
+    }
+    let i = digits
+    while i < 10 {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_u64(value)
+}
+
+fn pr_test_pdf(w: u64, h: u64, cs: str, extra: str, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 2048)
+    let offsets: Vec<u64> = Vec.new<u64>()
+    out.push_str("%PDF-1.4\n%test\n")
+
+    offsets.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    offsets.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+
+    offsets.push(out.len())
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+
+    offsets.push(out.len())
+    out.push_str("4 0 obj\n<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /BitsPerComponent 8 /ColorSpace ${cs} ${extra} /Length ${data.len()} >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream\nendobj\n")
+
+    offsets.push(out.len())
+    out.push_str("5 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n")
+
+    offsets.push(out.len())
+    out.push_str("6 0 obj\n<< /N 3 /Length 0 >>\nstream\n\nendstream\nendobj\n")
+
+    let xref_at = out.len()
+    out.push_str("xref\n0 7\n0000000000 65535 f \n")
+    for i in 0..offsets.len() {
+        pr_pad10(mut out, offsets[i])
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_at)
+    out.push_str("\n%%EOF\n")
+    out.into_vec()
+}
+
+test "pdf decoder reads uncompressed rgb image" {
+    let data: [u8] = [255, 0, 0, 0, 255, 0]
+    let pdf = pr_test_pdf(2, 1, "/DeviceRGB", "", data)
+    let img = decode_pdf(pdf)?
+    assert img.w == 2 && img.h == 1
+    assert px(img, 0, 0).r == 255 && px(img, 0, 0).g == 0 && px(img, 0, 0).b == 0
+    assert px(img, 1, 0).g == 255 && px(img, 1, 0).a == 255
+}
+
+test "pdf decoder reads flate rgb image" {
+    let raw: [u8] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+    let packed = std.compress.deflate.deflate_zlib(raw)
+    let pdf = pr_test_pdf(2, 2, "/DeviceRGB", "/Filter /FlateDecode", packed)
+    let img = decode_pdf(pdf)?
+    assert img.w == 2 && img.h == 2
+    assert px(img, 0, 0).r == 10 && px(img, 0, 0).b == 30
+    assert px(img, 1, 1).r == 100 && px(img, 1, 1).g == 110 && px(img, 1, 1).b == 120
+}
+
+test "pdf decoder reverses png up predictor" {
+    let rows: [u8] = [
+        0, 10, 20, 30, 40, 50, 60,
+        2, 60, 60, 60, 60, 60, 60,
+    ]
+    let packed = std.compress.deflate.deflate_zlib(rows)
+    let extra = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 3 /BitsPerComponent 8 /Columns 2 >>"
+    let pdf = pr_test_pdf(2, 2, "/DeviceRGB", extra, packed)
+    let img = decode_pdf(pdf)?
+    assert px(img, 0, 1).r == 70 && px(img, 0, 1).g == 80 && px(img, 0, 1).b == 90
+    assert px(img, 1, 1).r == 100 && px(img, 1, 1).b == 120
+}
+
+test "pdf decoder reverses png paeth predictor" {
+    let rows: [u8] = [
+        4, 10, 20, 30, 30, 30, 30,
+        4, 60, 60, 60, 30, 30, 30,
+    ]
+    let packed = std.compress.deflate.deflate_zlib(rows)
+    let extra = "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 2 >>"
+    let pdf = pr_test_pdf(2, 2, "/DeviceRGB", extra, packed)
+    let img = decode_pdf(pdf)?
+    assert px(img, 0, 0).r == 10 && px(img, 0, 0).g == 20 && px(img, 0, 0).b == 30
+    assert px(img, 0, 1).r == 70 && px(img, 0, 1).g == 80 && px(img, 0, 1).b == 90
+    assert px(img, 1, 1).r == 100 && px(img, 1, 1).g == 110 && px(img, 1, 1).b == 120
+}
+
+test "pdf decoder reads device gray and icc based colorspaces" {
+    let gray_bytes: [u8] = [20, 240]
+    let gray = decode_pdf(pr_test_pdf(2, 1, "/DeviceGray", "", gray_bytes))?
+    assert px(gray, 0, 0).r == 20 && px(gray, 0, 0).g == 20 && px(gray, 0, 0).b == 20
+    let rgb_bytes: [u8] = [1, 2, 3]
+    let rgb = decode_pdf(pr_test_pdf(1, 1, "[/ICCBased 6 0 R]", "", rgb_bytes))?
+    assert px(rgb, 0, 0).r == 1 && px(rgb, 0, 0).g == 2 && px(rgb, 0, 0).b == 3
+}
+
+test "postscript decoder reads gray image job" {
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 2 1\n2 1 8 [2 0 0 -1 0 1] <FF80> image\nshowpage\n%%EOF\n"
+    let img = decode_ps(std.bytes.of_str(eps))?
+    assert img.w == 2 && img.h == 1
+    assert px(img, 0, 0).r == 255 && px(img, 1, 0).r == 128
+}
+
+test "postscript decoder reads rgb colorimage in hex and ascii85" {
+    let hex_eps = "%!PS\n2 1 8 [2 0 0 -1 0 1] <FF000000FF00> false 3 colorimage\n"
+    let hex_img = decode_ps(std.bytes.of_str(hex_eps))?
+    assert px(hex_img, 0, 0).r == 255 && px(hex_img, 1, 0).g == 255
+    let a85 = "%!PS\n2 1 8 [2 0 0 -1 0 1] <~rr<$!rr<~> false 3 colorimage\n"
+    let a85_img = decode_ps(std.bytes.of_str(a85))?
+    assert a85_img.w == 2 && a85_img.h == 1
+    assert px(a85_img, 0, 0).r == 255 && px(a85_img, 1, 0).g == 255
+}
+
+test "postscript decoder reads writer output" {
+    let src = blank_image(2, 1, Rgba { r: 9, g: 8, b: 7, a: 255 })
+    let eps = encode_ps(src)?
+    let img = decode_ps(eps)?
+    assert img.w == 2 && img.h == 1
+    assert px(img, 1, 0).r == 9 && px(img, 1, 0).g == 8 && px(img, 1, 0).b == 7
+}
+
+test "readers reject visibly malformed input" {
+    let not_pdf: [u8] = [1, 2, 3, 4]
+    let pdf_result = try decode_pdf(not_pdf)
+    assert pdf_result.is_err()
+    let not_ps = std.bytes.of_str("not an image operator")
+    let ps_result = try decode_ps(not_ps)
+    assert ps_result.is_err()
+}

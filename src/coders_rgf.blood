@@ -1,0 +1,62 @@
+namespace app
+
+// LEGO Mindstorms EV3 Robot Graphic Format (RGF), matching ImageMagick's
+// coders/rgf.c: a two-byte header holding the width and height followed by
+// one bit per pixel packed eight per byte, least significant bit first, and
+// each row padded to a whole byte.  A set bit is black, a clear bit is white.
+
+pub fn decode_rgf(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 2 { fail .Malformed }
+    let w = bytes[0].to_u64()
+    let h = bytes[1].to_u64()
+    if w == 0 || h == 0 { fail .Malformed }
+    let row_bytes = (w + 7) / 8
+    if bytes.len() < 2 + row_bytes * h { fail .Malformed }
+    let count = w * h * 4
+    let out: Vec<u8> = Vec.filled(count, 0)
+    let dst = out.slice_mut(0, count)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let byte = bytes[2 + y * row_bytes + x / 8]
+            let bit = (byte.to_u32() >> (x % 8).to_u32()) & 1
+            let v: u8 = if bit != 0 { 0 } else { 255 }
+            let at = (y * w + x) * 4
+            dst[at] = v
+            dst[at + 1] = v
+            dst[at + 2] = v
+            dst[at + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+pub fn encode_rgf(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    if img.w > 255 || img.h > 255 { fail .Unsupported }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let row_bytes = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(2 + row_bytes * h, 0)
+    let dst = out.slice_mut(0, out.len())
+    dst[0] = w.to_u8()
+    dst[1] = h.to_u8()
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let base = (y * w + x) * 4
+            let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+            if luma(c, true) < 127.5 {
+                let at = 2 + y * row_bytes + x / 8
+                dst[at] = dst[at] | (1u32 << (x % 8).to_u32()).to_u8()
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}

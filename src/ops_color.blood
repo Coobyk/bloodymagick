@@ -1,0 +1,1009 @@
+namespace app
+
+fn q16_channel(v: u8) -> f32 {
+    (v.to_f64() * 257.0).to_f32()
+}
+
+fn safe_reciprocal(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 }
+    if sign * x < 1.0e-12 { return sign / 1.0e-12 }
+    1.0 / x
+}
+
+fn decode_pixel_gamma(pixel: f64) -> f64 {
+    if pixel <= 0.0404482362771076 * 65535.0 { return pixel / 12.92 }
+    let x = (pixel / 65535.0 + 0.055) / 1.055
+    65535.0 * std.f64.pow(x, 2.4)
+}
+
+fn scale_quantum_to_map(q: f32) -> u64 {
+    if q >= 65535.0 { return 65535 }
+    if !(q > 0.0) { return 0 }
+    (q + 0.5).to_u32().to_u64()
+}
+
+fn clamp_pixel_f32(value: f64) -> f64 {
+    if value < 0.0 { return 0.0 }
+    if value >= 65535.0 { return 65535.0 }
+    value.to_f32().to_f64()
+}
+
+fn quantum_char_q16(q: f64) -> u8 {
+    let rounded: u32 = if !(q > 0.0) { 0 } else if q >= 65535.0 { 65535 } else { (q + 0.5).to_u32() }
+    let shifted = rounded + 128
+    ((shifted - (shifted >> 8)) >> 8).to_u8()
+}
+
+fn magick_round(x: f64) -> f64 {
+    let fl = std.f64.floor(x)
+    if (x - fl) < (1.0 - (x - fl)) { return fl }
+    fl + 1.0
+}
+
+pub fn apply_grayscale(img: view image.Image, method: str) -> image.Image {
+    let lower = std.text.ascii_lower_str(method.trim())
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let rf = q16_channel(img.pixels[i]).to_f64()
+        let gf = q16_channel(img.pixels[i + 1]).to_f64()
+        let bf = q16_channel(img.pixels[i + 2]).to_f64()
+        let v: f64 = if lower == "average" {
+            (rf + gf + bf) / 3.0
+        } else if lower == "brightness" {
+            std.f64.max(rf, std.f64.max(gf, bf))
+        } else if lower == "lightness" {
+            (std.f64.min(rf, std.f64.min(gf, bf)) + std.f64.max(rf, std.f64.max(gf, bf))) / 2.0
+        } else if lower == "ms" {
+            (rf * rf + gf * gf + bf * bf) / 3.0
+        } else if lower == "rms" {
+            std.f64.sqrt(rf * rf + gf * gf + bf * bf) / std.f64.sqrt(3.0)
+        } else if lower == "rec601luminance" {
+            let rr = decode_pixel_gamma(rf)
+            let gg = decode_pixel_gamma(gf)
+            let bb = decode_pixel_gamma(bf)
+            if rr == gg && gg == bb { rr } else { 0.298839 * rr + 0.586811 * gg + 0.114350 * bb }
+        } else if lower == "rec709luminance" {
+            let rr = decode_pixel_gamma(rf)
+            let gg = decode_pixel_gamma(gf)
+            let bb = decode_pixel_gamma(bf)
+            if rr == gg && gg == bb { rr } else { 0.212656 * rr + 0.715158 * gg + 0.072186 * bb }
+        } else if lower == "rec709luma" || lower == "rec709" {
+            if rf == gf && gf == bf { rf } else { 0.212656 * rf + 0.715158 * gf + 0.072186 * bf }
+        } else {
+            if rf == gf && gf == bf { rf } else { 0.298839 * rf + 0.586811 * gf + 0.114350 * bf }
+        }
+        let out = quantum_char(v.to_f32())
+        dst[i] = out
+        dst[i + 1] = out
+        dst[i + 2] = out
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_negate(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = 255 - img.pixels[i]
+        dst[i + 1] = 255 - img.pixels[i + 1]
+        dst[i + 2] = 255 - img.pixels[i + 2]
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_threshold(img: view image.Image, threshold: f64) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let v: u8 = if luma(c, false) >= threshold { 255 } else { 0 }
+        dst[i] = v
+        dst[i + 1] = v
+        dst[i + 2] = v
+        dst[i + 3] = c.a
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn rgb_to_hsb(red: f64, green: f64, blue: f64) -> (f64, f64, f64) {
+    let hue: f64 = 0.0
+    let saturation: f64 = 0.0
+    let brightness: f64 = 0.0
+    let mn = std.f64.min(red, std.f64.min(green, blue))
+    let mx = std.f64.max(red, std.f64.max(green, blue))
+    if std.f64.abs(mx) < 1.0e-12 { return (hue, saturation, brightness) }
+    let delta = mx - mn
+    saturation = delta / mx
+    brightness = mx / 65535.0
+    if std.f64.abs(delta) < 1.0e-12 { return (hue, saturation, brightness) }
+    if std.f64.abs(red - mx) < 1.0e-12 {
+        hue = (green - blue) / delta
+    } else if std.f64.abs(green - mx) < 1.0e-12 {
+        hue = 2.0 + (blue - red) / delta
+    } else {
+        hue = 4.0 + (red - green) / delta
+    }
+    hue /= 6.0
+    if hue < 0.0 { hue += 1.0 }
+    (hue, saturation, brightness)
+}
+
+fn hsb_to_rgb(hue: f64, saturation: f64, brightness: f64) -> (f64, f64, f64) {
+    if std.f64.abs(saturation) < 1.0e-12 {
+        let v = 65535.0 * brightness
+        return (v, v, v)
+    }
+    let h = 6.0 * (hue - std.f64.floor(hue))
+    let f = h - std.f64.floor(h)
+    let p = brightness * (1.0 - saturation)
+    let q = brightness * (1.0 - saturation * f)
+    let t = brightness * (1.0 - (saturation * (1.0 - f)))
+    let k = h.to_i64()
+    let (rr, gg, bb) = if k == 0 {
+        (brightness, t, p)
+    } else if k == 1 {
+        (q, brightness, p)
+    } else if k == 2 {
+        (p, brightness, t)
+    } else if k == 3 {
+        (p, q, brightness)
+    } else if k == 4 {
+        (t, p, brightness)
+    } else {
+        (brightness, p, q)
+    }
+    (65535.0 * rr, 65535.0 * gg, 65535.0 * bb)
+}
+
+pub fn apply_sepia_tone(img: view image.Image, intensity: f64) -> image.Image {
+    let threshold = std.f64.clamp(intensity, 0.0, 100.0) * 65536.0 / 100.0
+    let n = img.w.to_u64() * img.h.to_u64()
+    let red: Vec<f32> = Vec.filled(n, 0.0)
+    let green: Vec<f32> = Vec.filled(n, 0.0)
+    let blue: Vec<f32> = Vec.filled(n, 0.0)
+    let alpha: Vec<f32> = Vec.filled(n, 0.0)
+    let g_limit = 7.0 * threshold / 6.0
+    let b_limit = threshold / 6.0
+    let floor = threshold / 7.0
+    let i: u64 = 0
+    while i < n {
+        let at = i * 4
+        let pr = q16_channel(img.pixels[at]).to_f64()
+        let pg = q16_channel(img.pixels[at + 1]).to_f64()
+        let pb = q16_channel(img.pixels[at + 2]).to_f64()
+        let intensity_value = 0.212656 * pr + 0.715158 * pg + 0.072186 * pb
+        let r_tone = if intensity_value > threshold { 65535.0 } else { intensity_value + 65535.0 - threshold }
+        let g_tone = if intensity_value > g_limit { 65535.0 } else { intensity_value + 65535.0 - g_limit }
+        let b_tone = if intensity_value < b_limit { 0.0 } else { intensity_value - b_limit }
+        let gv = g_tone.to_f32()
+        let bv = b_tone.to_f32()
+        if gv.to_f64() < floor { gv = floor.to_f32() }
+        if bv.to_f64() < floor { bv = floor.to_f32() }
+        red[i] = r_tone.to_f32()
+        green[i] = gv
+        blue[i] = bv
+        alpha[i] = q16_channel(img.pixels[at + 3])
+        i += 1
+    }
+    let hist: Vec<f64> = Vec.filled(65536, 0.0)
+    i = 0
+    while i < n {
+        let intensity_value = 0.212656 * red[i].to_f64() + 0.715158 * green[i].to_f64() + 0.072186 * blue[i].to_f64()
+        let bin = scale_quantum_to_map(intensity_value.to_f32())
+        hist[bin] = hist[bin] + 1.0
+        i += 1
+    }
+    let black_point = 0.02 * n.to_f64()
+    let white_point = 0.99 * n.to_f64()
+    let black: u64 = 0
+    let cum: f64 = 0.0
+    let j: u64 = 0
+    while j <= 65535 {
+        cum += hist[j]
+        if cum > black_point { break }
+        j += 1
+    }
+    black = j
+    let white: u64 = 0
+    cum = 0.0
+    j = 65535
+    while j != 0 {
+        cum += hist[j]
+        if cum > n.to_f64() - white_point { break }
+        j -= 1
+    }
+    white = j
+    if black != white {
+        let stretch: Vec<f32> = Vec.filled(65536, 0.0)
+        let gamma = safe_reciprocal((white - black).to_f64())
+        j = 0
+        while j <= 65535 {
+            if j < black {
+                stretch[j] = 0.0
+            } else if j > white {
+                stretch[j] = 65535.0
+            } else {
+                let value = 65535.0 * gamma * (j.to_f64() - black.to_f64())
+                let clamped = if value <= 0.0 { 0.0 } else if value >= 65535.0 { 65535.0 } else { value }
+                stretch[j] = clamped.to_f32()
+            }
+            j += 1
+        }
+        i = 0
+        while i < n {
+            red[i] = stretch[scale_quantum_to_map(red[i])]
+            green[i] = stretch[scale_quantum_to_map(green[i])]
+            blue[i] = stretch[scale_quantum_to_map(blue[i])]
+            alpha[i] = stretch[scale_quantum_to_map(alpha[i])]
+            i += 1
+        }
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    i = 0
+    while i < n {
+        let (hue, saturation, brightness) = rgb_to_hsb(red[i].to_f64(), green[i].to_f64(), blue[i].to_f64())
+        let adjusted = brightness + 0.5 * (0.5 * (std.f64.sin(std.f64.PI * (brightness - 0.5)) + 1.0) - brightness)
+        if adjusted > 1.0 { adjusted = 1.0 } else if adjusted < 0.0 { adjusted = 0.0 }
+        let (rr, gg, bb) = hsb_to_rgb(hue, saturation, adjusted)
+        let at = i * 4
+        dst[at] = quantum_char(rr.to_f32())
+        dst[at + 1] = quantum_char(gg.to_f32())
+        dst[at + 2] = quantum_char(bb.to_f32())
+        dst[at + 3] = quantum_char(alpha[i])
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn rgb_q16_to_hsl(red: f64, green: f64, blue: f64) -> (f64, f64, f64) {
+    let scale = 1.0 / 65535.0
+    let rs = scale * red
+    let gs = scale * green
+    let bs = scale * blue
+    let mx = std.f64.max(rs, std.f64.max(gs, bs))
+    let mn = std.f64.min(rs, std.f64.min(gs, bs))
+    let c = mx - mn
+    let lightness = (mx + mn) / 2.0
+    if c <= 0.0 { return (0.0, 0.0, lightness) }
+    let hue: f64 = 0.0
+    if std.f64.abs(mx - rs) < 1.0e-12 {
+        hue = (gs - bs) / c
+        if gs < bs { hue += 6.0 }
+    } else if std.f64.abs(mx - gs) < 1.0e-12 {
+        hue = 2.0 + (bs - rs) / c
+    } else {
+        hue = 4.0 + (rs - gs) / c
+    }
+    hue *= 60.0 / 360.0
+    let saturation = if lightness <= 0.5 {
+        c * safe_reciprocal(2.0 * lightness)
+    } else {
+        c * safe_reciprocal(2.0 - 2.0 * lightness)
+    }
+    (hue, saturation, lightness)
+}
+
+fn hsl_q16_to_rgb(hue: f64, saturation: f64, lightness: f64) -> (f64, f64, f64) {
+    let h0 = hue * 360.0
+    let c = if lightness <= 0.5 { 2.0 * lightness * saturation } else { (2.0 - 2.0 * lightness) * saturation }
+    let mn = lightness - 0.5 * c
+    let h1 = h0 - 360.0 * std.f64.floor(h0 / 360.0)
+    let h2 = h1 / 60.0
+    let x = c * (1.0 - std.f64.abs(h2 - 2.0 * std.f64.floor(h2 / 2.0) - 1.0))
+    let k = std.f64.floor(h2).to_i64()
+    let (rr, gg, bb) = if k == 0 {
+        (mn + c, mn + x, mn)
+    } else if k == 1 {
+        (mn + x, mn + c, mn)
+    } else if k == 2 {
+        (mn, mn + c, mn + x)
+    } else if k == 3 {
+        (mn, mn + x, mn + c)
+    } else if k == 4 {
+        (mn + x, mn, mn + c)
+    } else {
+        (mn + c, mn, mn + x)
+    }
+    (65535.0 * rr, 65535.0 * gg, 65535.0 * bb)
+}
+
+pub fn apply_modulate(img: view image.Image, brightness: f64, saturation: f64, hue: f64) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let (h0, s0, l0) = rgb_q16_to_hsl(q16_channel(img.pixels[i]).to_f64(), q16_channel(img.pixels[i + 1]).to_f64(), q16_channel(img.pixels[i + 2]).to_f64())
+        let hue_shift = hue - 100.0
+        let hue_delta = (hue_shift - 200.0 * (hue_shift / 200.0).to_i64().to_f64()) / 200.0
+        let h = h0 + hue_delta
+        let s = s0 * (0.01 * saturation)
+        let l = l0 * (0.01 * brightness)
+        let (rr, gg, bb) = hsl_q16_to_rgb(h, s, l)
+        dst[i] = quantum_char_q16(rr)
+        dst[i + 1] = quantum_char_q16(gg)
+        dst[i + 2] = quantum_char_q16(bb)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn brightness_contrast_channel(value: u8, slope: f64, intercept: f64) -> u8 {
+    let scale = 1.0 / 65535.0
+    let x = (slope * scale * q16_channel(value).to_f64() + intercept) * 65535.0
+    quantum_char_q16(x)
+}
+
+pub fn apply_brightness_contrast(img: view image.Image, brightness: f64, contrast: f64) -> image.Image {
+    let c = std.f64.clamp(contrast, -100.0, 100.0)
+    let slope = if c < 0.0 { 0.01 * c + 1.0 } else { 100.0 * safe_reciprocal(100.0 - c) }
+    let intercept = (0.01 * brightness - 0.5) * slope + 0.5
+    let has_alpha = image_has_alpha(img)
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = brightness_contrast_channel(img.pixels[i], slope, intercept)
+        dst[i + 1] = brightness_contrast_channel(img.pixels[i + 1], slope, intercept)
+        dst[i + 2] = brightness_contrast_channel(img.pixels[i + 2], slope, intercept)
+        dst[i + 3] = if has_alpha { brightness_contrast_channel(img.pixels[i + 3], slope, intercept) } else { img.pixels[i + 3] }
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_gamma(img: view image.Image, gamma: f64) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let inv = 1.0 / std.f64.max(gamma, 0.0001)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = clamp_channel(std.f64.pow(img.pixels[i].to_f64() / 255.0, inv) * 255.0)
+        dst[i + 1] = clamp_channel(std.f64.pow(img.pixels[i + 1].to_f64() / 255.0, inv) * 255.0)
+        dst[i + 2] = clamp_channel(std.f64.pow(img.pixels[i + 2].to_f64() / 255.0, inv) * 255.0)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_level(img: view image.Image, black: f64, white: f64) -> image.Image {
+    let span = std.f64.max(white - black, 0.0001)
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = clamp_channel((img.pixels[i].to_f64() - black) * 255.0 / span)
+        dst[i + 1] = clamp_channel((img.pixels[i + 1].to_f64() - black) * 255.0 / span)
+        dst[i + 2] = clamp_channel((img.pixels[i + 2].to_f64() - black) * 255.0 / span)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_normalize(img: view image.Image) -> image.Image {
+    let mn_r: u8 = 255
+    let mn_g: u8 = 255
+    let mn_b: u8 = 255
+    let mx_r: u8 = 0
+    let mx_g: u8 = 0
+    let mx_b: u8 = 0
+    let count = img.pixels.len()
+    let i: u64 = 0
+    while i < count {
+        if img.pixels[i] < mn_r { mn_r = img.pixels[i] }
+        if img.pixels[i] > mx_r { mx_r = img.pixels[i] }
+        if img.pixels[i + 1] < mn_g { mn_g = img.pixels[i + 1] }
+        if img.pixels[i + 1] > mx_g { mx_g = img.pixels[i + 1] }
+        if img.pixels[i + 2] < mn_b { mn_b = img.pixels[i + 2] }
+        if img.pixels[i + 2] > mx_b { mx_b = img.pixels[i + 2] }
+        i += 4
+    }
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let sr = if mx_r > mn_r { (mx_r - mn_r).to_f64() } else { 1.0 }
+    let sg = if mx_g > mn_g { (mx_g - mn_g).to_f64() } else { 1.0 }
+    let sb = if mx_b > mn_b { (mx_b - mn_b).to_f64() } else { 1.0 }
+    i = 0
+    while i < count {
+        dst[i] = clamp_channel((img.pixels[i].to_f64() - mn_r.to_f64()) * 255.0 / sr)
+        dst[i + 1] = clamp_channel((img.pixels[i + 1].to_f64() - mn_g.to_f64()) * 255.0 / sg)
+        dst[i + 2] = clamp_channel((img.pixels[i + 2].to_f64() - mn_b.to_f64()) * 255.0 / sb)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn spread_bits_8(v: u8) -> u64 {
+    let bits: u64 = v.to_u64()
+    let b0 = (bits | (bits << 12)) & 0x000f000f
+    let b1 = (b0 | (b0 << 6)) & 0x03030303
+    (b1 | (b1 << 3)) & 0x11111111
+}
+
+fn posterize_path(r: f64, g: f64, b: f64, a: f64, alpha_mode: bool) -> u64 {
+    let rb = quantum_char(r.to_f32())
+    let gb = quantum_char(g.to_f32())
+    let bb = quantum_char(b.to_f32())
+    let ab = quantum_char(a.to_f32())
+    let base = spread_bits_8(rb) | (spread_bits_8(gb) << 1) | (spread_bits_8(bb) << 2)
+    if alpha_mode { base | (spread_bits_8(ab) << 3) } else { base }
+}
+
+struct PosterizeTree {
+    children: Vec<i64>
+    parents: Vec<i64>
+    first: Vec<u32>
+    last: Vec<u32>
+    cmap: Vec<f32>
+    alpha_mode: bool
+}
+
+fn posterize_build_tree(levels: u32, alpha_mode: bool) -> PosterizeTree {
+    let lv = levels.to_u64()
+    let ncol: u64 = if alpha_mode { lv * lv * lv * lv } else { lv * lv * lv }
+    let scale = 65535.0 / (levels - 1).to_f64()
+    let children: Vec<i64> = Vec.with_capacity(64)
+    let parents: Vec<i64> = Vec.with_capacity(8)
+    let counts: Vec<u64> = Vec.with_capacity(8)
+    let totals: Vec<f64> = Vec.with_capacity(32)
+    let k0: u64 = 0
+    while k0 < 16 {
+        children.push(-1)
+        k0 += 1
+    }
+    parents.push(-1)
+    counts.push(0)
+    let t0: u64 = 0
+    while t0 < 4 {
+        totals.push(0.0)
+        t0 += 1
+    }
+    let node_count: u64 = 1
+    let ci: u64 = 0
+    while ci < ncol {
+        let rem0 = ci
+        let rv = scale * (rem0 % lv).to_f64()
+        let rem1 = rem0 / lv
+        let gv = scale * (rem1 % lv).to_f64()
+        let rem2 = rem1 / lv
+        let bv = scale * (rem2 % lv).to_f64()
+        let av = if alpha_mode { scale * ((rem2 / lv) % lv).to_f64() } else { 65535.0 }
+        let r32 = rv.to_f32()
+        let g32 = gv.to_f32()
+        let b32 = bv.to_f32()
+        let a32 = av.to_f32()
+        let pr = r32.to_f64()
+        let pg = g32.to_f64()
+        let pb = b32.to_f64()
+        let pa = a32.to_f64()
+        let mr = pr
+        let mg = pg
+        let mb = pb
+        if alpha_mode && a32 != 65535.0 {
+            let al = (1.0 / 65535.0) * pa
+            mr = al * pr
+            mg = al * pg
+            mb = al * pb
+        }
+        mr = clamp_pixel_f32(mr)
+        mg = clamp_pixel_f32(mg)
+        mb = clamp_pixel_f32(mb)
+        let path = posterize_path(mr, mg, mb, pa, alpha_mode)
+        let node: i64 = 0
+        let level: u64 = 1
+        while level <= 8 {
+            let idx = 7 - (level - 1)
+            let cid = (path >> (4 * idx)) & 15
+            let slot = node.to_u64() * 16 + cid
+            let child = children[slot]
+            if child < 0 {
+                let new_node = node_count.to_i64()
+                children[slot] = new_node
+                let kk: u64 = 0
+                while kk < 16 {
+                    children.push(-1)
+                    kk += 1
+                }
+                parents.push(node)
+                counts.push(0)
+                totals.push(0.0)
+                totals.push(0.0)
+                totals.push(0.0)
+                totals.push(0.0)
+                node_count += 1
+                node = new_node
+            } else {
+                node = child
+            }
+            level += 1
+        }
+        let nu = node.to_u64()
+        counts[nu] = counts[nu] + 1
+        totals[nu * 4] = totals[nu * 4] + (1.0 / 65535.0) * mr
+        totals[nu * 4 + 1] = totals[nu * 4 + 1] + (1.0 / 65535.0) * mg
+        totals[nu * 4 + 2] = totals[nu * 4 + 2] + (1.0 / 65535.0) * mb
+        totals[nu * 4 + 3] = totals[nu * 4 + 3] + (1.0 / 65535.0) * pa
+        ci += 1
+    }
+    let first: Vec<u32> = Vec.filled(node_count, 0)
+    let last: Vec<u32> = Vec.filled(node_count, 0)
+    let cmap: Vec<f32> = Vec.with_capacity(ncol * 4)
+    let st_node: Vec<i64> = Vec.filled(16, 0)
+    let st_next: Vec<u64> = Vec.filled(16, 0)
+    let depth: u64 = 1
+    st_node[0] = 0
+    while depth > 0 {
+        let top = depth - 1
+        let n = st_node[top]
+        let nextc = st_next[top]
+        if nextc < 16 {
+            st_next[top] = nextc + 1
+            let child = children[n.to_u64() * 16 + nextc]
+            if child >= 0 {
+                first[child.to_u64()] = (cmap.len() / 4).to_u32()
+                st_node[depth] = child
+                st_next[depth] = 0
+                depth += 1
+            }
+        } else {
+            let nu = n.to_u64()
+            if counts[nu] > 0 {
+                let inv = 1.0 / counts[nu].to_f64()
+                let qa = (inv * 65535.0 * totals[nu * 4 + 3]).to_f32()
+                let qr: f32 = 0.0
+                let qg: f32 = 0.0
+                let qb: f32 = 0.0
+                if qa == 65535.0 {
+                    qr = (inv * 65535.0 * totals[nu * 4]).to_f32()
+                    qg = (inv * 65535.0 * totals[nu * 4 + 1]).to_f32()
+                    qb = (inv * 65535.0 * totals[nu * 4 + 2]).to_f32()
+                } else {
+                    let gamma = safe_reciprocal((1.0 / 65535.0) * qa.to_f64())
+                    qr = (inv * gamma * 65535.0 * totals[nu * 4]).to_f32()
+                    qg = (inv * gamma * 65535.0 * totals[nu * 4 + 1]).to_f32()
+                    qb = (inv * gamma * 65535.0 * totals[nu * 4 + 2]).to_f32()
+                }
+                cmap.push(qr)
+                cmap.push(qg)
+                cmap.push(qb)
+                cmap.push(qa)
+            }
+            last[nu] = (cmap.len() / 4).to_u32()
+            depth -= 1
+        }
+    }
+    PosterizeTree { children, parents, first, last, cmap, alpha_mode }
+}
+
+fn posterize_find_closest(tree: PosterizeTree, r: f64, g: f64, b: f64, a: f64) -> i64 {
+    let path = posterize_path(r, g, b, a, tree.alpha_mode)
+    let node: i64 = 0
+    let idx: i64 = 7
+    while idx > 0 {
+        let cid = (path >> (4 * idx.to_u64())) & 15
+        let child = tree.children[node.to_u64() * 16 + cid]
+        if child < 0 { break }
+        node = child
+        idx -= 1
+    }
+    let search = tree.parents[node.to_u64()]
+    let s = if search >= 0 { search.to_u64() } else { 0 }
+    let first = tree.first[s]
+    let last = tree.last[s]
+    let beta = if tree.alpha_mode { (1.0 / 65535.0) * a } else { 1.0 }
+    let tr = beta * r
+    let tg = beta * g
+    let tb = beta * b
+    let closest = 4.0 * 65536.0 * 65536.0 + 1.0
+    let best: i64 = 0
+    let i = first.to_u64()
+    while i < last.to_u64() {
+        let base = i * 4
+        let cr0 = tree.cmap[base].to_f64()
+        let cg0 = tree.cmap[base + 1].to_f64()
+        let cb0 = tree.cmap[base + 2].to_f64()
+        let ca = tree.cmap[base + 3].to_f64()
+        let cr = cr0
+        let cg = cg0
+        let cb = cb0
+        if tree.alpha_mode && ca != 65535.0 {
+            let al = (1.0 / 65535.0) * ca
+            cr = al * cr0
+            cg = al * cg0
+            cb = al * cb0
+        }
+        let dr = cr - tr
+        let dg = cg - tg
+        let db = cb - tb
+        let da = ca - a
+        let dist = dr * dr + dg * dg + db * db + da * da
+        if dist <= closest {
+            closest = dist
+            best = i.to_i64()
+        }
+        i += 1
+    }
+    best
+}
+
+struct PosterizeState {
+    w: u32
+    h: u32
+    cx: i64
+    cy: i64
+    src: Vec<u8>
+    out: Vec<u8>
+    weights: Vec<f64>
+    err: Vec<f64>
+    cache: Map<u64, i64>
+    tree: PosterizeTree
+}
+
+fn posterize_dither_pixel(mut st: PosterizeState, direction: i64) {
+    let x = st.cx
+    let y = st.cy
+    if x >= 0 && x < st.w.to_i64() && y >= 0 && y < st.h.to_i64() {
+        let at = (y.to_u64() * st.w.to_u64() + x.to_u64()) * 4
+        let pr = q16_channel(st.src[at]).to_f64()
+        let pg = q16_channel(st.src[at + 1]).to_f64()
+        let pb = q16_channel(st.src[at + 2]).to_f64()
+        let pa = q16_channel(st.src[at + 3]).to_f64()
+        if st.tree.alpha_mode && pa != 65535.0 {
+            let al = (1.0 / 65535.0) * pa
+            pr = al * pr
+            pg = al * pg
+            pb = al * pb
+        }
+        let k: u64 = 0
+        while k < 16 {
+            pr += st.weights[k] * st.err[k * 4]
+            pg += st.weights[k] * st.err[k * 4 + 1]
+            pb += st.weights[k] * st.err[k * 4 + 2]
+            pa += st.weights[k] * st.err[k * 4 + 3]
+            k += 1
+        }
+        pr = clamp_pixel_f32(pr)
+        pg = clamp_pixel_f32(pg)
+        pb = clamp_pixel_f32(pb)
+        pa = clamp_pixel_f32(pa)
+        let cr8 = quantum_char(pr.to_f32()).to_u64()
+        let cg8 = quantum_char(pg.to_f32()).to_u64()
+        let cb8 = quantum_char(pb.to_f32()).to_u64()
+        let ca8 = quantum_char(pa.to_f32()).to_u64()
+        let key = (cr8 >> 2) | ((cg8 >> 2) << 6) | ((cb8 >> 2) << 12) | ((ca8 >> 2) << 18)
+        let ci: i64 = if st.cache.lookup(key) is .Some(found) {
+            found
+        } else {
+            let found = posterize_find_closest(st.tree, pr, pg, pb, pa)
+            st.cache.insert(key, found)
+            found
+        }
+        let base = ci.to_u64() * 4
+        let cr32 = st.tree.cmap[base]
+        let cg32 = st.tree.cmap[base + 1]
+        let cb32 = st.tree.cmap[base + 2]
+        let ca32 = st.tree.cmap[base + 3]
+        st.out[at] = quantum_char(cr32)
+        st.out[at + 1] = quantum_char(cg32)
+        st.out[at + 2] = quantum_char(cb32)
+        st.out[at + 3] = quantum_char(ca32)
+        let cr = cr32.to_f64()
+        let cg = cg32.to_f64()
+        let cb = cb32.to_f64()
+        let ca = ca32.to_f64()
+        let er = cr
+        let eg = cg
+        let eb = cb
+        if st.tree.alpha_mode && ca32 != 65535.0 {
+            let al = (1.0 / 65535.0) * ca
+            er = al * cr
+            eg = al * cg
+            eb = al * cb
+        }
+        let m: u64 = 0
+        while m < 15 {
+            st.err[m * 4] = st.err[m * 4 + 4]
+            st.err[m * 4 + 1] = st.err[m * 4 + 5]
+            st.err[m * 4 + 2] = st.err[m * 4 + 6]
+            st.err[m * 4 + 3] = st.err[m * 4 + 7]
+            m += 1
+        }
+        st.err[60] = pr - er
+        st.err[61] = pg - eg
+        st.err[62] = pb - eb
+        st.err[63] = pa - ca
+    }
+    if direction == 1 {
+        st.cx += 1
+    } else if direction == 0 {
+        st.cx -= 1
+    } else if direction == 3 {
+        st.cy += 1
+    } else if direction == 2 {
+        st.cy -= 1
+    }
+}
+
+fn posterize_riemersma(mut st: PosterizeState, level: u32, direction: i64) {
+    let extent = ((1u64 << level.to_u64()) - 1).to_i64()
+    let x = st.cx
+    let y = st.cy
+    if direction == 1 || direction == 3 {
+        x -= extent
+        y -= extent
+    }
+    if x >= st.w.to_i64() || y >= st.h.to_i64() || x + extent < 0 || y + extent < 0 {
+        if direction == 0 {
+            st.cy += extent
+        } else if direction == 1 {
+            st.cy -= extent
+        } else if direction == 2 {
+            st.cx += extent
+        } else if direction == 3 {
+            st.cx -= extent
+        }
+        return
+    }
+    if level == 1 {
+        if direction == 0 {
+            posterize_dither_pixel(mut st, 1)
+            posterize_dither_pixel(mut st, 3)
+            posterize_dither_pixel(mut st, 0)
+        } else if direction == 1 {
+            posterize_dither_pixel(mut st, 0)
+            posterize_dither_pixel(mut st, 2)
+            posterize_dither_pixel(mut st, 1)
+        } else if direction == 2 {
+            posterize_dither_pixel(mut st, 3)
+            posterize_dither_pixel(mut st, 1)
+            posterize_dither_pixel(mut st, 2)
+        } else if direction == 3 {
+            posterize_dither_pixel(mut st, 2)
+            posterize_dither_pixel(mut st, 0)
+            posterize_dither_pixel(mut st, 3)
+        }
+        return
+    }
+    if direction == 0 {
+        posterize_riemersma(mut st, level - 1, 2)
+        posterize_dither_pixel(mut st, 1)
+        posterize_riemersma(mut st, level - 1, 0)
+        posterize_dither_pixel(mut st, 3)
+        posterize_riemersma(mut st, level - 1, 0)
+        posterize_dither_pixel(mut st, 0)
+        posterize_riemersma(mut st, level - 1, 3)
+    } else if direction == 1 {
+        posterize_riemersma(mut st, level - 1, 3)
+        posterize_dither_pixel(mut st, 0)
+        posterize_riemersma(mut st, level - 1, 1)
+        posterize_dither_pixel(mut st, 2)
+        posterize_riemersma(mut st, level - 1, 1)
+        posterize_dither_pixel(mut st, 1)
+        posterize_riemersma(mut st, level - 1, 2)
+    } else if direction == 2 {
+        posterize_riemersma(mut st, level - 1, 0)
+        posterize_dither_pixel(mut st, 3)
+        posterize_riemersma(mut st, level - 1, 2)
+        posterize_dither_pixel(mut st, 1)
+        posterize_riemersma(mut st, level - 1, 2)
+        posterize_dither_pixel(mut st, 2)
+        posterize_riemersma(mut st, level - 1, 1)
+    } else if direction == 3 {
+        posterize_riemersma(mut st, level - 1, 1)
+        posterize_dither_pixel(mut st, 2)
+        posterize_riemersma(mut st, level - 1, 3)
+        posterize_dither_pixel(mut st, 0)
+        posterize_riemersma(mut st, level - 1, 3)
+        posterize_dither_pixel(mut st, 3)
+        posterize_riemersma(mut st, level - 1, 0)
+    }
+}
+
+fn apply_posterize_dither(img: view image.Image, levels: u32, alpha_mode: bool) -> image.Image {
+    let tree = posterize_build_tree(levels, alpha_mode)
+    let weights: Vec<f64> = Vec.with_capacity(16)
+    let erw = 1.0 / 16.0
+    let weight = 1.0
+    let wi: u64 = 0
+    while wi < 16 {
+        weights.push(erw * safe_reciprocal(weight))
+        weight *= std.f64.exp(std.f64.ln(1.0 / erw) / 15.0)
+        wi += 1
+    }
+    let err: Vec<f64> = Vec.filled(64, 0.0)
+    let cache: Map<u64, i64> = Map.new<u64, i64>()
+    let out: Vec<u8> = Vec.filled(img.pixels.len(), 0)
+    let src = img.pixels.clone()
+    let st = PosterizeState { w: img.w, h: img.h, cx: 0, cy: 0, src, out, weights, err, cache, tree }
+    let extent = std.num.max(img.w, img.h)
+    let level: u32 = 0
+    if extent > 0 {
+        level = std.f64.floor(std.f64.ln(extent.to_f64()) / std.f64.ln(2.0)).to_u32()
+        if (1u64 << level) < extent.to_u64() { level += 1 }
+    }
+    if level > 0 { posterize_riemersma(mut st, level, 2) }
+    posterize_dither_pixel(mut st, 4)
+    let w = st.w
+    let h = st.h
+    let out_final = st.out
+    image.Image { w: w, h: h, pixels: move out_final }
+}
+
+pub fn apply_posterize(img: view image.Image, levels: u32) -> image.Image {
+    if levels > 1 && levels < 17 && img.w > 0 && img.h > 0 {
+        return apply_posterize_dither(img, levels, image_has_alpha(img))
+    }
+    let lf = levels.to_f64() - 1.0
+    let denom = std.f64.max(lf, 1.0)
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = quantum_char((65535.0 * magick_round(q16_channel(img.pixels[i]).to_f64() / 65535.0 * lf) / denom).to_f32())
+        dst[i + 1] = quantum_char((65535.0 * magick_round(q16_channel(img.pixels[i + 1]).to_f64() / 65535.0 * lf) / denom).to_f32())
+        dst[i + 2] = quantum_char((65535.0 * magick_round(q16_channel(img.pixels[i + 2]).to_f64() / 65535.0 * lf) / denom).to_f32())
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_solarize(img: view image.Image, threshold: f64) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        dst[i] = if c.r.to_f64() >= threshold { 255 - c.r } else { c.r }
+        dst[i + 1] = if c.g.to_f64() >= threshold { 255 - c.g } else { c.g }
+        dst[i + 2] = if c.b.to_f64() >= threshold { 255 - c.b } else { c.b }
+        dst[i + 3] = c.a
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_colorize(img: view image.Image, amount_percent: f64, fill: Rgba) -> image.Image {
+    let t = std.f64.clamp(amount_percent / 100.0, 0.0, 1.0)
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let out = mix(c, Rgba { r: fill.r, g: fill.g, b: fill.b, a: c.a }, t)
+        dst[i] = out.r
+        dst[i + 1] = out.g
+        dst[i + 2] = out.b
+        dst[i + 3] = out.a
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_opaque(img: view image.Image, target: Rgba, fill: Rgba, fuzz: f64, invert: bool) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let matched = within_fuzz(c, target, fuzz)
+        if matched != invert {
+            dst[i] = fill.r
+            dst[i + 1] = fill.g
+            dst[i + 2] = fill.b
+            dst[i + 3] = fill.a
+        } else {
+            dst[i] = c.r
+            dst[i + 1] = c.g
+            dst[i + 2] = c.b
+            dst[i + 3] = c.a
+        }
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_transparent(img: view image.Image, target: Rgba, fuzz: f64, invert: bool) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let matched = within_fuzz(c, target, fuzz)
+        let clear = if invert { !matched } else { matched }
+        dst[i] = c.r
+        dst[i + 1] = c.g
+        dst[i + 2] = c.b
+        dst[i + 3] = if clear { 0 } else { c.a }
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_colors(img: view image.Image, colors: u32) -> image.Image {
+    let target = std.num.max(colors, 2)
+    let root = std.f64.cbrt(target.to_f64())
+    let levels = std.num.clamp(std.f64.floor(root + 0.0001).to_u32(), 2, 256)
+    let lf = (levels - 1).to_f64()
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = clamp_channel(std.f64.round(img.pixels[i].to_f64() / 255.0 * lf) / lf * 255.0)
+        dst[i + 1] = clamp_channel(std.f64.round(img.pixels[i + 1].to_f64() / 255.0 * lf) / lf * 255.0)
+        dst[i + 2] = clamp_channel(std.f64.round(img.pixels[i + 2].to_f64() / 255.0 * lf) / lf * 255.0)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_alpha_mode(img: view image.Image, mode: str, bg: Rgba) -> image.Image fails { Error } {
+    let lower = std.text.ascii_lower_str(mode.trim())
+    if lower == "extract" {
+        let count = img.pixels.len()
+        let pixels: Vec<u8> = Vec.filled(count, 0)
+        let dst = pixels.slice_mut(0, count)
+        let i: u64 = 0
+        while i < count {
+            let a = img.pixels[i + 3]
+            dst[i] = a
+            dst[i + 1] = a
+            dst[i + 2] = a
+            dst[i + 3] = 255
+            i += 4
+        }
+        return image.Image { w: img.w, h: img.h, pixels: move pixels }
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let out = if lower == "off" || lower == "opaque" || lower == "set" || lower == "on" || lower == "activate" {
+            Rgba { r: c.r, g: c.g, b: c.b, a: 255 }
+        } else if lower == "transparent" {
+            Rgba { r: c.r, g: c.g, b: c.b, a: 0 }
+        } else if lower == "remove" || lower == "deactivate" {
+            mix(bg, c, c.a.to_f64() / 255.0)
+        } else if lower == "copy" {
+            c
+        } else {
+            fail .BadOption
+        }
+        dst[i] = out.r
+        dst[i + 1] = out.g
+        dst[i + 2] = out.b
+        dst[i + 3] = out.a
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

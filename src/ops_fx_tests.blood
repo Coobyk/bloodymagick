@@ -1,0 +1,110 @@
+namespace app
+
+test "fx constants and inversion" {
+    let img = blank_image(1, 1, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    let white = apply_fx(img, "1")?
+    assert white.pixels[0] == 255 && white.pixels[1] == 255 && white.pixels[2] == 255
+    let inv = apply_fx(img, "1-u")?
+    assert inv.pixels[0] == 255 && inv.pixels[1] == 0 && inv.pixels[2] == 255
+    assert inv.pixels[3] == 255
+    let half = apply_fx(img, "0.5")?
+    assert half.pixels[0] == 128 && half.pixels[3] == 255
+}
+
+test "fx channels and pixel lookup" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 1, 0, 2, Rgba { r: 255, g: 128, b: 0, a: 255 })
+    let red = apply_fx(img, "u.r")?
+    assert red.pixels[0] == 0
+    assert red.pixels[4] == 255 && red.pixels[5] == 255 && red.pixels[6] == 255
+    let p = apply_fx(img, "p{1,0}")?
+    assert p.pixels[0] == 255 && p.pixels[1] == 128 && p.pixels[2] == 0
+    assert p.pixels[4] == 255 && p.pixels[5] == 128 && p.pixels[6] == 0
+    let pg = apply_fx(img, "p{1,0}.g")?
+    assert pg.pixels[0] == 128 && pg.pixels[4] == 128
+}
+
+test "fx coordinates and dimensions" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let g = apply_fx(img, "i / w")?
+    assert g.pixels[0] == 0 && g.pixels[4] == 128
+    let gh = apply_fx(img, "max(w, h)")?
+    assert gh.pixels[0] == 255
+    let n = apply_fx(img, "n - 1")?
+    assert n.pixels[0] == 0
+    let j = apply_fx(img, "j / h")?
+    assert j.pixels[0] == 0 && j.pixels[8] == 128
+}
+
+test "fx arithmetic and functions" {
+    let img = blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let a = apply_fx(img, "1 + 0.5 * 2 - 1")?
+    assert a.pixels[0] == 255
+    let b = apply_fx(img, "(1 + 1) / 4")?
+    assert b.pixels[0] == 128
+    let c = apply_fx(img, "pow(0.5, 2)")?
+    assert c.pixels[0] == 64
+    let d = apply_fx(img, "sin(0) + cos(0)")?
+    assert d.pixels[0] == 255
+    let e = apply_fx(img, "sqrt(0.25)")?
+    assert e.pixels[0] == 128
+    let f = apply_fx(img, "abs(-0.5)")?
+    assert f.pixels[0] == 128
+    let g = apply_fx(img, "floor(0.75)")?
+    assert g.pixels[0] == 0
+    let h = apply_fx(img, "ceil(0.25)")?
+    assert h.pixels[0] == 255
+    let i = apply_fx(img, "round(0.5)")?
+    assert i.pixels[0] == 255
+    let j = apply_fx(img, "min(1, 0.5)")?
+    assert j.pixels[0] == 128
+    let k = apply_fx(img, "ln(1) + exp(0) - 1")?
+    assert k.pixels[0] == 0
+    let l = apply_fx(img, "1.5 % 1")?
+    assert l.pixels[0] == 128
+    let m = apply_fx(img, "-0.5 + 1")?
+    assert m.pixels[0] == 128
+    let n = apply_fx(img, "atan2(0, 1) + atan(0) + asin(0) + acos(1)")?
+    assert n.pixels[0] == 0
+}
+
+test "fx comparisons and ternary" {
+    let img = blank_image(1, 1, Rgba { r: 128, g: 0, b: 0, a: 255 })
+    let t = apply_fx(img, "u > 0.5 ? 1 : 0")?
+    assert t.pixels[0] == 255 && t.pixels[1] == 0 && t.pixels[2] == 0
+    let c = apply_fx(img, "u.r >= 0.5 && u.r <= 1")?
+    assert c.pixels[0] == 255 && c.pixels[1] == 255 && c.pixels[2] == 255
+    let n = apply_fx(img, "!(u.r > 1)")?
+    assert n.pixels[0] == 255
+    let eq = apply_fx(img, "0.5 == 0.5")?
+    assert eq.pixels[0] == 255
+    let ne = apply_fx(img, "0.5 != 0.5")?
+    assert ne.pixels[0] == 0
+    let orv = apply_fx(img, "0 || 0")?
+    assert orv.pixels[0] == 0
+    let andv = apply_fx(img, "1 && 0")?
+    assert andv.pixels[0] == 0
+    let or2 = apply_fx(img, "0 || 1")?
+    assert or2.pixels[0] == 255
+}
+
+test "fx alpha evaluation" {
+    let img = blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 100 })
+    let inv = apply_fx(img, "1-u")?
+    assert inv.pixels[3] == 100
+    let a = apply_fx(img, "1 - u.a")?
+    assert a.pixels[0] == 155 && a.pixels[3] == 155
+}
+
+test "fx rejects malformed expression" {
+    let img = blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let ok = try {
+        let _ = apply_fx(img, "u +")?
+        true
+    } catch {
+        Error.Malformed => false,
+        _ => ?,
+    }
+    assert !ok
+}

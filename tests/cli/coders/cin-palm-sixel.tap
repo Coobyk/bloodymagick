@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Cineon, PALM, and SIXEL coder coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.cin" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.cin" "$TMP/a-cin.ppm" >/dev/null 2>&1
+tap_eq "Cineon decodes" "64x64" "$(identify -format '%wx%h' "$TMP/a-cin.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.palm" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.palm" "$TMP/a-palm.ppm" >/dev/null 2>&1
+tap_eq "PALM decodes" "64x64" "$(identify -format '%wx%h' "$TMP/a-palm.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.sixel" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.sixel" "$TMP/a-sixel.ppm" >/dev/null 2>&1
+tap_eq "SIXEL decodes" "64x64" "$(identify -format '%wx%h' "$TMP/a-sixel.ppm" 2>/dev/null)"
+
+tap_finish

@@ -1,0 +1,108 @@
+namespace app
+
+fn pwp_test_marker(code: u8) -> u8 {
+    if code == 0xD8 { return 0xC8 }
+    if code == 0xE0 { return 0xD0 }
+    if code == 0xDB { return 0xCB }
+    if code == 0xC0 { return 0xA0 }
+    if code == 0xC4 { return 0xA4 }
+    if code == 0xDA { return 0xCA }
+    if code == 0xD9 { return 0xC9 }
+    code
+}
+
+// Rewrite a standard baseline JPEG into the SFW slide body: markers are
+// remapped to their SFW codes and the DHT segment is dropped.
+fn pwp_test_jpeg_to_sfw(jpeg: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(jpeg.len())
+    out.push_byte(0xFF)
+    out.push_byte(0xC8)
+    let at: u64 = 2
+    let copying = true
+    while at + 1 < jpeg.len() && copying {
+        let code = jpeg[at + 1]
+        if code == 0xDA {
+            out.push_byte(0xFF)
+            out.push_byte(0xCA)
+            let rest = at + 2
+            while rest < jpeg.len() {
+                if jpeg[rest] == 0xFF && rest + 1 < jpeg.len() && jpeg[rest + 1] == 0xD9 {
+                    out.push_byte(0xFF)
+                    out.push_byte(0xC9)
+                    rest += 2
+                } else {
+                    out.push_byte(jpeg[rest])
+                    rest += 1
+                }
+            }
+            copying = false
+        } else {
+            let seg_len = (jpeg[at + 2].to_u64() << 8) | jpeg[at + 3].to_u64()
+            if code != 0xC4 {
+                out.push_byte(0xFF)
+                out.push_byte(pwp_test_marker(code))
+                let i: u64 = 0
+                while i < seg_len {
+                    out.push_byte(jpeg[at + 2 + i])
+                    i += 1
+                }
+            }
+            at += 2 + seg_len
+        }
+    }
+    out.into_vec()
+}
+
+fn pwp_test_container(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_str("SFW95")
+    out.push_byte((body.len() & 255).to_u8())
+    out.push_byte(((body.len() >> 8) & 255).to_u8())
+    out.push_byte(((body.len() >> 16) & 255).to_u8())
+    let i: u64 = 0
+    while i < 9 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_str("SFW94A")
+    let j: u64 = 0
+    while j < body.len() {
+        out.push_byte(body[j])
+        j += 1
+    }
+    out.into_vec()
+}
+
+test "pwp slide decodes sfw jpeg and flips vertically" {
+    let img = blank_image(4, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let x: u32 = 0
+    while x < 4 {
+        set_px(mut dst, x, 0, 4, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        set_px(mut dst, x, 1, 4, Rgba { r: 0, g: 0, b: 255, a: 255 })
+        x += 1
+    }
+    let jpeg = image.jpeg_encode(img, 95)?
+    let body = pwp_test_jpeg_to_sfw(jpeg)
+    let container = pwp_test_container(body)
+    let decoded = decode_pwp(container)?
+    assert decoded.w == 4 && decoded.h == 2
+    let top = px(decoded, 0, 0)
+    assert top.b > 200 && top.r < 60
+    let bottom = px(decoded, 3, 1)
+    assert bottom.r > 200 && bottom.b < 60
+}
+
+test "pwp rejects malformed containers" {
+    let short: Vec<u8> = Vec.filled(4, 0)
+    let r: Result<image.Image, Error> = try { .Ok(decode_pwp(short)?) } catch { err => .Err(err) }
+    assert r is .Err(.Malformed)
+    let not_pwp = std.bytes.Bytes.with_capacity(8)
+    not_pwp.push_str("NOPE95")
+    let r2: Result<image.Image, Error> = try { .Ok(decode_pwp(not_pwp.into_vec())?) } catch { err => .Err(err) }
+    assert r2 is .Err(.Malformed)
+    let empty = std.bytes.Bytes.with_capacity(8)
+    empty.push_str("SFW95")
+    let r3: Result<image.Image, Error> = try { .Ok(decode_pwp(empty.into_vec())?) } catch { err => .Err(err) }
+    assert r3 is .Err(.Malformed)
+}

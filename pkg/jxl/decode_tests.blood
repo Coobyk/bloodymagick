@@ -1,0 +1,328 @@
+namespace jxl
+
+/// A picture that is smooth (`kind` 0), has five colors (1) or thin lines (2). From 3 on, the same
+/// with transparency.
+priv fn sample(w: u64, h: u64, kind: u64) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w)
+        let few = (x / 3 * 7 + y / 5 * 11) % 5
+        let line: u64 = if (x * 3 + y) % 17 < 4 || x % 11 == 3 { 20 } else { 240 }
+        let color = if kind % 3 == 0 {
+            [x * 5 + y % 7 * 3, y * 3 + x * y % 13, x + y * 2]
+        } else if kind % 3 == 1 { [few * 50, few * 20 + 7, 255 - few * 9] } else { [line, line, if x > w / 2 { 60 } else { line }] }
+        for v in color { px.push(v.to_u8()) }
+        px.push(if kind >= 3 { (x * 9 + y).to_u8() } else { 255 })
+    }
+    px
+}
+
+/// The profiles that a file names, one that it has to store, and none.
+priv fn profile_of(kind: u64) -> Vec<u8> {
+    let out: Option<Vec<u8>> = match kind {
+        1 => make_profile(D65, P3_PRIMARIES, curve_tag(.Srgb), .None),
+        2 | 4 => make_profile(D65, P3_PRIMARIES, curve_tag(.Power(1.5625)), .None),
+        5 => make_profile(D65, [0.64, 0.33, 0.21, 0.71, 0.15, 0.06], curve_tag(.Power(2.19921875)), .None),
+        _ => .Some([]),
+    }
+    out ?? []
+}
+
+test "lossless files come back exactly, with their profile" {
+    provide { std.tasks.PoolTasks } {
+        for kind in 0..6u64 {
+            // One group, and groups that the edges cut.
+            for (w, h) in [(9u64, 7u64), (1030, 3), (3, 1030)] {
+                let px = sample(w, h, kind)
+                let icc = profile_of(kind)
+                let file = encode(px, w.to_u32(), h.to_u32(), 0.0, icc)?
+                let info = probe(file, w * h)?
+                assert info.width.to_u64() == w && info.height.to_u64() == h && info.icc == icc
+                let back = decode(file, w * h)?
+                assert back.width.to_u64() == w && back.height.to_u64() == h
+                assert back.rgba == px && back.icc == icc
+            }
+        }
+    }
+}
+
+test "lossy files come back close, in their own colors" {
+    provide { std.tasks.PoolTasks } {
+        for kind in [0u64, 1, 2, 5] {
+            for (w, h) in [(70u64, 40u64), (300, 20)] {
+                let px = sample(w, h, kind)
+                for i in 0..px.len() {
+                    // Smooth enough for a tight limit, away from the edges of what the colors can hold.
+                    if i % 4 != 3 { px[i] = (90 + (i / 4 % w + i / 4 / w) * 80 / (w + h) + i % 4 * 10).to_u8() }
+                }
+                let back = decode(encode(px, w.to_u32(), h.to_u32(), 0.5, profile_of(kind))?, w * h)?
+                assert back.icc == profile_of(kind)
+                for i in 0..px.len() {
+                    let off = (px[i].to_i32() - back.rgba[i].to_i32()).abs()
+                    assert off <= (if i % 4 == 3 { 0 } else { 4 })
+                }
+            }
+        }
+    }
+}
+
+priv fn refusal(file: [u8], max_pixels: u64) -> Option<DecodeError> needs { std.tasks.Tasks } {
+    match try decode(file, max_pixels) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "says why it can't decode a file" {
+    provide { std.tasks.PoolTasks } {
+        let file = encode(sample(30, 20, 0), 30, 20, 1.0, b"")?
+        assert refusal(file, 600) == .None
+        assert refusal(file, 599) == .Some(.TooLarge)
+        assert refusal(b"", 600) == .Some(.Malformed)
+        assert refusal(b"\x89PNG\r\n\x1a\n", 600) == .Some(.Malformed)
+        for n in 2..file.len() { assert refusal(file[..n], 600) == .Some(.Malformed) }
+    }
+}
+
+test "inks look as their profile says" {
+    // L*, a* and b* for no ink and for all of each of four, without curves. Black goes to L* 0, cyan
+    // to a* -64.
+    let lut = b"mft1\0\0\0\0\x04\x03\x02\0".to_vec()
+    for _ in 0..36u64 { lut.push(0) }
+    let line: Vec<u8> = []
+    for i in 0..256u64 { line.push(i.to_u8()) }
+    for _ in 0..4u64 { lut.append_copy(line) }
+    for i in 0..16u64 {
+        lut.push(if i % 2 == 1 { 0 } else { 255 })
+        lut.push(if i / 8 == 1 { 64 } else { 128 })
+        lut.push(128)
+    }
+    for _ in 0..3u64 { lut.append_copy(line) }
+    let icc: Vec<u8> = []
+    push_big_endian((144 + lut.len()).to_u32(), 4, mut icc)
+    icc.append_copy(b"\0\0\0\0\x02\0\0\0prtrCMYKLab ")
+    for _ in 24..36u64 { icc.push(0) }
+    icc.append_copy(b"acsp")
+    for _ in 40..128u64 { icc.push(0) }
+    push_big_endian(1, 4, mut icc)
+    icc.append_copy(b"A2B0")
+    push_big_endian(144, 4, mut icc)
+    push_big_endian(lut.len().to_u32(), 4, mut icc)
+    icc.append_copy(lut)
+    let .Some(inks) = inks_of(icc) else { assert false }
+    // An L* of 50 is 119 in sRGB, and one of 100 with an a* of -64 is far too green for it.
+    for (cyan, black, expected) in [(0.0f32, 0.0f32, [255i32, 255, 255]), (0.0, 1.0, [0, 0, 0]), (0.0, 0.5, [119, 119, 119])] {
+        let v = inks.on_screen([cyan, 0.0, 0.0, black])
+        for c in 0..3u64 { assert ((v[c] * 255.0).to_i32() - expected[c]).abs() <= 1 }
+    }
+    let green = inks.on_screen([1.0, 0.0, 0.0, 0.0])
+    assert green[0] < 0.75 && green[1] > 1.0
+    assert inks_of(icc[..icc.len() - 1]) is .None
+}
+
+priv const CONTAINER: [u8; 12] = b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"
+
+priv fn add_box(name: [u8], body: [u8], mut file: Vec<u8>) {
+    let size = body.len() + 8
+    for shift in [24u64, 16, 8, 0] { file.push((size >> shift).to_u8()) }
+    file.append_copy(name.to_vec())
+    file.append_copy(body.to_vec())
+}
+
+test "containers hold a file whole or in parts" {
+    provide { std.tasks.PoolTasks } {
+        let px = sample(30, 20, 5)
+        let file = encode(px, 30, 20, 0.0, b"")?
+        let whole = CONTAINER.to_vec()
+        add_box(b"ftyp", b"jxl \x00\x00\x00\x00jxl ", mut whole)
+        add_box(b"jxlc", file, mut whole)
+        assert decode(whole, 600)?.rgba == px
+
+        let parts = CONTAINER.to_vec()
+        let first = b"\x00\x00\x00\x00".to_vec()
+        first.append_copy(file[..25].to_vec())
+        let last = b"\x80\x00\x00\x01".to_vec()
+        last.append_copy(file[25..].to_vec())
+        add_box(b"jxlp", first, mut parts)
+        add_box(b"Exif", b"\x00\x00\x00\x00", mut parts)
+        add_box(b"jxlp", last, mut parts)
+        assert decode(parts, 600)?.rgba == px
+        assert refusal(CONTAINER.to_vec(), 600) == .Some(.Malformed)
+    }
+}
+
+/// Empty if there is nothing to show.
+priv fn part(file: [u8], max_pixels: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { DecodeError } {
+    if decode_part(file, max_pixels)? is .Some(picture) { picture.rgba.clone() } else { [] }
+}
+
+test "the first bytes of a file show what is there" {
+    provide { std.tasks.PoolTasks } {
+        let (w, h) = (2100u64, 24u64)
+        let px = sample(w, h, 2)
+        let file = encode(px, w.to_u32(), h.to_u32(), 0.0, b"")?
+        assert part(file[..20], w * h)?.len() == 0
+        assert part(file, w * h)? == px
+        // Without its last byte the file lacks a group. Pixels are the original ones or clear.
+        let most = part(file[..file.len() - 1], w * h)?
+        assert most.len() == px.len()
+        let clear: u64 = 0
+        for i in 0..w * h {
+            if most[i * 4 + 3] == 0 { clear += 1 } else { assert most[i * 4..i * 4 + 4] == px[i * 4..i * 4 + 4] }
+        }
+        assert clear > 0 && clear < w * h
+
+        // Lossy files have blurred parts instead, which is close for a smooth picture with a faint grid. Without the
+        // grid, nothing would be missing.
+        for i in 0..px.len() {
+            if i % 4 != 3 { px[i] = (90 + (i / 4 % w + i / 4 / w) * 80 / (w + h) + i % 4 * 10 + (i / 4 % w + i / 4 / w) % 2 * 4).to_u8() }
+        }
+        // [[encode]] would return an exact one, which is smaller here.
+        let lossy = encode_as<u8>(px, w, h, 0.5, b"", .None, false, std.u64.MAX, .None) ?? []
+        let blurred = part(lossy[..lossy.len() - 1], w * h)?
+        assert blurred.len() == px.len()
+        assert blurred != decode(lossy, w * h)?.rgba
+        for i in 0..px.len() { assert (px[i].to_i32() - blurred[i].to_i32()).abs() <= 6 }
+    }
+}
+
+test "damaged files fail instead of trapping" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 88_172_645_463_325_252
+        for kind in 0..6u64 {
+            for distance in [0.0f32, 0.5, 6.0] {
+                let file = encode(sample(70, 40, kind), 70, 40, distance, profile_of(kind))?
+                for round in 0..150u64 {
+                    seed ^= seed << 13
+                    seed ^= seed >> 7
+                    seed ^= seed << 17
+                    let damaged = file.clone()
+                    // Half of it goes to the headers.
+                    let at = (seed >> 20) % (if round % 2 == 0 { std.num.min(file.len(), 60) } else { file.len() })
+                    damaged[at] ^= 1u8 << (seed % 8).to_u8()
+                    let _ = refusal(damaged, 2800)
+                }
+            }
+        }
+    }
+}
+
+test "JPEG files come back byte for byte" {
+    provide { std.tasks.PoolTasks } {
+        // 24 by 16 pixels in progressive scans, with half the color samples.
+        let file: Vec<u8> = []
+        for part in [
+            b"\xff\xd8\xff\xe0\x00\x10\x4a\x46\x49\x46\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00\x43\x00\x0d\x09\x0a",
+            b"\x0b\x0a\x08\x0d\x0b\x0a\x0b\x0e\x0e\x0d\x0f\x13\x20\x15\x13\x12\x12\x13\x27\x1c\x1e\x17\x20\x2e\x29\x31\x30\x2e",
+            b"\x29\x2d\x2c\x33\x3a\x4a\x3e\x33\x36\x46\x37\x2c\x2d\x40\x57\x41\x46\x4c\x4e\x52\x53\x52\x32\x3e\x5a\x61\x5a\x50",
+            b"\x60\x4a\x51\x52\x4f\xff\xdb\x00\x43\x01\x0e\x0e\x0e\x13\x11\x13\x26\x15\x15\x26\x4f\x35\x2d\x35\x4f\x4f\x4f\x4f",
+            b"\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f",
+            b"\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\x4f\xff\xc2\x00\x11\x08\x00\x10\x00\x18\x03",
+            b"\x01\x21\x00\x02\x11\x01\x03\x11\x01\xff\xc4\x00\x17\x00\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            b"\x00\x00\x04\x00\x03\x05\xff\xc4\x00\x18\x01\x00\x03\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
+            b"\x03\x05\x02\x06\xff\xda\x00\x0c\x03\x01\x00\x02\x10\x03\x10\x00\x00\x01\xe2\xa8\xed\x10\xa5\xb2\x17\xce\xa2\x55",
+            b"\x4f\xff\xc4\x00\x17\x10\x00\x03\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x03\x02\xff\xda",
+            b"\x00\x08\x01\x01\x00\x01\x05\x02\xcc\xc5\x21\x4c\xc4\xc5\x31\x4c\xff\xc4\x00\x17\x11\x01\x01\x01\x01\x00\x00\x00",
+            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x02\x21\xff\xda\x00\x08\x01\x03\x01\x01\x3f\x01\x25\xb0\xbc\x85\x2c",
+            b"\x27\x2f\xff\xc4\x00\x1a\x11\x00\x03\x00\x03\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x11\x12",
+            b"\x22\x42\xff\xda\x00\x08\x01\x02\x01\x01\x3f\x01\x89\x54\xb2\xcd\x67\xcc\x8a\xb9\x45\x5c\xe7\xa3\xff\xc4\x00\x16",
+            b"\x10\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10\x20\x31\xff\xda\x00\x08\x01\x01\x00\x06",
+            b"\x3f\x02\x11\x3f\xff\xc4\x00\x1a\x10\x00\x02\x02\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x11",
+            b"\x41\x21\x51\x61\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x21\xe2\x2a\xc5\xd4\x8c\x13\x05\xcd\x1b\x11\xff\xda\x00\x0c",
+            b"\x03\x01\x00\x02\x00\x03\x00\x00\x00\x10\xe3\xfe\xff\xc4\x00\x18\x11\x00\x03\x01\x01\x00\x00\x00\x00\x00\x00\x00",
+            b"\x00\x00\x00\x00\x00\x00\x01\x11\x31\x21\xff\xda\x00\x08\x01\x03\x01\x01\x3f\x10\x94\x19\xa6\x74\x19\x93\xff\xc4",
+            b"\x00\x1f\x11\x01\x00\x02\x02\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x31\x11\x41\x21\x51\x61\x81",
+            b"\xb1\xc1\xf0\xff\xda\x00\x08\x01\x02\x01\x01\x3f\x10\xd2\x08\xa3\x61\xce\xbd\x3f\x6a\x0e\x36\xad\xf0\x4a\x48\xbd",
+            b"\x5c\x76\x33\x9e\x04\xff\xc4\x00\x1a\x10\x00\x03\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
+            b"\x11\x21\x31\x41\x81\xff\xda\x00\x08\x01\x01\x00\x01\x3f\x10\xa4\x0b\x2a\x91\x1e\xb3\xe0\x4a\xa6\x11\x79\x73\x7c",
+        ] { file.append_copy(part.to_vec()) }
+        file.append_copy(b"\x46\xdd\x33\x8b\x12\x3f\xff\xd9".to_vec())
+        let packed = encode_jpeg(file, 24 * 16) ?? []
+        assert packed.len() > 0
+        assert decode_jpeg(packed, 24 * 16)? == .Some(file.clone())
+        assert decode(packed, 24 * 16)?.width == 24
+        assert encode_jpeg(file, 24 * 16 - 1) is .None
+        assert encode_jpeg(packed, 24 * 16) is .None
+
+        for n in 0..file.len() { assert encode_jpeg(file[..n], 24 * 16) is .None }
+        // Whatever a damaged file still packs to has to restore that one.
+        for i in 0..file.len() {
+            let damaged = file.clone()
+            damaged[i] ^= 1u8 << (i % 8).to_u8()
+            if encode_jpeg(damaged, 10_000) is .Some(other) { assert decode_jpeg(other, 10_000)? == .Some(damaged.clone()) }
+        }
+
+        // One of its scans twice, which only takes time.
+        let scan = b"\xff\xda\x00\x08\x01\x01\x00\x01\x05\x02\xcc\xc5\x21\x4c\xc4\xc5\x31\x4c"
+        let at = for i in 0..file.len() { if has(file, i, scan) { break i } } else { file.len() }
+        let twice = file[..at].to_vec()
+        twice.append_copy(scan.to_vec())
+        twice.append_copy(file[at..].to_vec())
+        assert encode_jpeg(twice, 24 * 16) is .None
+        let parsed = read_jpeg(file, 24 * 16)?
+        assert write_jpeg(parsed.rest, parsed.grid, parsed.blocks)? == file
+        parsed.rest.markers[parsed.rest.markers.len() - 1] = 0xda
+        parsed.rest.markers.push(0xd9)
+        parsed.rest.scans.push(parsed.rest.scans[1].clone())
+        let restored = try { write_jpeg(parsed.rest, parsed.grid, parsed.blocks)?.len() > 0 } catch {
+            DecodeError.Malformed => false,
+            DecodeError.Unsupported | DecodeError.TooLarge => true,
+        }
+        assert !restored
+    }
+}
+
+/// An animation of 16 by 16 pixels where each picture has `below` more frames under it.
+priv fn piled(shown: u64, below: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let px = Vec.filled<u8>(16 * 16 * 4, 255)
+    let out = BitWriter.new()
+    let (_, colors) = looks([], .None, 0.0, false)
+    write_image_header(16, 16, false, false, false, colors, .Some(0), mut out)
+    out.align()
+    for n in 0..shown * (below + 1) {
+        let ends = n % (below + 1) == below
+        let turn = Turn { ticks: if ends { 10 } else { 0 }, last: n + 1 == shown * (below + 1), area: .None, first: n == 0, added: false }
+        encode_lossless<u8>(px, 16, 16, false, std.u64.MAX, .Some(turn), mut out)
+        out.align()
+    }
+    out.bytes.clone()
+}
+
+test "files that would take too long are refused" {
+    provide { std.tasks.PoolTasks } {
+        assert decode(piled(1, 400), 256)?.rgba[0] == 255
+        assert refusal(piled(1, 700), 256) is .Some(.Unsupported)
+        // The frames of all pictures count together.
+        let all = frames(piled(4, 200), 256)?
+        let seen = 0u64
+        let refused = try {
+            while all.next()? is .Some(_) { seen += 1 }
+            false
+        } catch {
+            DecodeError.Unsupported => true,
+            DecodeError.Malformed | DecodeError.TooLarge => false,
+        }
+        assert refused && seen > 0 && seen < 4
+    }
+}
+
+/// Encodes and decodes on one thread. That this has no `needs` shows that callers can do without `Tasks`.
+priv fn both_ways_on_one_thread(px: [u8], w: u64, h: u64, distance: f32) -> (Vec<u8>, Vec<u8>) fails { Error, DecodeError } {
+    provide { std.tasks.Tasks.Deterministic } {
+        let file = encode(px, w.to_u32(), h.to_u32(), distance, b"")?
+        let back = decode(file, w * h)?.rgba
+        (file, back)
+    }
+}
+
+test "one thread and many make the same files and pixels" {
+    // Several groups in both directions: 1024x1024 for the lossless file, and 256x256 for the others.
+    for (w, h, distance) in [(1100u64, 1030u64, 0.0f32), (600, 530, 1.0)] {
+        let px = sample(w, h, 0)
+        let (file, back) = both_ways_on_one_thread(px, w, h, distance)?
+        provide { std.tasks.PoolTasks } {
+            assert encode(px, w.to_u32(), h.to_u32(), distance, b"")? == file
+            assert decode(file, w * h)?.rgba == back
+        }
+    }
+}

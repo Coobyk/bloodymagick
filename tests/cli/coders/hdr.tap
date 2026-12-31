@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Radiance HDR coder coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.hdr" >/dev/null 2>&1
+tap_eq "HDR encode keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/a.hdr" 2>/dev/null)"
+
+"$MAGICK" "$TMP/a.hdr" "$TMP/a-hdr.ppm" >/dev/null 2>&1
+tap_eq "HDR decodes" "64x64" "$(identify -format '%wx%h' "$TMP/a-hdr.ppm" 2>/dev/null)"
+tap_run "HDR decodes to a non-empty image" test -s "$TMP/a-hdr.ppm"
+
+tap_finish

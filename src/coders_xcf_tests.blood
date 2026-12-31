@@ -1,0 +1,163 @@
+namespace app
+
+test "xcf roundtrips rgba across tile boundaries" {
+    let img = blank_image(70, 66, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 70, Rgba { r: 10, g: 20, b: 30, a: 40 })
+    set_px(mut dst, 63, 63, 70, Rgba { r: 50, g: 60, b: 70, a: 80 })
+    set_px(mut dst, 64, 0, 70, Rgba { r: 90, g: 100, b: 110, a: 120 })
+    set_px(mut dst, 0, 64, 70, Rgba { r: 130, g: 140, b: 150, a: 160 })
+    set_px(mut dst, 69, 65, 70, Rgba { r: 170, g: 180, b: 190, a: 200 })
+    let encoded = encode_xcf(img)?
+    let decoded = decode_xcf(encoded)?
+    assert decoded.w == 70 && decoded.h == 66
+    assert decoded.pixels.len() == img.pixels.len()
+    let i: u64 = 0
+    let same = true
+    while i < img.pixels.len() {
+        if decoded.pixels[i] != img.pixels[i] { same = false }
+        i += 1
+    }
+    assert same
+}
+
+test "xcf decodes synthesized rle rgb 8-bit" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("gimp xcf v001")
+    out.push_byte(0)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    out.push_u32_be(0)
+    out.push_u32_be(17)
+    out.push_u32_be(1)
+    out.push_byte(1)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let layer_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let layer_off = out.len().to_u32()
+    out.put_u32_be(layer_ptr_pos, layer_off)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    out.push_u32_be(0)
+    out.push_u32_be(2)
+    out.push_byte('L')
+    out.push_byte(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let hierarchy_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let hierarchy_off = out.len().to_u32()
+    out.put_u32_be(hierarchy_ptr_pos, hierarchy_off)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    out.push_u32_be(4)
+    let level_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let level_off = out.len().to_u32()
+    out.put_u32_be(level_ptr_pos, level_off)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    let tile_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let tile_off = out.len().to_u32()
+    out.put_u32_be(tile_ptr_pos, tile_off)
+    out.push_byte(252)
+    out.push_byte(10)
+    out.push_byte(20)
+    out.push_byte(30)
+    out.push_byte(40)
+    out.push_byte(252)
+    out.push_byte(50)
+    out.push_byte(60)
+    out.push_byte(70)
+    out.push_byte(80)
+    out.push_byte(3)
+    out.push_byte(90)
+    out.push_byte(3)
+    out.push_byte(255)
+    let decoded = decode_xcf(out.into_vec())?
+    assert decoded.w == 2 && decoded.h == 2
+    let p0 = px(decoded, 0, 0)
+    assert p0.r == 10 && p0.g == 50 && p0.b == 90 && p0.a == 255
+    let p1 = px(decoded, 1, 0)
+    assert p1.r == 20 && p1.g == 60 && p1.b == 90 && p1.a == 255
+    let p2 = px(decoded, 0, 1)
+    assert p2.r == 30 && p2.g == 70 && p2.b == 90 && p2.a == 255
+    let p3 = px(decoded, 1, 1)
+    assert p3.r == 40 && p3.g == 80 && p3.b == 90 && p3.a == 255
+}
+
+test "xcf decodes synthesized rle gray 8-bit" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("gimp xcf v001")
+    out.push_byte(0)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    out.push_u32_be(1)
+    out.push_u32_be(17)
+    out.push_u32_be(1)
+    out.push_byte(1)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let layer_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let layer_off = out.len().to_u32()
+    out.put_u32_be(layer_ptr_pos, layer_off)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    out.push_u32_be(1)
+    out.push_u32_be(2)
+    out.push_byte('G')
+    out.push_byte(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let hierarchy_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let hierarchy_off = out.len().to_u32()
+    out.put_u32_be(hierarchy_ptr_pos, hierarchy_off)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    out.push_u32_be(1)
+    let level_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let level_off = out.len().to_u32()
+    out.put_u32_be(level_ptr_pos, level_off)
+    out.push_u32_be(2)
+    out.push_u32_be(2)
+    let tile_ptr_pos = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let tile_off = out.len().to_u32()
+    out.put_u32_be(tile_ptr_pos, tile_off)
+    out.push_byte(128)
+    out.push_u16_be(4)
+    out.push_byte(10)
+    out.push_byte(20)
+    out.push_byte(30)
+    out.push_byte(40)
+    let decoded = decode_xcf(out.into_vec())?
+    assert decoded.w == 2 && decoded.h == 2
+    assert px(decoded, 0, 0) == Rgba { r: 10, g: 10, b: 10, a: 255 }
+    assert px(decoded, 1, 0) == Rgba { r: 20, g: 20, b: 20, a: 255 }
+    assert px(decoded, 0, 1) == Rgba { r: 30, g: 30, b: 30, a: 255 }
+    assert px(decoded, 1, 1) == Rgba { r: 40, g: 40, b: 40, a: 255 }
+}
+
+test "xcf rejects non-xcf and truncated input" {
+    let text = std.bytes.of_str("not an xcf file at all, just some text")
+    let outcome: Result<image.Image, Error> = try { .Ok(decode_xcf(text)?) } catch { err => .Err(err) }
+    assert outcome is .Err(.UnsupportedFormat)
+    let short = std.bytes.of_str("gimp xcf")
+    let short_outcome: Result<image.Image, Error> = try { .Ok(decode_xcf(short)?) } catch { err => .Err(err) }
+    assert short_outcome is .Err(.Malformed)
+}

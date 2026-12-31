@@ -1,0 +1,233 @@
+namespace app
+
+fn fm_images_equal(a: view image.Image, b: view image.Image) -> bool {
+    if a.w != b.w || a.h != b.h { return false }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn fm_images_differ(a: view image.Image, b: view image.Image) -> bool {
+    if a.w != b.w || a.h != b.h { return true }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] { return true }
+        i += 1
+    }
+    false
+}
+
+test "median removes an isolated impulse" {
+    let img = blank_image(5, 5, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let dst = img.pixels.slice_mut(0, 100)
+    set_px(mut dst, 2, 2, 5, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let m = apply_median(img, 3.0)?
+    assert m.w == 5 && m.h == 5
+    let center = px(m, 2, 2)
+    assert center.r == 10 && center.g == 20 && center.b == 30 && center.a == 255
+    assert px(m, 0, 0).r == 10
+}
+
+test "median radius one is identity" {
+    let img = blank_image(4, 4, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let dst = img.pixels.slice_mut(0, 64)
+    set_px(mut dst, 1, 1, 4, Rgba { r: 200, g: 100, b: 50, a: 128 })
+    let m = apply_median(img, 1.0)?
+    assert fm_images_equal(m, img)
+}
+
+test "median rejects a negative radius" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_median(img, -1.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "unsharp leaves a flat image unchanged" {
+    let img = blank_image(4, 4, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let u = apply_unsharp(img, 0.0, 1.0, 1.5, 0.0)?
+    assert fm_images_equal(u, img)
+}
+
+test "unsharp threshold suppresses low-contrast detail" {
+    let img = blank_image(5, 1, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 20)
+    set_px(mut dst, 2, 0, 5, Rgba { r: 120, g: 120, b: 120, a: 255 })
+    let u = apply_unsharp(img, 0.0, 1.0, 1.5, 1.0)?
+    assert px(u, 2, 0).r == 120
+    assert px(u, 1, 0).r == 100
+}
+
+test "unsharp increases local contrast above zero threshold" {
+    let img = blank_image(7, 1, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 28)
+    set_px(mut dst, 3, 0, 7, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let u = apply_unsharp(img, 0.0, 1.0, 2.0, 0.0)?
+    assert px(u, 3, 0).r == 255
+    assert px(u, 2, 0).r < 100
+    assert px(u, 3, 0).a == 255
+}
+
+test "motion blur leaves a flat image unchanged" {
+    let img = blank_image(8, 8, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let mb = apply_motion_blur(img, 0.0, 1.0, 30.0)?
+    assert mb.w == 8 && mb.h == 8
+    let p = px(mb, 4, 4)
+    assert p.r == 100 && p.g == 150 && p.b == 200 && p.a == 255
+}
+
+test "motion blur smears along the horizontal axis at angle zero" {
+    let img = blank_image(9, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 36)
+    set_px(mut dst, 4, 0, 9, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let mb = apply_motion_blur(img, 0.0, 1.0, 0.0)?
+    assert px(mb, 4, 0).r < 255
+    assert px(mb, 4, 0).r > 0
+}
+
+test "motion blur rejects a negative sigma" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_motion_blur(img, 0.0, -1.0, 0.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "radial blur leaves a flat image unchanged" {
+    let img = blank_image(7, 7, Rgba { r: 80, g: 120, b: 160, a: 255 })
+    let rb = apply_radial_blur(img, 45.0)?
+    assert fm_images_equal(rb, img)
+}
+
+test "radial blur is identity at zero angle" {
+    let img = blank_image(7, 7, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    let y: u32 = 0
+    while y < 7 {
+        let x: u32 = 0
+        while x < 7 {
+            if x < 4 { set_px(mut dst, x, y, 7, Rgba { r: 255, g: 255, b: 255, a: 255 }) }
+            x += 1
+        }
+        y += 1
+    }
+    let rb = apply_radial_blur(img, 0.0)?
+    assert fm_images_equal(rb, img)
+}
+
+test "radial blur preserves centre and mixes outer pixels" {
+    let img = blank_image(7, 7, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    let y: u32 = 0
+    while y < 7 {
+        let x: u32 = 0
+        while x < 7 {
+            if y < 3 { set_px(mut dst, x, y, 7, Rgba { r: 255, g: 255, b: 255, a: 255 }) }
+            x += 1
+        }
+        y += 1
+    }
+    let rb = apply_radial_blur(img, 180.0)?
+    assert rb.w == 7 && rb.h == 7
+    assert px(rb, 3, 3).r == 0
+    assert px(rb, 5, 1).r < 255
+    assert px(rb, 5, 1).r > 0
+}
+
+test "spin blur matches radial blur and preserves dimensions" {
+    let img = blank_image(7, 7, Rgba { r: 40, g: 60, b: 80, a: 255 })
+    let spin = apply_spin_blur(img, 30.0)?
+    let rad = apply_radial_blur(img, 30.0)?
+    assert spin.w == 7 && spin.h == 7
+    assert fm_images_equal(spin, rad)
+}
+
+test "noise with zero amount is identity for every kind" {
+    let img = blank_image(4, 4, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    assert fm_images_equal(apply_noise(img, "Add", 0.0, 7)?, img)
+    assert fm_images_equal(apply_noise(img, "Uniform", 0.0, 7)?, img)
+    assert fm_images_equal(apply_noise(img, "Gaussian", 0.0, 7)?, img)
+    assert fm_images_equal(apply_noise(img, "Multiplicative", 0.0, 7)?, img)
+    assert fm_images_equal(apply_noise(img, "Poisson", 0.0, 7)?, img)
+    assert fm_images_equal(apply_noise(img, "Impulse", 0.0, 7)?, img)
+}
+
+test "noise is deterministic for a seed and varies across seeds" {
+    let img = blank_image(8, 8, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let a = apply_noise(img, "Uniform", 1.0, 42)?
+    let b = apply_noise(img, "Uniform", 1.0, 42)?
+    let c = apply_noise(img, "Uniform", 1.0, 43)?
+    assert fm_images_equal(a, b)
+    assert fm_images_differ(a, c)
+    assert fm_images_differ(a, img)
+}
+
+test "noise produces Gaussian and multiplicative perturbations" {
+    let img = blank_image(8, 8, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let g = apply_noise(img, "Gaussian", 1.0, 9)?
+    let m = apply_noise(img, "Multiplicative", 1.0, 9)?
+    assert fm_images_differ(g, img)
+    assert fm_images_differ(m, img)
+}
+
+test "impulse noise replaces pixels with black or white" {
+    let img = blank_image(32, 32, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let n = apply_noise(img, "impulse", 1.0, 123)?
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < n.pixels.len() {
+        if n.pixels[i] == 0 || n.pixels[i] == 250 || n.pixels[i] == 255 { hits += 1 }
+        i += 4
+    }
+    assert hits > 0
+}
+
+test "poisson noise perturbs pixels and rejects a negative amount" {
+    let img = blank_image(16, 16, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let n = apply_noise(img, "Poisson", 1.0, 3)?
+    assert fm_images_differ(n, img)
+    let r: Result<image.Image, Error> = try { .Ok(apply_noise(img, "Poisson", -1.0, 3)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+    let u: Result<image.Image, Error> = try { .Ok(apply_noise(img, "bogus", 1.0, 3)?) } catch { err => .Err(err) }
+    assert u is .Err(.BadOption)
+}
+
+test "vignette preserves the centre and darkens the corners" {
+    let img = blank_image(9, 9, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    let v = apply_vignette(img, 0.0, 1.0, 0.0, 0.0)?
+    assert v.w == 9 && v.h == 9
+    let center = px(v, 4, 4)
+    assert center.r == 199 && center.g == 100 && center.b == 50 && center.a == 255
+    let corner = px(v, 0, 0)
+    assert corner.r < 60
+    assert corner.g < 30
+    assert corner.b < 15
+}
+
+test "vignette rejects invalid parameters" {
+    let img = blank_image(4, 4, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_vignette(img, 0.0, -1.0, 0.0, 0.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "oil paint leaves a uniform image unchanged" {
+    let img = blank_image(8, 8, Rgba { r: 80, g: 120, b: 160, a: 255 })
+    let o = apply_oil_paint(img, 2.0)?
+    assert o.w == 8 && o.h == 8
+    assert fm_images_equal(o, img)
+}
+
+test "oil paint removes an isolated impulse" {
+    let img = blank_image(9, 9, Rgba { r: 50, g: 50, b: 50, a: 255 })
+    let dst = img.pixels.slice_mut(0, 324)
+    set_px(mut dst, 4, 4, 9, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let o = apply_oil_paint(img, 2.0)?
+    let p = px(o, 4, 4)
+    assert p.r == 50 && p.g == 50 && p.b == 50 && p.a == 255
+}
+
+test "oil paint rejects a negative radius" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_oil_paint(img, -2.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}

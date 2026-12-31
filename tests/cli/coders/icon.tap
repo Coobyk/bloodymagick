@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/icon.tap for supported ICO paths.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" -size 16x16 'xc:#336699' "$TMP/icon.png" >/dev/null 2>&1
+"$MAGICK" "$TMP/icon.png" "$TMP/icon.ico" >/dev/null 2>&1
+tap_eq "ICO dimensions" "16x16" "$(identify -format '%wx%h' "$TMP/icon.ico" 2>/dev/null)"
+
+"$MAGICK" "$TMP/icon.png" "$TMP/icon.ppm" >/dev/null 2>&1
+"$MAGICK" "$TMP/icon.ico" "$TMP/icon-out.ppm" >/dev/null 2>&1
+tap_run "solid ICO round trips" "$MAGICK" compare "$TMP/icon.ppm" "$TMP/icon-out.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.ico" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker.ico" "$TMP/checker-out.ppm" >/dev/null 2>&1
+tap_run "palette ICO round trips" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/checker-out.ppm"
+
+tap_finish

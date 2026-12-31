@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/gif.tap for single-frame GIF support.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" -size 8x8 xc:red "$TMP/solid.png" >/dev/null 2>&1
+"$MAGICK" "$TMP/solid.png" "$TMP/solid.ppm" >/dev/null 2>&1
+"$MAGICK" "$TMP/solid.png" "$TMP/solid.gif" >/dev/null 2>&1
+"$MAGICK" "$TMP/solid.gif" "$TMP/solid-gif.ppm" >/dev/null 2>&1
+tap_eq "palette GIF dimensions" "8x8" "$(identify -format '%wx%h' "$TMP/solid.gif" 2>/dev/null)"
+tap_run "palette GIF round trips" "$MAGICK" compare "$TMP/solid.ppm" "$TMP/solid-gif.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.gif" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker.gif" "$TMP/checker-gif.ppm" >/dev/null 2>&1
+tap_run "four-color GIF round trips" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/checker-gif.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" -negate "$TMP/neg.png" >/dev/null 2>&1
+"$MAGICK" "$TMP/neg.png" "$TMP/neg.ppm" >/dev/null 2>&1
+"$MAGICK" "$TMP/neg.png" "$TMP/neg.gif" >/dev/null 2>&1
+"$MAGICK" "$TMP/neg.gif" "$TMP/neg-gif.ppm" >/dev/null 2>&1
+tap_run "GIF preserves deterministic negate output" "$MAGICK" compare "$TMP/neg.ppm" "$TMP/neg-gif.ppm"
+
+tap_finish

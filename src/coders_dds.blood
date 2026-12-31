@@ -1,0 +1,254 @@
+namespace app
+
+const DDS_HEADER_SIZE: u64 = 128
+const DDS_PF_ALPHA: u32 = 0x1
+const DDS_PF_FOURCC: u32 = 0x4
+const DDS_PF_RGB: u32 = 0x40
+const DDS_FOURCC_DXT1: u32 = 0x3154_5844
+const DDS_FOURCC_DXT3: u32 = 0x3354_5844
+const DDS_FOURCC_DXT5: u32 = 0x3554_5844
+
+fn dds_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+fn dds_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+fn dds_extract_channel(value: u32, mask: u32) -> u8 {
+    if mask == 0 { return 0 }
+    let shift: u32 = 0
+    let m = mask
+    while (m & 1) == 0 { m = m >> 1; shift += 1 }
+    let bits: u32 = 0
+    let tmp = m
+    while tmp != 0 { bits += 1; tmp = tmp >> 1 }
+    if bits == 0 || bits > 32 { return 0 }
+    let max: u32 = if bits == 32 { 0xFFFF_FFFF } else { (1u32 << bits) - 1 }
+    let raw = (value >> shift) & m
+    ((raw.to_u64() * 255 + max.to_u64() / 2) / max.to_u64()).to_u8()
+}
+
+fn dds_rgb565(c: u16) -> (u8, u8, u8) {
+    let r = ((c.to_u32() >> 11) & 31) * 255 / 31
+    let g = ((c.to_u32() >> 5) & 63) * 255 / 63
+    let b = (c.to_u32() & 31) * 255 / 31
+    (r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+fn dds_color_table(c0: u16, c1: u16, four_color: bool) -> (Rgba, Rgba, Rgba, Rgba) {
+    let (r0, g0, b0) = dds_rgb565(c0)
+    let (r1, g1, b1) = dds_rgb565(c1)
+    let ca = Rgba { r: r0, g: g0, b: b0, a: 255 }
+    let cb = Rgba { r: r1, g: g1, b: b1, a: 255 }
+    if four_color {
+        let cc = Rgba {
+            r: ((2u32 * r0.to_u32() + r1.to_u32()) / 3).to_u8(),
+            g: ((2u32 * g0.to_u32() + g1.to_u32()) / 3).to_u8(),
+            b: ((2u32 * b0.to_u32() + b1.to_u32()) / 3).to_u8(),
+            a: 255,
+        }
+        let cd = Rgba {
+            r: ((r0.to_u32() + 2u32 * r1.to_u32()) / 3).to_u8(),
+            g: ((g0.to_u32() + 2u32 * g1.to_u32()) / 3).to_u8(),
+            b: ((b0.to_u32() + 2u32 * b1.to_u32()) / 3).to_u8(),
+            a: 255,
+        }
+        (ca, cb, cc, cd)
+    } else {
+        let cc = Rgba {
+            r: ((r0.to_u32() + r1.to_u32()) / 2).to_u8(),
+            g: ((g0.to_u32() + g1.to_u32()) / 2).to_u8(),
+            b: ((b0.to_u32() + b1.to_u32()) / 2).to_u8(),
+            a: 255,
+        }
+        let cd = Rgba { r: 0, g: 0, b: 0, a: 0 }
+        (ca, cb, cc, cd)
+    }
+}
+
+fn dds_pick(table: (Rgba, Rgba, Rgba, Rgba), i: u32) -> Rgba {
+    let (a, b, c, d) = table
+    if i == 0 { return a }
+    if i == 1 { return b }
+    if i == 2 { return c }
+    d
+}
+
+fn dds_dxt5_alpha(a0: u8, a1: u8, idx: u32) -> u8 {
+    if idx == 0 { return a0 }
+    if idx == 1 { return a1 }
+    let x0 = a0.to_u32()
+    let x1 = a1.to_u32()
+    if x0 > x1 {
+        if idx == 2 { return ((6 * x0 + x1) / 7).to_u8() }
+        if idx == 3 { return ((5 * x0 + 2 * x1) / 7).to_u8() }
+        if idx == 4 { return ((4 * x0 + 3 * x1) / 7).to_u8() }
+        if idx == 5 { return ((3 * x0 + 4 * x1) / 7).to_u8() }
+        if idx == 6 { return ((2 * x0 + 5 * x1) / 7).to_u8() }
+        return ((x0 + 6 * x1) / 7).to_u8()
+    }
+    if idx == 2 { return ((4 * x0 + x1) / 5).to_u8() }
+    if idx == 3 { return ((3 * x0 + 2 * x1) / 5).to_u8() }
+    if idx == 4 { return ((2 * x0 + 3 * x1) / 5).to_u8() }
+    if idx == 5 { return ((x0 + 4 * x1) / 5).to_u8() }
+    if idx == 6 { return 0 }
+    255
+}
+
+fn dds_store(mut dst: [u8], w: u32, h: u32, x: u32, y: u32, c: Rgba) {
+    if x >= w || y >= h { return }
+    let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    dst[at] = c.r
+    dst[at + 1] = c.g
+    dst[at + 2] = c.b
+    dst[at + 3] = c.a
+}
+
+fn dds_decode_block(bytes: [u8], off: u64, kind: u8, mut dst: [u8], w: u32, h: u32, x0: u32, y0: u32) {
+    let color_off = if kind == 1 { off } else { off + 8 }
+    let c0 = dds_u16_le(bytes, color_off)
+    let c1 = dds_u16_le(bytes, color_off + 2)
+    let indices = dds_u32_le(bytes, color_off + 4)
+    let four_color = kind != 1 || c0 > c1
+    let table = dds_color_table(c0, c1, four_color)
+    let i: u32 = 0
+    while i < 16 {
+        let ci = (indices >> (2 * i)) & 3
+        let base = dds_pick(table, ci)
+        let alpha: u8 = if kind == 1 {
+            base.a
+        } else if kind == 3 {
+            let nib = (bytes[off + (i / 2).to_u64()].to_u32() >> ((i % 2) * 4)) & 15
+            (nib * 17).to_u8()
+        } else {
+            let a0 = bytes[off]
+            let a1 = bytes[off + 1]
+            let abits: u64 = bytes[off + 2].to_u64()
+                | (bytes[off + 3].to_u64() << 8)
+                | (bytes[off + 4].to_u64() << 16)
+                | (bytes[off + 5].to_u64() << 24)
+                | (bytes[off + 6].to_u64() << 32)
+                | (bytes[off + 7].to_u64() << 40)
+            let aidx = ((abits >> (3u64 * i.to_u64())) & 7).to_u32()
+            dds_dxt5_alpha(a0, a1, aidx)
+        }
+        let c = Rgba { r: base.r, g: base.g, b: base.b, a: alpha }
+        dds_store(mut dst, w, h, x0 + i % 4, y0 + i / 4, c)
+        i += 1
+    }
+}
+
+pub fn decode_dds(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < DDS_HEADER_SIZE { fail .Malformed }
+    if bytes[0] != 'D' || bytes[1] != 'D' || bytes[2] != 'S' || bytes[3] != ' ' { fail .UnsupportedFormat }
+    let size = dds_u32_le(bytes, 4)
+    if size != 124 { fail .UnsupportedFormat }
+    let height = dds_u32_le(bytes, 12)
+    let width = dds_u32_le(bytes, 16)
+    if width == 0 || height == 0 { fail .Malformed }
+    let pf_size = dds_u32_le(bytes, 76)
+    if pf_size != 32 { fail .UnsupportedFormat }
+    let pf_flags = dds_u32_le(bytes, 80)
+    let fourcc = dds_u32_le(bytes, 84)
+    let bitcount = dds_u32_le(bytes, 88)
+    let rmask = dds_u32_le(bytes, 92)
+    let gmask = dds_u32_le(bytes, 96)
+    let bmask = dds_u32_le(bytes, 100)
+    let amask = dds_u32_le(bytes, 104)
+    let total = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    if (pf_flags & DDS_PF_FOURCC) != 0 {
+        let kind: u8 = if fourcc == DDS_FOURCC_DXT1 { 1 }
+            else if fourcc == DDS_FOURCC_DXT3 { 3 }
+            else if fourcc == DDS_FOURCC_DXT5 { 5 }
+            else { fail .UnsupportedFormat }
+        let block: u64 = if kind == 1 { 8 } else { 16 }
+        let bx_count = (width.to_u64() + 3) / 4
+        let by_count = (height.to_u64() + 3) / 4
+        if DDS_HEADER_SIZE + bx_count * by_count * block > bytes.len() { fail .Malformed }
+        let by: u64 = 0
+        while by < by_count {
+            let bx: u64 = 0
+            while bx < bx_count {
+                let off = DDS_HEADER_SIZE + (by * bx_count + bx) * block
+                dds_decode_block(bytes, off, kind, mut dst, width, height, (bx * 4).to_u32(), (by * 4).to_u32())
+                bx += 1
+            }
+            by += 1
+        }
+    } else if (pf_flags & DDS_PF_RGB) != 0 {
+        if bitcount != 32 && bitcount != 24 { fail .UnsupportedFormat }
+        let bpp = bitcount.to_u64() / 8
+        if DDS_HEADER_SIZE + total * bpp > bytes.len() { fail .Malformed }
+        let y: u64 = 0
+        while y < height.to_u64() {
+            let x: u64 = 0
+            while x < width.to_u64() {
+                let at = DDS_HEADER_SIZE + (y * width.to_u64() + x) * bpp
+                let value: u32 = if bpp == 4 {
+                    bytes[at].to_u32()
+                        | (bytes[at + 1].to_u32() << 8)
+                        | (bytes[at + 2].to_u32() << 16)
+                        | (bytes[at + 3].to_u32() << 24)
+                } else {
+                    bytes[at].to_u32()
+                        | (bytes[at + 1].to_u32() << 8)
+                        | (bytes[at + 2].to_u32() << 16)
+                }
+                let r = dds_extract_channel(value, rmask)
+                let g = dds_extract_channel(value, gmask)
+                let b = dds_extract_channel(value, bmask)
+                let a = if amask != 0 { dds_extract_channel(value, amask) } else { 255 }
+                dds_store(mut dst, width, height, x.to_u32(), y.to_u32(), Rgba { r: r, g: g, b: b, a: a })
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        fail .UnsupportedFormat
+    }
+    image.Image { w: width, h: height, pixels: move pixels }
+}
+
+pub fn encode_dds(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let out = std.bytes.Bytes.with_capacity(DDS_HEADER_SIZE + img.pixels.len())
+    out.push_str("DDS ")
+    out.push_u32_le(124)
+    out.push_u32_le(0x0008_100F)
+    out.push_u32_le(img.h)
+    out.push_u32_le(img.w)
+    out.push_u32_le(img.w * 4)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    let reserved: u32 = 0
+    while reserved < 11 { out.push_u32_le(0); reserved += 1 }
+    out.push_u32_le(32)
+    out.push_u32_le(DDS_PF_RGB | DDS_PF_ALPHA)
+    out.push_u32_le(0)
+    out.push_u32_le(32)
+    out.push_u32_le(0x00FF_0000)
+    out.push_u32_le(0x0000_FF00)
+    out.push_u32_le(0x0000_00FF)
+    out.push_u32_le(0xFF00_0000)
+    out.push_u32_le(0x0000_1000)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    let i: u64 = 0
+    while i < img.pixels.len() {
+        out.push_byte(img.pixels[i + 2])
+        out.push_byte(img.pixels[i + 1])
+        out.push_byte(img.pixels[i])
+        out.push_byte(img.pixels[i + 3])
+        i += 4
+    }
+    out.into_vec()
+}

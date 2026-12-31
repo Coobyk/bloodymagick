@@ -1,0 +1,261 @@
+namespace app
+
+fn hex_digit(v: u32) -> u8 {
+    let n = v & 15
+    if n < 10 { (48u32 + n).to_u8() } else { (65u32 + n - 10).to_u8() }
+}
+
+fn push_hex_byte(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(hex_digit((v >> 4).to_u32()))
+    out.push_byte(hex_digit(v.to_u32()))
+}
+
+fn txt_color_name(c: Rgba) -> Option<str> {
+    match c.rgb_u32() {
+        0x000000 => .Some("black"),
+        0xFFFFFF => .Some("white"),
+        0xFF0000 => .Some("red"),
+        0x00FF00 => .Some("lime"),
+        0x0000FF => .Some("blue"),
+        0xFFFF00 => .Some("yellow"),
+        0x00FFFF => .Some("cyan"),
+        0xFF00FF => .Some("magenta"),
+        0x808080 => .Some("gray"),
+        0xC0C0C0 => .Some("silver"),
+        0x800000 => .Some("maroon"),
+        0x808000 => .Some("olive"),
+        0x008000 => .Some("green"),
+        0x800080 => .Some("purple"),
+        0x008080 => .Some("teal"),
+        0x000080 => .Some("navy"),
+        0xFFA500 => .Some("orange"),
+        _ => .None,
+    }
+}
+
+fn xpm_color_name(c: Rgba) -> Option<str> {
+    match c.rgb_u32() {
+        0x000000 => .Some("black"),
+        0xFFFFFF => .Some("white"),
+        0xFF0000 => .Some("red"),
+        0x00FF00 => .Some("green"),
+        0x0000FF => .Some("blue"),
+        0xFFFF00 => .Some("yellow"),
+        0x00FFFF => .Some("cyan"),
+        0xFF00FF => .Some("magenta"),
+        0x808080 => .Some("gray"),
+        _ => .None,
+    }
+}
+
+fn sanitize_identifier(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 1)
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        let digit = c >= '0' && c <= '9'
+        if alpha || (digit && i > 0) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+        i += 1
+    }
+    let result = out.into_vec()
+    std.text.from_utf8_lossy(result)
+}
+
+pub fn encode_txt(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let out = std.bytes.Bytes.with_capacity(img.w.to_u64() * img.h.to_u64() * 48 + 64)
+    out.push_str("# ImageMagick pixel enumeration: ")
+    out.push_u64(img.w.to_u64())
+    out.push_byte(',')
+    out.push_u64(img.h.to_u64())
+    out.push_str(",0,255,srgb\n")
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let c = px(img, x, y)
+            out.push_u64(x.to_u64())
+            out.push_byte(',')
+            out.push_u64(y.to_u64())
+            out.push_str(": (")
+            out.push_u64(c.r.to_u64())
+            out.push_byte(',')
+            out.push_u64(c.g.to_u64())
+            out.push_byte(',')
+            out.push_u64(c.b.to_u64())
+            out.push_str(")  #")
+            push_hex_byte(mut out, c.r)
+            push_hex_byte(mut out, c.g)
+            push_hex_byte(mut out, c.b)
+            out.push_str("  ")
+            if txt_color_name(c) is .Some(name) {
+                out.push_str(name)
+            } else {
+                out.push_str("srgb(")
+                out.push_u64(c.r.to_u64())
+                out.push_byte(',')
+                out.push_u64(c.g.to_u64())
+                out.push_byte(',')
+                out.push_u64(c.b.to_u64())
+                out.push_byte(')')
+            }
+            out.push_byte('\n')
+            x += 1
+        }
+        y += 1
+    }
+    out.into_vec()
+}
+
+const XPM_CIXEL: str = " .XoO+@#$%&*=-;:>,<1234567890qwertyuipasdfghjklzxcvbnmMNBVCZASDFGHJKLPIUYTREWQ!~^/()_`'][{}|"
+
+fn xpm_symbol(index: u64, cpp: u64, mut out: std.bytes.Bytes) {
+    let n = index
+    let i: u64 = 0
+    while i < cpp {
+        out.push_byte(XPM_CIXEL.byte(n % 92))
+        n = n / 92
+        i += 1
+    }
+}
+
+fn xpm_cpp(colors: u64) -> u64 {
+    let capacity: u64 = 92
+    let cpp: u64 = 1
+    while capacity < colors {
+        capacity *= 92
+        cpp += 1
+    }
+    cpp
+}
+
+pub fn encode_xpm(img: view image.Image, raw_name: str) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let name = sanitize_identifier(raw_name)
+    let colors: Vec<Rgba> = Vec.with_capacity(32)
+    let lookup: Map<u32, u64> = Map.new<u32, u64>()
+    let pixel_count = img.w.to_u64() * img.h.to_u64()
+    let indexes: Vec<u64> = Vec.with_capacity(pixel_count)
+    let p: u64 = 0
+    while p < pixel_count {
+        let base = p * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        let key = c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) | (c.a.to_u32() << 24)
+        if lookup.lookup(key) is .Some(idx) {
+            indexes.push(idx)
+        } else {
+            let idx = colors.len()
+            colors.push(c)
+            lookup.insert(key, idx)
+            indexes.push(idx)
+        }
+        p += 1
+    }
+    let cpp = xpm_cpp(colors.len())
+    let out = std.bytes.Bytes.with_capacity(pixel_count + colors.len() * 16 + 128)
+    out.push_str("/* XPM */\nstatic char *")
+    out.push_str(name)
+    out.push_str("[] = {\n/* columns rows colors chars-per-pixel */\n\"")
+    out.push_u64(img.w.to_u64())
+    out.push_byte(' ')
+    out.push_u64(img.h.to_u64())
+    out.push_byte(' ')
+    out.push_u64(colors.len())
+    out.push_byte(' ')
+    out.push_u64(cpp)
+    out.push_str(" \",\n")
+    for i in 0..colors.len() {
+        let c = colors[i]
+        let sym = std.bytes.Bytes.with_capacity(cpp + 2)
+        xpm_symbol(i, cpp, mut sym)
+        let sym_text = sym.to_str() catch { _ => fail .Malformed }
+        out.push_byte('"')
+        out.push_str(sym_text)
+        out.push_str(" c ")
+        if c.a == 0 {
+            out.push_str("None")
+        } else if xpm_color_name(c) is .Some(color_name) {
+            out.push_str(color_name)
+        } else {
+            out.push_byte('#')
+            push_hex_byte(mut out, c.r)
+            push_hex_byte(mut out, c.g)
+            push_hex_byte(mut out, c.b)
+        }
+        out.push_str("\",\n")
+    }
+    out.push_str("/* pixels */\n")
+    let y: u32 = 0
+    while y < img.h {
+        out.push_byte('"')
+        let x: u32 = 0
+        while x < img.w {
+            let idx = indexes[y.to_u64() * img.w.to_u64() + x.to_u64()]
+            xpm_symbol(idx, cpp, mut out)
+            x += 1
+        }
+        out.push_byte('"')
+        if y + 1 < img.h { out.push_byte(',') }
+        out.push_byte('\n')
+        y += 1
+    }
+    out.push_str("};\n")
+    out.into_vec()
+}
+
+pub fn encode_xbm(img: view image.Image, raw_name: str) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let name = sanitize_identifier(raw_name)
+    let row_bytes = (img.w.to_u64() + 7) / 8
+    let out = std.bytes.Bytes.with_capacity(row_bytes * img.h.to_u64() * 6 + 128)
+    out.push_str("#define ")
+    out.push_str(name)
+    out.push_str("_width ")
+    out.push_u64(img.w.to_u64())
+    out.push_byte('\n')
+    out.push_str("#define ")
+    out.push_str(name)
+    out.push_str("_height ")
+    out.push_u64(img.h.to_u64())
+    out.push_byte('\n')
+    out.push_str("static char ")
+    out.push_str(name)
+    out.push_str("_bits[] = {\n  ")
+    let count: u64 = 0
+    let y: u32 = 0
+    while y < img.h {
+        let byte_x: u64 = 0
+        while byte_x < row_bytes {
+            let byte: u8 = 0
+            let bit: u32 = 0
+            while bit < 8 {
+                let x = byte_x * 8 + bit.to_u64()
+                if x < img.w.to_u64() {
+                    let c = px(img, x.to_u32(), y)
+                    if luma(c, true) < 127.5 {
+                        byte = byte | (128 >> bit).to_u8()
+                    }
+                }
+                bit += 1
+            }
+            out.push_str("0x")
+            out.push_byte(hex_digit((byte >> 4).to_u32()))
+            out.push_byte(hex_digit((byte & 15).to_u32()))
+            out.push_str(", ")
+            count += 1
+            if count == 12 {
+                out.push_str("\n  ")
+                count = 0
+            }
+            byte_x += 1
+        }
+        y += 1
+    }
+    out.push_str("};\n")
+    out.into_vec()
+}

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/options/colorize.tap.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+raw_bytes() {
+  od -An -v -tu1 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//'
+}
+
+actual=$("$MAGICK" -size 1x1 'xc:rgba(100,50,20,0.6)' -fill black -colorize 50 \
+  -depth 8 rgba:- 2>/dev/null | raw_bytes)
+tap_eq "colorize black 50%" "50 25 10 153" "$actual"
+
+actual=$("$MAGICK" -size 1x1 'xc:rgba(100,50,20,0.6)' -fill red -colorize 50 \
+  -depth 8 rgba:- 2>/dev/null | raw_bytes)
+tap_eq "colorize red 50%" "178 25 10 153" "$actual"
+
+actual=$("$MAGICK" -size 1x1 'xc:gray(100)' -fill red -colorize 50 \
+  -depth 8 rgba:- 2>/dev/null | raw_bytes)
+tap_eq "colorize opaque gray" "178 50 50 255" "$actual"
+
+tap_finish

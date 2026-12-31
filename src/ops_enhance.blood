@@ -1,0 +1,251 @@
+namespace app
+
+fn enh_round(value: f64) -> u8 {
+    if !(value > 0.0) { return 0 }
+    if value >= 255.0 { return 255 }
+    (value + 0.5).to_u32().to_u8()
+}
+
+fn enh_copy(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = img.pixels[i]
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn enh_equalize_map(hist: view [u64; 256]) -> [u8; 256] {
+    let cum: [u64; 256] = [0u64; 256]
+    let running: u64 = 0
+    let j: u64 = 0
+    while j < 256 {
+        running += hist[j]
+        cum[j] = running
+        j += 1
+    }
+    let out: [u8; 256] = [0u8; 256]
+    let black = cum[0]
+    let white = cum[255]
+    let k: u64 = 0
+    while k < 256 {
+        if white == black {
+            out[k] = k.to_u8()
+        } else {
+            let mapped = 255.0 * (cum[k] - black).to_f64() / (white - black).to_f64()
+            out[k] = enh_round(mapped)
+        }
+        k += 1
+    }
+    out
+}
+
+/// ImageMagick `-equalize`: histogram equalization per color channel.
+///
+/// Each of the red, green and blue channels is equalized independently
+/// against its own 256-bin histogram, matching the default channel mask of
+/// `EqualizeImage()` in MagickCore/enhance.c. Alpha is preserved.
+pub fn apply_equalize(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    if count == 0 { return enh_copy(img) }
+    let hr: [u64; 256] = [0u64; 256]
+    let hg: [u64; 256] = [0u64; 256]
+    let hb: [u64; 256] = [0u64; 256]
+    let i: u64 = 0
+    while i < count {
+        hr[img.pixels[i].to_u64()] += 1
+        hg[img.pixels[i + 1].to_u64()] += 1
+        hb[img.pixels[i + 2].to_u64()] += 1
+        i += 4
+    }
+    let mr = enh_equalize_map(hr)
+    let mg = enh_equalize_map(hg)
+    let mb = enh_equalize_map(hb)
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    i = 0
+    while i < count {
+        dst[i] = mr[img.pixels[i].to_u64()]
+        dst[i + 1] = mg[img.pixels[i + 1].to_u64()]
+        dst[i + 2] = mb[img.pixels[i + 2].to_u64()]
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn enh_stretch_value(v: u8, black: f64, white: f64) -> u8 {
+    if black == white { return v }
+    let j = v.to_f64()
+    if j < black { return 0 }
+    if j > white { return 255 }
+    enh_round(255.0 * (j - black) / (white - black))
+}
+
+/// ImageMagick `-linear-stretch black x white`.
+///
+/// `black` and `white` are pixel counts clipped from the low and high ends
+/// of the luminance histogram (the CLI converts percentages to counts), as
+/// in `LinearStretchImage()` in MagickCore/enhance.c. The resulting levels
+/// are applied to all color channels; alpha is preserved.
+pub fn apply_linear_stretch(img: view image.Image, black: f64, white: f64) -> image.Image {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return enh_copy(img) }
+    let hist: [u64; 256] = [0u64; 256]
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        hist[clamp_channel(luma(c, true)).to_u64()] += 1
+        p += 1
+    }
+    let black_point = std.f64.max(black, 0.0)
+    let white_point = std.f64.max(white, 0.0)
+    let j: u64 = 0
+    let cum: f64 = 0.0
+    while j < 255 {
+        cum += hist[j].to_f64()
+        if cum >= black_point { break }
+        j += 1
+    }
+    let black_level = j.to_f64()
+    let kw: u64 = 255
+    let cumw: f64 = 0.0
+    while kw > 0 {
+        cumw += hist[kw].to_f64()
+        if cumw >= white_point { break }
+        kw -= 1
+    }
+    let white_level = kw.to_f64()
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = enh_stretch_value(img.pixels[i], black_level, white_level)
+        dst[i + 1] = enh_stretch_value(img.pixels[i + 1], black_level, white_level)
+        dst[i + 2] = enh_stretch_value(img.pixels[i + 2], black_level, white_level)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn enh_contrast_brightness(brightness: f64, sign: f64) -> f64 {
+    let wave = 0.5 * (std.f64.sin(3.141592653589793 * (brightness - 0.5)) + 1.0)
+    let adjusted = brightness + 0.5 * sign * (wave - brightness)
+    std.f64.clamp(adjusted, 0.0, 1.0)
+}
+
+/// ImageMagick `-contrast`: enhance (positive `amount`) or reduce (negative
+/// `amount`) intensity contrast.
+///
+/// Matches `ContrastImage()` in MagickCore/enhance.c: the HSB brightness is
+/// adjusted with `b + 0.5*sign*(0.5*(sin(pi*(b-0.5))+1) - b)`, leaving hue
+/// and saturation untouched. Alpha is preserved.
+pub fn apply_contrast(img: view image.Image, amount: f64) -> image.Image {
+    let sign: f64 = if amount > 0.0 { 1.0 } else if amount < 0.0 { -1.0 } else { 0.0 }
+    if sign == 0.0 { return enh_copy(img) }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i].to_f64() / 255.0
+        let g = img.pixels[i + 1].to_f64() / 255.0
+        let b = img.pixels[i + 2].to_f64() / 255.0
+        let brightness = std.f64.max(r, std.f64.max(g, b))
+        let adjusted = enh_contrast_brightness(brightness, sign)
+        if brightness > 1.0e-12 {
+            let scale = adjusted / brightness
+            dst[i] = enh_round(r * scale * 255.0)
+            dst[i + 1] = enh_round(g * scale * 255.0)
+            dst[i + 2] = enh_round(b * scale * 255.0)
+        } else {
+            dst[i] = img.pixels[i]
+            dst[i + 1] = img.pixels[i + 1]
+            dst[i + 2] = img.pixels[i + 2]
+        }
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// ImageMagick `-tint`: apply a color vector weighted by midtone proximity.
+///
+/// Matches `TintImage()` in MagickCore/visual-effects.c with a full-strength
+/// blend: the vector length is zero at black and white and maximal for
+/// midtones, via `f(x) = 1 - 4*(x-0.5)^2`. Alpha is preserved.
+pub fn apply_tint(img: view image.Image, color: Rgba) -> image.Image {
+    let intensity = luma(color, true)
+    let vr = color.r.to_f64() - intensity
+    let vg = color.g.to_f64() - intensity
+    let vb = color.b.to_f64() - intensity
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i].to_f64()
+        let g = img.pixels[i + 1].to_f64()
+        let b = img.pixels[i + 2].to_f64()
+        let wr = r / 255.0 - 0.5
+        let wg = g / 255.0 - 0.5
+        let wb = b / 255.0 - 0.5
+        dst[i] = enh_round(r + vr * (1.0 - 4.0 * wr * wr))
+        dst[i + 1] = enh_round(g + vg * (1.0 - 4.0 * wg * wg))
+        dst[i + 2] = enh_round(b + vb * (1.0 - 4.0 * wb * wb))
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn enh_lerp_channel(a: u8, b: u8, t: f64) -> u8 {
+    enh_round(a.to_f64() * (1.0 - t) + b.to_f64() * t)
+}
+
+fn enh_tritone_value(lum: f64, light: Rgba, mid: Rgba, dark: Rgba) -> Rgba {
+    let u = std.f64.clamp(lum, 0.0, 1.0)
+    if u <= 0.5 {
+        let t = u * 2.0
+        Rgba {
+            r: enh_lerp_channel(dark.r, mid.r, t),
+            g: enh_lerp_channel(dark.g, mid.g, t),
+            b: enh_lerp_channel(dark.b, mid.b, t),
+            a: 255,
+        }
+    } else {
+        let t = (u - 0.5) * 2.0
+        Rgba {
+            r: enh_lerp_channel(mid.r, light.r, t),
+            g: enh_lerp_channel(mid.g, light.g, t),
+            b: enh_lerp_channel(mid.b, light.b, t),
+            a: 255,
+        }
+    }
+}
+
+/// ImageMagick `-tritone light mid dark`: map image luminance through a
+/// three-color gradient (dark at 0, mid at 0.5, light at 1). Alpha is
+/// preserved.
+pub fn apply_tritone(img: view image.Image, light: Rgba, mid: Rgba, dark: Rgba) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let mapped = enh_tritone_value(luma(c, true) / 255.0, light, mid, dark)
+        dst[i] = mapped.r
+        dst[i + 1] = mapped.g
+        dst[i + 2] = mapped.b
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# EXIF orientation and -auto-orient coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 2
+
+tap_eq "JPEG reports its stored orientation size" "4x2" \
+  "$(identify -format '%wx%h' "$ROOT/tests/input/orient6.jpg" 2>/dev/null)"
+
+"$MAGICK" "$ROOT/tests/input/orient6.jpg" -auto-orient "$TMP/oriented.ppm" >/dev/null 2>&1
+tap_eq "auto-orient rotates to the stored orientation" "2x4" \
+  "$(identify -format '%wx%h' "$TMP/oriented.ppm" 2>/dev/null)"
+
+tap_finish

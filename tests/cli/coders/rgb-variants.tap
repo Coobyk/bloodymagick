@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/bgr.tap and gray.tap for raw variants.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/src.ppm" >/dev/null 2>&1
+for ext in bgr bgra graya rgbo; do
+  "$MAGICK" "$FIXTURES/checker.png" -depth 8 "$TMP/raw.$ext" >/dev/null 2>&1
+  "$MAGICK" -size 64x64 "$ext:$TMP/raw.$ext" "$TMP/raw-$ext.ppm" >/dev/null 2>&1
+  if [ "$ext" = "graya" ]; then
+    "$MAGICK" "$FIXTURES/checker.png" -colorspace Gray "$TMP/gray-src.ppm" >/dev/null 2>&1
+    tap_run "raw $ext decodes" "$MAGICK" compare "$TMP/gray-src.ppm" "$TMP/raw-$ext.ppm"
+  else
+    tap_run "raw $ext round trips" "$MAGICK" compare "$TMP/src.ppm" "$TMP/raw-$ext.ppm"
+  fi
+done
+
+tap_finish

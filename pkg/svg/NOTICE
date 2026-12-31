@@ -1,0 +1,5 @@
+This package is vendored from the Blood language repository (https://github.com/anomalyco/blood),
+tag v0.0.28, directory pkg/svg. It keeps its original MIT license in LICENSE.
+
+The 5x7 bitmap text rendering (text.blood, glyph table) is a port of the built-in bitmap font used
+by bloodymagick's `src/draw.blood`.

@@ -1,0 +1,94 @@
+namespace app
+
+// XV Visual Schnauzer thumbnails: the ASCII line "P7 332", any number of
+// comment lines beginning with '#', a "width height" line, and then one
+// RGB332 byte per pixel (3 bits red, 3 bits green, 2 bits blue).
+
+fn xv_skip_line(bytes: [u8], at_in: u64) -> u64 {
+    let at = at_in
+    while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    if at < bytes.len() { at + 1 } else { at }
+}
+
+fn xv_number(bytes: [u8], at_in: u64, line_end: u64) -> (u64, u64) {
+    let at = at_in
+    while at < line_end && (bytes[at] == ' ' || bytes[at] == '\t') { at += 1 }
+    let value: u64 = 0
+    while at < line_end && bytes[at] >= '0' && bytes[at] <= '9' {
+        value = value * 10 + (bytes[at] - 48).to_u64()
+        at += 1
+    }
+    (value, at)
+}
+
+pub fn is_xv_thumbnail(bytes: [u8]) -> bool {
+    if bytes.len() < 6 { return false }
+    bytes[0] == 'P' && bytes[1] == '7' && bytes[2] == ' ' && bytes[3] == '3' && bytes[4] == '3' && bytes[5] == '2'
+}
+
+pub fn decode_xv(bytes: [u8]) -> image.Image fails { Error } {
+    if !is_xv_thumbnail(bytes) { fail .Malformed }
+    let at = xv_skip_line(bytes, 6)
+    let w: u64 = 0
+    let h: u64 = 0
+    let data_at: u64 = 0
+    let found = false
+    let guard: u64 = 0
+    while at < bytes.len() && !found && guard < 4096 {
+        guard += 1
+        let end = xv_skip_line(bytes, at)
+        if bytes[at] == '#' || bytes[at] == '\n' || bytes[at] == '\r' {
+            at = end
+        } else {
+            let (wv, after_w) = xv_number(bytes, at, end)
+            let (hv, _) = xv_number(bytes, after_w, end)
+            if wv == 0 || hv == 0 { fail .Malformed }
+            w = wv
+            h = hv
+            data_at = end
+            found = true
+        }
+    }
+    if !found { fail .Malformed }
+    let count = w * h
+    if data_at + count > bytes.len() { fail .Malformed }
+    let out: Vec<u8> = Vec.filled(count * 4, 0)
+    let dst = out.slice_mut(0, out.len())
+    let p: u64 = 0
+    while p < count {
+        let v = bytes[data_at + p]
+        let r3 = ((v >> 5) & 7).to_u64()
+        let g3 = ((v >> 2) & 7).to_u64()
+        let b2 = (v & 3).to_u64()
+        let base = p * 4
+        dst[base] = ((r3 * 255) / 7).to_u8()
+        dst[base + 1] = ((g3 * 255) / 7).to_u8()
+        dst[base + 2] = ((b2 * 255) / 3).to_u8()
+        dst[base + 3] = 255
+        p += 1
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+pub fn encode_xv(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let header = "P7 332\n# bloodymagick\n${img.w} ${img.h}\n"
+    let count = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u8> = Vec.filled(header.len() + count, 0)
+    let dst = out.slice_mut(0, out.len())
+    let i: u64 = 0
+    while i < header.len() {
+        dst[i] = header.byte(i)
+        i += 1
+    }
+    let p: u64 = 0
+    while p < count {
+        let base = p * 4
+        let r3 = img.pixels[base].to_u32() >> 5
+        let g3 = img.pixels[base + 1].to_u32() >> 5
+        let b2 = img.pixels[base + 2].to_u32() >> 6
+        dst[header.len() + p] = ((r3 << 5) | (g3 << 2) | b2).to_u8()
+        p += 1
+    }
+    out
+}

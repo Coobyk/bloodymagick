@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# 16-bit PNM/TIFF pipeline depth preservation.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 6
+
+python3 - "$TMP/in16.ppm" <<'PY'
+import struct, sys
+vals = [
+    (0x0000, 0x1234, 0xFFFF),
+    (0x1111, 0x2222, 0x3333),
+    (0x4444, 0x5555, 0x6666),
+    (0x7777, 0x8888, 0x9999),
+]
+with open(sys.argv[1], "wb") as f:
+    f.write(b"P6\n2 2\n65535\n")
+    for rgb in vals:
+        for v in rgb:
+            f.write(struct.pack(">H", v))
+PY
+
+"$MAGICK" "$TMP/in16.ppm" -resize 200% -negate "$TMP/out16.ppm" >/dev/null 2>&1
+tap_eq "16-bit input stays 16-bit after resize and negate" "16 4x4" \
+  "$(identify -format '%z %wx%h' "$TMP/out16.ppm" 2>/dev/null)"
+
+"$MAGICK" "$TMP/out16.ppm" "$TMP/out16.tiff" >/dev/null 2>&1
+tap_eq "16-bit PPM writes 16-bit TIFF" "16 4x4" \
+  "$(identify -format '%z %wx%h' "$TMP/out16.tiff" 2>/dev/null)"
+
+"$MAGICK" "$TMP/out16.tiff" -depth 8 "$TMP/out8.ppm" >/dev/null 2>&1
+tap_eq "-depth 8 converts the 16-bit pipeline to 8 bits" "8 4x4" \
+  "$(identify -format '%z %wx%h' "$TMP/out8.ppm" 2>/dev/null)"
+
+"$MAGICK" "$TMP/in16.ppm" "$TMP/roundtrip.tiff" >/dev/null 2>&1
+"$MAGICK" "$TMP/roundtrip.tiff" "$TMP/roundtrip.ppm" >/dev/null 2>&1
+tap_run "16-bit PPM/TIFF round trip preserves file contents" \
+  cmp "$TMP/in16.ppm" "$TMP/roundtrip.ppm"
+
+"$MAGICK" "$TMP/in16.ppm" -colorspace Gray "$TMP/gray16.ppm" >/dev/null 2>&1
+tap_eq "16-bit colorspace conversion stays 16-bit" "16 2x2" \
+  "$(identify -format '%z %wx%h' "$TMP/gray16.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/solid-red.png" -depth 16 "$TMP/forced16.ppm" >/dev/null 2>&1
+tap_eq "-depth 16 still promotes 8-bit input" "16 64x64" \
+  "$(identify -format '%z %wx%h' "$TMP/forced16.ppm" 2>/dev/null)"
+
+tap_finish

@@ -1,0 +1,156 @@
+namespace app
+
+fn png16_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+fn png16_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn png16_has_signature(bytes: [u8]) -> bool {
+    if bytes.len() < 8 { return false }
+    bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+}
+
+fn png16_chunk_is(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes[at] == a && bytes[at + 1] == b && bytes[at + 2] == c && bytes[at + 3] == d
+}
+
+fn png16_paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let pa = std.num.max(p - a, a - p)
+    let pb = std.num.max(p - b, b - p)
+    let pc = std.num.max(p - c, c - p)
+    if pa <= pb && pa <= pc { a }
+    else if pb <= pc { b }
+    else { c }
+}
+
+fn png16_unfilter(mut raw: [u8], row_bytes: u64, height: u64, bpp: u64) fails { Error } {
+    let stride = row_bytes + 1
+    let y: u64 = 0
+    while y < height {
+        let row = y * stride
+        let kind = raw[row]
+        if kind > 4 { fail .Malformed }
+        let data = row + 1
+        let i: u64 = 0
+        while i < row_bytes {
+            let cur = raw[data + i].to_i32()
+            let left: i32 = if i >= bpp { raw[data + i - bpp].to_i32() } else { 0 }
+            let up: i32 = if y > 0 { raw[row - stride + 1 + i].to_i32() } else { 0 }
+            let upleft: i32 = if y > 0 && i >= bpp { raw[row - stride + 1 + i - bpp].to_i32() } else { 0 }
+            let pred: i32 = if kind == 0 { 0 }
+                else if kind == 1 { left }
+                else if kind == 2 { up }
+                else if kind == 3 { (left + up) / 2 }
+                else { png16_paeth(left, up, upleft) }
+            raw[data + i] = ((cur + pred) & 255).to_u8()
+            i += 1
+        }
+        y += 1
+    }
+}
+
+/// True when `bytes` is a PNG whose IHDR declares 16-bit samples and a
+/// supported color type.
+pub fn png_is_16bit(bytes: [u8]) -> bool {
+    if !png16_has_signature(bytes) { return false }
+    if bytes.len() < 33 { return false }
+    if png16_u32_be(bytes, 8) != 13 { return false }
+    if !png16_chunk_is(bytes, 12, 'I', 'H', 'D', 'R') { return false }
+    if bytes[24] != 16 { return false }
+    let color = bytes[25]
+    color == 0 || color == 2 || color == 4 || color == 6
+}
+
+pub fn decode_png16(bytes: [u8]) -> Image16 fails { Error } {
+    if !png16_has_signature(bytes) { fail .Malformed }
+    let width: u32 = 0
+    let height: u32 = 0
+    let bit_depth: u32 = 0
+    let color_type: u32 = 0
+    let interlace: u32 = 0
+    let have_ihdr = false
+    let idat = std.bytes.Bytes.with_capacity(bytes.len())
+    let at: u64 = 8
+    let done = false
+    while at + 12 <= bytes.len() && !done {
+        let len = png16_u32_be(bytes, at).to_u64()
+        if at + 12 + len > bytes.len() { fail .Malformed }
+        let data_at = at + 8
+        if png16_chunk_is(bytes, at + 4, 'I', 'H', 'D', 'R') {
+            if len < 13 { fail .Malformed }
+            width = png16_u32_be(bytes, data_at)
+            height = png16_u32_be(bytes, data_at + 4)
+            bit_depth = bytes[data_at + 8].to_u32()
+            color_type = bytes[data_at + 9].to_u32()
+            let compression = bytes[data_at + 10].to_u32()
+            let filter = bytes[data_at + 11].to_u32()
+            interlace = bytes[data_at + 12].to_u32()
+            if compression != 0 || filter != 0 { fail .UnsupportedFormat }
+            have_ihdr = true
+        } else if png16_chunk_is(bytes, at + 4, 'I', 'D', 'A', 'T') {
+            idat.push_bytes(bytes[data_at..data_at + len])
+        } else if png16_chunk_is(bytes, at + 4, 'I', 'E', 'N', 'D') {
+            done = true
+        }
+        at += 12 + len
+    }
+    if !have_ihdr || idat.len() == 0 { fail .Malformed }
+    if width == 0 || height == 0 { fail .Malformed }
+    if bit_depth != 16 { fail .UnsupportedFormat }
+    if interlace != 0 { fail .UnsupportedFormat }
+    if color_type != 0 && color_type != 2 && color_type != 4 && color_type != 6 { fail .UnsupportedFormat }
+    let opts = std.compress.deflate.Options.default()
+    let raw = std.compress.deflate.inflate_zlib(idat.into_vec(), opts) catch { _ => fail .Malformed }
+    let channels: u64 = if color_type == 0 { 1 }
+        else if color_type == 2 { 3 }
+        else if color_type == 4 { 2 }
+        else { 4 }
+    let row_bytes = width.to_u64() * channels * 2
+    let expected = (row_bytes + 1) * height.to_u64()
+    if raw.len() < expected { fail .Malformed }
+    png16_unfilter(mut raw.slice_mut(0, raw.len()), row_bytes, height.to_u64(), channels * 2)?
+    let count = width.to_u64() * height.to_u64() * 4
+    let samples: Vec<u16> = Vec.filled(count, 0)
+    let dst = samples.slice_mut(0, count)
+    let stride = row_bytes + 1
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let row = y * stride + 1
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let base = row + x * channels * 2
+            let out = (y * width.to_u64() + x) * 4
+            if channels == 1 {
+                let v = png16_u16_be(raw, base)
+                dst[out] = v
+                dst[out + 1] = v
+                dst[out + 2] = v
+                dst[out + 3] = 65535
+            } else if channels == 2 {
+                let v = png16_u16_be(raw, base)
+                dst[out] = v
+                dst[out + 1] = v
+                dst[out + 2] = v
+                dst[out + 3] = png16_u16_be(raw, base + 2)
+            } else if channels == 3 {
+                dst[out] = png16_u16_be(raw, base)
+                dst[out + 1] = png16_u16_be(raw, base + 2)
+                dst[out + 2] = png16_u16_be(raw, base + 4)
+                dst[out + 3] = 65535
+            } else {
+                dst[out] = png16_u16_be(raw, base)
+                dst[out + 1] = png16_u16_be(raw, base + 2)
+                dst[out + 2] = png16_u16_be(raw, base + 4)
+                dst[out + 3] = png16_u16_be(raw, base + 6)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    Image16 { w: width, h: height, samples: move samples }
+}

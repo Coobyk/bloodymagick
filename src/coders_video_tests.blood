@@ -1,0 +1,26 @@
+namespace app
+
+priv const VIDEO_TEST_PATH: str = "tests/input/sample.mp4"
+
+test "video first frame decodes from mp4 to rgba" {
+    provide { std.sys.Host, std.Unsafe, VideoFfi } {
+        let bytes = std.sys.Fs.read(VIDEO_TEST_PATH)?
+        let img = decode_video(bytes)?
+        assert img.w == 16 && img.h == 16
+        let corner = px(img, 0, 0)
+        assert corner.a == 255
+        let mid = px(img, 8, 8)
+        assert mid.r == 255 && mid.g >= 250 && mid.b <= 5 && mid.a == 255
+    }
+}
+
+test "video decode rejects malformed input" {
+    provide { std.sys.Host, std.Unsafe, VideoFfi } {
+        let bad = std.bytes.of_str("this is not a video")
+        let r1: Result<image.Image, Error> = try { .Ok(decode_video(bad)?) } catch { err => .Err(err) }
+        assert r1 is .Err(.Malformed)
+        let empty: Vec<u8> = Vec.new()
+        let r2: Result<image.Image, Error> = try { .Ok(decode_video(empty)?) } catch { err => .Err(err) }
+        assert r2 is .Err(.Malformed)
+    }
+}

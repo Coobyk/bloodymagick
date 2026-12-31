@@ -1,0 +1,112 @@
+namespace app
+
+// MTV raytracer raster images, matching ImageMagick's coders/mtv.c: an ASCII
+// "<width> <height>\n" header followed by one 8-bit RGB triplet per pixel.
+// The decoder also accepts a PNM-style "P6\n" line ahead of the dimensions and
+// an optional "255\n" maxval line behind them, which some MTV writers emit.
+
+const MTV_MAX_DIM: u64 = 4_294_967_295
+const MTV_MAX_PIXELS: u64 = 268_435_456
+
+fn mtv_next_line(bytes: [u8], at_in: u64) -> (str, u64) {
+    let at = at_in
+    let start = at
+    while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    let text = std.text.from_utf8_lossy(bytes[start..at])
+    let next = if at < bytes.len() { at + 1 } else { at }
+    (text.trim(), next)
+}
+
+fn mtv_fields(line: str) -> Vec<str> {
+    let parts = line.split(" ")
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        if part.len() > 0 { out.push(part) }
+        i += 1
+    }
+    out
+}
+
+fn mtv_number(text: str) -> u64 fails { Error } {
+    let value = std.num.parse_f64(text) ?? fail .Malformed
+    if !std.f64.is_finite(value) || value < 1.0 || value > MTV_MAX_DIM.to_f64() { fail .Malformed }
+    value.to_u64()
+}
+
+fn mtv_dimensions(line: str) -> (u32, u32) fails { Error } {
+    let fields = mtv_fields(line)
+    if fields.len() != 2 { fail .Malformed }
+    let w = mtv_number(fields[0])?
+    let h = mtv_number(fields[1])?
+    (w.to_u32(), h.to_u32())
+}
+
+pub fn decode_mtv(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() == 0 { fail .Malformed }
+    let (first, first_next) = mtv_next_line(bytes, 0)
+    let at = first_next
+    let dims_line = first.clone()
+    let p6 = first == "P6"
+    if p6 {
+        if at >= bytes.len() { fail .Malformed }
+        let (second, second_next) = mtv_next_line(bytes, at)
+        at = second_next
+        dims_line = second.clone()
+    }
+    let (w, h) = mtv_dimensions(dims_line)?
+    let total = w.to_u64() * h.to_u64()
+    if total == 0 || total > MTV_MAX_PIXELS { fail .PixelLimit }
+    if p6 {
+        let (third, third_next) = mtv_next_line(bytes, at)
+        let third_bytes = std.bytes.of_str(third)
+        let all_digits = third.len() > 0
+        let di: u64 = 0
+        while di < third.len() {
+            let c = third_bytes[di]
+            if c < '0' || c > '9' { all_digits = false }
+            di += 1
+        }
+        if all_digits { at = third_next }
+    }
+    if at + total * 3 > bytes.len() { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let p: u64 = 0
+    while p < total {
+        let src = at + p * 3
+        let base = p * 4
+        dst[base] = bytes[src]
+        dst[base + 1] = bytes[src + 1]
+        dst[base + 2] = bytes[src + 2]
+        dst[base + 3] = 255
+        p += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn encode_mtv(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let total = w * h
+    let header = "${w} ${h}\n"
+    let out: Vec<u8> = Vec.filled(header.len() + total * 3, 0)
+    let dst = out.slice_mut(0, out.len())
+    let hi: u64 = 0
+    while hi < header.len() {
+        dst[hi] = header.byte(hi)
+        hi += 1
+    }
+    let p: u64 = 0
+    while p < total {
+        let src = p * 4
+        let base = header.len() + p * 3
+        dst[base] = img.pixels[src]
+        dst[base + 1] = img.pixels[src + 1]
+        dst[base + 2] = img.pixels[src + 2]
+        p += 1
+    }
+    out
+}

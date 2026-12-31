@@ -1,0 +1,88 @@
+namespace app
+
+fn sct_parse_number(bytes: [u8], start: u64, end: u64) -> u64 fails { Error } {
+    let at = start
+    while at < end && (bytes[at] == ' ' || bytes[at] == 0) { at += 1 }
+    let value: u64 = 0
+    let seen = false
+    while at < end {
+        let c = bytes[at]
+        if c < '0' || c > '9' { break }
+        seen = true
+        value = value * 10 + (c - '0').to_u64()
+        at += 1
+    }
+    if !seen { fail .Malformed }
+    value
+}
+
+pub fn decode_sct(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 2048 { fail .Malformed }
+    if bytes[80] != 'C' || bytes[81] != 'T' { fail .UnsupportedFormat }
+    let separations = bytes[1025].to_u64()
+    let mask = (bytes[1026].to_u32() << 8) | bytes[1027].to_u32()
+    let height_units = sct_parse_number(bytes, 1028, 1042)?
+    let width_units = sct_parse_number(bytes, 1042, 1056)?
+    let height = sct_parse_number(bytes, 1056, 1068)?
+    let width = sct_parse_number(bytes, 1068, 1080)?
+    if width == 0 || height == 0 || height_units == 0 || width_units == 0 { fail .Malformed }
+    if separations < 1 || separations > 4 { fail .Malformed }
+    if mask == 0x0f && separations != 4 { fail .Malformed }
+    let total = width * height
+    if total > 32_000_000 { fail .PixelLimit }
+    let cmyk = mask == 0x0f
+    let row_bytes = width + (width % 2)
+    let needed = row_bytes * separations * height
+    if 2048 + needed > bytes.len() { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let at: u64 = 2048
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let p = (y * width + x) * 4
+            let c0: u8 = 0
+            let c1: u8 = 0
+            let c2: u8 = 0
+            let c3: u8 = 0
+            let s: u64 = 0
+            while s < separations {
+                let raw = bytes[at + s * row_bytes + x]
+                let v = if cmyk { 255 - raw } else { raw }
+                if s == 0 { c0 = v } else if s == 1 { c1 = v } else if s == 2 { c2 = v } else { c3 = v }
+                s += 1
+            }
+            if cmyk {
+                let rr = (255 - c0).to_u32()
+                let gg = (255 - c1).to_u32()
+                let bb = (255 - c2).to_u32()
+                let kk = (255 - c3).to_u32()
+                dst[p] = ((rr * (255 - kk) + 127) / 255).to_u8()
+                dst[p + 1] = ((gg * (255 - kk) + 127) / 255).to_u8()
+                dst[p + 2] = ((bb * (255 - kk) + 127) / 255).to_u8()
+            } else if separations == 0 {
+                dst[p] = c0
+                dst[p + 1] = c0
+                dst[p + 2] = c0
+            } else if separations == 1 {
+                dst[p] = c0
+                dst[p + 1] = c0
+                dst[p + 2] = c0
+            } else if separations == 2 {
+                dst[p] = c0
+                dst[p + 1] = c1
+                dst[p + 2] = c0
+            } else {
+                dst[p] = c0
+                dst[p + 1] = c1
+                dst[p + 2] = c2
+            }
+            dst[p + 3] = 255
+            x += 1
+        }
+        at += row_bytes * separations
+        y += 1
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}

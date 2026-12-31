@@ -1,0 +1,133 @@
+namespace app
+
+// PSX TIM images, matching ImageMagick's coders/tim.c.  The file starts with
+// the little-endian identifier 0x00000010 and a flags word whose low three
+// bits select the pixel mode (0=4bpp, 1=8bpp, 2=16bpp, 3=24bpp) and whose
+// bit 3 signals a CLUT block.  An optional CLUT block precedes the image
+// block; image rows are stored top to bottom.
+
+const TIM_ID: u32 = 16
+
+fn tim_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+fn tim_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+fn tim_scale5(v: u16) -> u8 {
+    (((v.to_u32() << 3) | (v.to_u32() >> 2)) & 255).to_u8()
+}
+
+fn tim_put_palette(mut pal: [u8], entries: u64, index: u64, word: u16) {
+    if index >= entries { return }
+    pal[index * 3] = tim_scale5(word & 0x1f)
+    pal[index * 3 + 1] = tim_scale5((word >> 5) & 0x1f)
+    pal[index * 3 + 2] = tim_scale5((word >> 10) & 0x1f)
+}
+
+pub fn decode_tim(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 8 { fail .Malformed }
+    if tim_u32_le(bytes, 0) != TIM_ID { fail .Malformed }
+    let flags = tim_u32_le(bytes, 4)
+    let has_clut = (flags & 8) != 0
+    let mode = flags & 7
+    if mode > 3 { fail .Malformed }
+    let bpp: u64 = if mode == 0 { 4 } else if mode == 1 { 8 } else if mode == 2 { 16 } else { 24 }
+    let pal_entries: u64 = if mode == 0 { 16 } else if mode == 1 { 256 } else { 0 }
+    let pal: Vec<u8> = Vec.filled(pal_entries * 3, 0)
+    let p = pal.slice_mut(0, pal.len())
+    if pal_entries > 0 {
+        let i: u64 = 0
+        while i < pal_entries {
+            let v = if mode == 0 { (i * 17).to_u8() } else { i.to_u8() }
+            p[i * 3] = v
+            p[i * 3 + 1] = v
+            p[i * 3 + 2] = v
+            i += 1
+        }
+    }
+
+    let at: u64 = 8
+    if has_clut {
+        if at + 12 > bytes.len() { fail .Malformed }
+        let block_size = tim_u32_le(bytes, at).to_u64()
+        let cw = tim_u16_le(bytes, at + 8).to_u64()
+        let ch = tim_u16_le(bytes, at + 10).to_u64()
+        if block_size < 12 || at + block_size > bytes.len() { fail .Malformed }
+        if cw == 0 || ch == 0 { fail .Malformed }
+        let colors = cw * ch
+        let i: u64 = 0
+        let limit = std.num.min(colors, pal_entries)
+        while i < limit {
+            if 12 + i * 2 + 2 > block_size { fail .Malformed }
+            if i < pal_entries {
+                tim_put_palette(mut p, pal_entries, i, tim_u16_le(bytes, at + 12 + i * 2))
+            }
+            i += 1
+        }
+        at += block_size
+    }
+
+    if at + 12 > bytes.len() { fail .Malformed }
+    let image_size_hdr = tim_u32_le(bytes, at).to_u64()
+    let iw = tim_u16_le(bytes, at + 8).to_u64()
+    let ih = tim_u16_le(bytes, at + 10).to_u64()
+    if iw == 0 || ih == 0 { fail .Malformed }
+    let data_at = at + 12
+    let image_size = iw * 2 * ih
+    if image_size_hdr != 0 && image_size_hdr < 12 + image_size { fail .Malformed }
+    if data_at + image_size > bytes.len() { fail .Malformed }
+    let w = (iw * 16) / bpp
+    if w == 0 { fail .Malformed }
+    let total = w * ih
+    if total > 67_108_864 { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let out = pixels.slice_mut(0, pixels.len())
+    let bpl = iw * 2
+    let y: u64 = 0
+    while y < ih {
+        let row = data_at + y * bpl
+        let x: u64 = 0
+        while x < w {
+            let rgb = tim_pixel(bytes, row, x, mode, p, pal_entries)
+            let base = (y * w + x) * 4
+            out[base] = rgb.r
+            out[base + 1] = rgb.g
+            out[base + 2] = rgb.b
+            out[base + 3] = rgb.a
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w.to_u32(), h: ih.to_u32(), pixels: move pixels }
+}
+
+fn tim_pixel(
+    bytes: [u8],
+    row: u64,
+    x: u64,
+    mode: u32,
+    pal: [u8],
+    pal_entries: u64,
+) -> Rgba {
+    if mode == 0 {
+        let byte = bytes[row + x / 2]
+        let idx = if (x % 2) == 0 { (byte & 0x0f).to_u64() } else { (byte >> 4).to_u64() }
+        let e = if idx < pal_entries { idx } else { 0 }
+        Rgba { r: pal[e * 3], g: pal[e * 3 + 1], b: pal[e * 3 + 2], a: 255 }
+    } else if mode == 1 {
+        let idx = bytes[row + x].to_u64()
+        let e = if idx < pal_entries { idx } else { 0 }
+        Rgba { r: pal[e * 3], g: pal[e * 3 + 1], b: pal[e * 3 + 2], a: 255 }
+    } else if mode == 2 {
+        let word = bytes[row + x * 2].to_u16() | (bytes[row + x * 2 + 1].to_u16() << 8)
+        Rgba { r: tim_scale5(word & 0x1f), g: tim_scale5((word >> 5) & 0x1f), b: tim_scale5((word >> 10) & 0x1f), a: 255 }
+    } else {
+        Rgba { r: bytes[row + x * 3], g: bytes[row + x * 3 + 1], b: bytes[row + x * 3 + 2], a: 255 }
+    }
+}

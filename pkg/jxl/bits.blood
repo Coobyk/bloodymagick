@@ -1,0 +1,160 @@
+namespace jxl
+
+/// Writes bits least significant first, the order of a JPEG XL codestream.
+pub struct BitWriter {
+    priv bytes: Vec<u8>,
+    priv pending: u64,
+    priv used: u64,
+}
+
+pub fn BitWriter.new() -> BitWriter { BitWriter { bytes: [], pending: 0, used: 0 } }
+
+/// Appends the low `n` bits of `value`, whose higher bits must be zero.
+@inline
+pub fn BitWriter.write(mut w: BitWriter, n: u64, value: u64) requires n <= 56 {
+    w.pending |= value << w.used
+    w.used += n
+    while w.used >= 8 {
+        w.bytes.push(w.pending.to_u8())
+        w.pending >>= 8
+        w.used -= 8
+    }
+}
+
+/// Fills the last byte with zero bits.
+pub fn BitWriter.align(mut w: BitWriter) {
+    if w.used > 0 {
+        w.bytes.push(w.pending.to_u8())
+        w.pending = 0
+        w.used = 0
+    }
+}
+
+/// Appends everything `other` holds, bit by bit when `w` isn't byte aligned.
+pub fn BitWriter.append(mut w: BitWriter, other: BitWriter) {
+    for byte in other.bytes { w.write(8, byte.to_u64()) }
+    w.write(other.used, other.pending)
+}
+
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    w.align()
+    w.bytes
+}
+
+/// Bits needed to number `n` items: 0 for 1, 1 for 2, 2 for 3 and 4.
+priv fn ceil_log2(n: u64) -> u64 { if n <= 1 { 0 } else { 64 - (n - 1).leading_zeros() } }
+
+/// Position of the highest set bit.
+@inline(always)
+priv fn floor_log2(n: u32) -> u32 { 31 - n.leading_zeros() }
+
+/// Folds signed values into 0, 1, 2, 3 for 0, -1, 1, -2.
+@inline
+@overflow(wrap)
+priv fn pack_signed(v: i32) -> u32 { ((v << 1) ^ (v >> 31)).to_u32() }
+
+/// Undoes [[pack_signed]].
+@inline(always)
+@overflow(wrap)
+priv fn unpack_signed(v: u32) -> i32 { ((v >> 1) ^ (0 - (v & 1))).to_i32() }
+
+/// Reads what [[BitWriter]] wrote. Past the end it reads zeros, which `check` reports, so that not
+/// every read has to.
+pub struct BitReader {
+    priv bytes: Vec<u8>,
+    /// Bytes taken into `pending`, counting those past the end.
+    priv at: u64,
+    priv pending: u64,
+    priv held: u64,
+}
+
+pub fn BitReader.new(bytes: [u8]) -> BitReader { BitReader { bytes: bytes.to_vec(), at: 0, pending: 0, held: 0 } }
+
+@inline
+pub fn BitReader.fill(mut r: BitReader) {
+    while r.held <= 56 {
+        if r.at < r.bytes.len() { r.pending |= r.bytes[r.at].to_u64() << r.held }
+        r.at += 1
+        r.held += 8
+    }
+}
+
+/// The next `n` bits, without moving past them.
+@inline(always)
+pub fn BitReader.peek(mut r: BitReader, n: u64) -> u64 requires n <= 32 {
+    if r.held < n { r.fill() }
+    r.pending & ((1u64 << n) - 1)
+}
+
+/// Moves past bits that `peek` returned.
+@inline(always)
+pub fn BitReader.skip(mut r: BitReader, n: u64) requires n <= 32 {
+    r.pending >>= n
+    r.held -= n
+}
+
+@inline(always)
+pub fn BitReader.read(mut r: BitReader, n: u64) -> u64 requires n <= 32 {
+    let v = r.peek(n)
+    r.skip(n)
+    v
+}
+
+/// Bits read so far.
+pub fn BitReader.position(r: BitReader) -> u64 { r.at * 8 - r.held }
+
+/// Fails if more was read than there is.
+pub fn BitReader.check(r: BitReader) fails { DecodeError } {
+    if r.position() > r.bytes.len() * 8 { fail .Malformed }
+}
+
+/// Fails unless the next `n` bits are `value`, the only one supported there.
+pub fn BitReader.expect(mut r: BitReader, n: u64, value: u64) fails { DecodeError } {
+    let v = r.read(n)
+    r.need(v == value)?
+}
+
+/// Fails unless what was just read is `supported`. A file that ended before is damaged instead.
+pub fn BitReader.need(r: BitReader, supported: bool) fails { DecodeError } {
+    r.check()?
+    if !supported { fail .Unsupported }
+}
+
+/// Moves to the next whole byte, past bits that must be zero.
+pub fn BitReader.align(mut r: BitReader) fails { DecodeError } {
+    if r.read(r.held % 8) != 0 { fail .Malformed }
+}
+
+/// Moves to a position in bits.
+pub fn BitReader.seek(mut r: BitReader, to: u64) {
+    r.at = to / 8
+    r.pending = 0
+    r.held = 0
+    let _ = r.read(to % 8)
+}
+
+/// Reads a number stored as one of four ranges: 2 bits pick one, whose bits follow, and its start
+/// is added.
+pub fn BitReader.pick(mut r: BitReader, ranges: [(u64, u64); 4]) -> u64 {
+    let (bits, start) = ranges[r.read(2)]
+    r.read(bits) + start
+}
+
+/// Reads a number of up to 64 bits, in fewer if it is small.
+pub fn BitReader.read_long(mut r: BitReader) -> u64 {
+    match r.read(2) {
+        0 => 0,
+        1 => r.read(4) + 1,
+        2 => r.read(8) + 17,
+        _ => {
+            let out = r.read(12)
+            let shift: u32 = 12
+            while r.read(1) == 1 {
+                if shift == 60 { return out | r.read(4) << 60 }
+                out |= r.read(8) << shift
+                shift += 8
+            }
+            out
+        },
+    }
+}

@@ -1,0 +1,166 @@
+namespace app
+
+test "negate and grayscale" {
+    let img = blank_image(1, 1, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    let n = apply_negate(img)
+    assert n.pixels[0] == 0 && n.pixels[1] == 255 && n.pixels[2] == 255
+    let g = apply_grayscale(img, "Rec601Luma")
+    assert g.pixels[0] == 76 && g.pixels[1] == 76 && g.pixels[2] == 76
+}
+
+test "threshold and posterize" {
+    let img = blank_image(1, 1, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let t = apply_threshold(img, 128.0)
+    assert t.pixels[0] == 255
+    let p = apply_posterize(img, 2)
+    assert p.pixels[0] == 255
+}
+
+test "opaque replacement respects fuzz" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let out = apply_opaque(img, Rgba { r: 10, g: 20, b: 30, a: 255 }, Rgba { r: 1, g: 2, b: 3, a: 255 }, 0.0, false)
+    assert out.pixels[0] == 1 && out.pixels[1] == 2 && out.pixels[2] == 3
+}
+
+test "alpha extract" {
+    let img = blank_image(1, 1, Rgba { r: 10, g: 20, b: 30, a: 128 })
+    let out = apply_alpha_mode(img, "extract", Rgba { r: 0, g: 0, b: 0, a: 255 })?
+    assert out.pixels[0] == 128 && out.pixels[3] == 255
+}
+
+fn color_row4() -> image.Image {
+    let img = blank_image(4, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 0, 0, 4, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut dst, 1, 0, 4, Rgba { r: 10, g: 200, b: 100, a: 128 })
+    set_px(mut dst, 2, 0, 4, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 30, g: 60, b: 90, a: 200 })
+    img
+}
+
+fn gray_row4() -> image.Image {
+    let img = blank_image(4, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 0, 0, 4, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 4, Rgba { r: 10, g: 200, b: 100, a: 255 })
+    set_px(mut dst, 2, 0, 4, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 200, g: 150, b: 50, a: 128 })
+    img
+}
+
+fn check_gray(img: image.Image, method: str, expected: [u8; 4]) {
+    let out = apply_grayscale(img, method)
+    let expected_alpha: [u8; 4] = [255, 255, 255, 128]
+    let i: u64 = 0
+    while i < 4 {
+        let p = px(out, i.to_u32(), 0)
+        assert p.r == expected[i] && p.g == expected[i] && p.b == expected[i]
+        assert p.a == expected_alpha[i]
+        i += 1
+    }
+}
+
+test "grayscale methods match upstream intensity formulas" {
+    let src = gray_row4()
+    check_gray(src, "Average", [85, 103, 128, 133])
+    check_gray(src, "Brightness", [255, 200, 128, 200])
+    check_gray(src, "Lightness", [128, 105, 128, 125])
+    check_gray(src, "MS", [255, 255, 255, 255])
+    check_gray(src, "RMS", [147, 129, 128, 147])
+    check_gray(src, "Rec601Luma", [76, 132, 128, 154])
+    check_gray(src, "Rec601Luminance", [76, 90, 55, 91])
+    check_gray(src, "Rec709Luma", [54, 152, 128, 153])
+    check_gray(src, "Rec709Luminance", [54, 108, 55, 88])
+}
+
+test "modulate matches upstream HSL and keeps alpha" {
+    let out = apply_modulate(color_row4(), 110.0, 80.0, 120.0)
+    let expected: [(u8, u8, u8, u8); 4] = [
+        (194, 186, 81, 255),
+        (32, 187, 199, 128),
+        (141, 141, 141, 255),
+        (45, 40, 92, 200),
+    ]
+    let i: u64 = 0
+    while i < 4 {
+        let p = px(out, i.to_u32(), 0)
+        assert p.r == expected[i].0 && p.g == expected[i].1 && p.b == expected[i].2 && p.a == expected[i].3
+        i += 1
+    }
+}
+
+test "brightness-contrast matches upstream and adjusts alpha" {
+    let out = apply_brightness_contrast(color_row4(), 10.0, 20.0)
+    let expected: [(u8, u8, u8, u8); 4] = [
+        (250, 125, 63, 255),
+        (13, 250, 125, 160),
+        (160, 160, 160, 255),
+        (38, 75, 113, 250),
+    ]
+    let i: u64 = 0
+    while i < 4 {
+        let p = px(out, i.to_u32(), 0)
+        assert p.r == expected[i].0 && p.g == expected[i].1 && p.b == expected[i].2 && p.a == expected[i].3
+        i += 1
+    }
+    let rgb = blank_image(1, 1, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    let plain = apply_brightness_contrast(rgb, 10.0, 20.0)
+    assert plain.pixels[0] == 250 && plain.pixels[1] == 125 && plain.pixels[2] == 63
+    assert plain.pixels[3] == 255
+}
+
+test "sepia tone applies upstream tone formula then normalize and contrast" {
+    let out = apply_sepia_tone(color_row4(), 50.0)
+    let expected: [(u8, u8, u8, u8); 4] = [
+        (254, 192, 0, 255),
+        (255, 255, 0, 0),
+        (255, 221, 0, 255),
+        (62, 11, 0, 123),
+    ]
+    let i: u64 = 0
+    while i < 4 {
+        let p = px(out, i.to_u32(), 0)
+        assert p.r == expected[i].0 && p.g == expected[i].1 && p.b == expected[i].2 && p.a == expected[i].3
+        i += 1
+    }
+}
+
+test "posterize dithers RGB with Riemersma" {
+    let img = blank_image(4, 4, Rgba { r: 42, g: 42, b: 42, a: 255 })
+    let out = apply_posterize(img, 4)
+    let expected: [u8; 16] = [0, 0, 85, 85, 0, 0, 85, 85, 0, 85, 85, 85, 0, 85, 85, 85]
+    let y: u32 = 0
+    while y < 4 {
+        let x: u32 = 0
+        while x < 4 {
+            let p = px(out, x, y)
+            assert p.r == expected[(y * 4 + x).to_u64()]
+            assert p.g == p.r && p.b == p.r && p.a == 255
+            x += 1
+        }
+        y += 1
+    }
+}
+
+test "posterize dithers RGBA with associated alpha" {
+    let img = blank_image(4, 4, Rgba { r: 42, g: 42, b: 42, a: 128 })
+    let out = apply_posterize(img, 4)
+    let expected_alpha: [u8; 16] = [170, 170, 85, 85, 85, 170, 170, 85, 85, 85, 85, 85, 85, 170, 85, 85]
+    let y: u32 = 0
+    while y < 4 {
+        let x: u32 = 0
+        while x < 4 {
+            let p = px(out, x, y)
+            assert p.r == 0 && p.g == 0 && p.b == 0
+            assert p.a == expected_alpha[(y * 4 + x).to_u64()]
+            x += 1
+        }
+        y += 1
+    }
+}
+
+test "posterize uses no dithering when levels are outside the dithered range" {
+    let img = blank_image(1, 1, Rgba { r: 130, g: 130, b: 130, a: 255 })
+    let out = apply_posterize(img, 20)
+    assert out.pixels[0] == 134 && out.pixels[1] == 134 && out.pixels[2] == 134
+}

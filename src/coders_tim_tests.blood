@@ -1,0 +1,111 @@
+namespace app
+
+fn tim_test_file(flags: u32, clut: Vec<u8>, w_words: u16, h: u16, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + clut.len() + data.len())
+    out.push_u32_le(0x10)
+    out.push_u32_le(flags)
+    if (flags & 8) != 0 {
+        out.push_u32_le((12 + clut.len()).to_u32())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le((clut.len() / 2).to_u16())
+        out.push_u16_le(1)
+        for b in clut { out.push_byte(b) }
+    }
+    out.push_u32_le((12 + data.len()).to_u32())
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(w_words)
+    out.push_u16_le(h)
+    for b in data { out.push_byte(b) }
+    out.into_vec()
+}
+
+fn tim_test_clut(words: [u16], entries: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(entries * 2)
+    let i: u64 = 0
+    while i < entries {
+        let v: u16 = if i < words.len() { words[i] } else { 0 }
+        out.push_u16_le(v)
+        i += 1
+    }
+    out.into_vec()
+}
+
+test "tim 4bpp clut decodes nibbles" {
+    let clut = tim_test_clut([0x001F, 0x03E0, 0x7C00, 0x7FFF], 16)
+    let data = [0x10u8, 0x32, 0x23, 0x01]
+    let file = tim_test_file(8, clut, 1, 2, data)
+    let img = decode_tim(file)?
+    assert img.w == 4 && img.h == 2
+    let a = px(img, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 0 && b.g == 255 && b.b == 0
+    let c = px(img, 2, 0)
+    assert c.r == 0 && c.g == 0 && c.b == 255
+    let d = px(img, 3, 0)
+    assert d.r == 255 && d.g == 255 && d.b == 255
+    let e = px(img, 0, 1)
+    assert e.r == 255 && e.g == 255 && e.b == 255
+    let f = px(img, 3, 1)
+    assert f.r == 255 && f.g == 0 && f.b == 0
+}
+
+test "tim 4bpp without clut is grayscale" {
+    let none: Vec<u8> = Vec.with_capacity(0)
+    let data = [0xF0u8, 0x0F]
+    let file = tim_test_file(0, none, 1, 1, data)
+    let img = decode_tim(file)?
+    assert img.w == 4 && img.h == 1
+    assert px(img, 0, 0).r == 0
+    assert px(img, 1, 0).r == 255 && px(img, 1, 0).g == 255
+    assert px(img, 2, 0).r == 255
+    assert px(img, 3, 0).r == 0
+}
+
+test "tim 8bpp clut decodes indices" {
+    let clut = tim_test_clut([0x001F, 0x7C00], 256)
+    let data = [0u8, 1]
+    let file = tim_test_file(9, clut, 1, 1, data)
+    let img = decode_tim(file)?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0
+    let b = px(img, 1, 0)
+    assert b.r == 0 && b.g == 0 && b.b == 255
+}
+
+test "tim 16bpp bgr555 decodes" {
+    let data = [0x1Fu8, 0x00, 0x00, 0x7C]
+    let none: Vec<u8> = Vec.with_capacity(0)
+    let file = tim_test_file(2, none, 2, 1, data)
+    let img = decode_tim(file)?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0
+    let b = px(img, 1, 0)
+    assert b.r == 0 && b.g == 0 && b.b == 255
+}
+
+test "tim 24bpp rgb decodes" {
+    let none: Vec<u8> = Vec.with_capacity(0)
+    let data = [10u8, 20, 30, 40, 50, 60]
+    let file = tim_test_file(3, none, 3, 1, data)
+    let img = decode_tim(file)?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30
+    let b = px(img, 1, 0)
+    assert b.r == 40 && b.g == 50 && b.b == 60
+}
+
+test "tim rejects bad magic and truncated data" {
+    let mut_bad = std.bytes.of_str("junk")
+    let r1: Result<image.Image, Error> = try { .Ok(decode_tim(mut_bad)?) } catch { e => .Err(e) }
+    assert r1 is .Err(_)
+    let none: Vec<u8> = Vec.with_capacity(0)
+    let file = tim_test_file(2, none, 2, 1, [0x1Fu8, 0x00])
+    let r2: Result<image.Image, Error> = try { .Ok(decode_tim(file)?) } catch { e => .Err(e) }
+    assert r2 is .Err(_)
+}

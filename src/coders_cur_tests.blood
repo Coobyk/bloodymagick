@@ -1,0 +1,68 @@
+namespace app
+
+test "cur encodes and decodes 32 bit dib" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 128 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 1, g: 2, b: 3, a: 0 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let encoded = encode_cur(img)?
+    assert ico_u16(encoded, 0) == 0
+    assert ico_u16(encoded, 2) == 2
+    assert ico_u16(encoded, 4) == 1
+    assert ico_u16(encoded, 10) == 0 && ico_u16(encoded, 12) == 0
+    assert ico_u32(encoded, 18) == 22
+    assert ico_u32(encoded, 22) == 40
+    assert ico_u16(encoded, 36) == 32
+    let decoded = decode_cur(encoded)?
+    assert decoded.w == 2 && decoded.h == 2
+    let a = px(decoded, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 200 && b.g == 100 && b.b == 50 && b.a == 128
+    let c = px(decoded, 0, 1)
+    assert c.r == 1 && c.g == 2 && c.b == 3 && c.a == 0
+    let d = px(decoded, 1, 1)
+    assert d.r == 255 && d.g == 255 && d.b == 255 && d.a == 255
+}
+
+test "cur hotspot fields round trip" {
+    let img = blank_image(1, 1, Rgba { r: 9, g: 8, b: 7, a: 255 })
+    let encoded = encode_cur(img)?
+    let initial = decode_cur_hotspot(encoded)
+    if initial is .Some(pair) {
+        let (hx, hy) = pair
+        assert hx == 0 && hy == 0
+    } else {
+        assert false
+    }
+    encoded[10] = 7
+    encoded[11] = 0
+    encoded[12] = 9
+    encoded[13] = 0
+    let patched = decode_cur_hotspot(encoded)
+    if patched is .Some(pair) {
+        let (hx, hy) = pair
+        assert hx == 7 && hy == 9
+    } else {
+        assert false
+    }
+    let decoded = decode_cur(encoded)?
+    assert decoded.w == 1 && decoded.h == 1
+    let p = px(decoded, 0, 0)
+    assert p.r == 9 && p.g == 8 && p.b == 7 && p.a == 255
+}
+
+test "cur rejects ico container and other input" {
+    let img = blank_image(1, 1, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    let ico = encode_ico(img)?
+    let outcome: Result<image.Image, Error> = try { .Ok(decode_cur(ico)?) } catch { err => .Err(err) }
+    assert outcome is .Err(.Malformed)
+    let hotspot = decode_cur_hotspot(ico)
+    assert hotspot is .None
+    let empty = std.bytes.of_str("")
+    let empty_outcome: Result<image.Image, Error> = try { .Ok(decode_cur(empty)?) } catch { err => .Err(err) }
+    assert empty_outcome is .Err(.Malformed)
+    assert decode_cur_hotspot(empty) is .None
+}

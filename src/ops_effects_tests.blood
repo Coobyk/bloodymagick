@@ -1,0 +1,200 @@
+namespace app
+
+fn effects_test_image() -> image.Image {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    img
+}
+
+fn effects_gradient_image(size: u32) -> image.Image {
+    let img = blank_image(size, size, Rgba { r: 0, g: 0, b: 50, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let y: u32 = 0
+    while y < size {
+        let x: u32 = 0
+        while x < size {
+            set_px(mut dst, x, y, size, Rgba { r: (x * 40).to_u8(), g: (y * 40).to_u8(), b: 50, a: 255 })
+            x += 1
+        }
+        y += 1
+    }
+    img
+}
+
+fn effects_constant_image(w: u32, h: u32, color: Rgba) -> image.Image {
+    blank_image(w, h, color)
+}
+
+test "wave zero amplitude copies image" {
+    let img = effects_test_image()
+    let out = apply_wave(img, 0.0, 100.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    assert out.w == 2 && out.h == 2
+    let i: u64 = 0
+    while i < 16 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "wave grows height and shifts rows" {
+    let bg = Rgba { r: 7, g: 7, b: 7, a: 255 }
+    let img = effects_test_image()
+    let out = apply_wave(img, 1.0, 4.0, 0.0, bg)
+    assert out.w == 2 && out.h == 4
+    let top = px(out, 0, 0)
+    assert top.r == 7 && top.g == 7 && top.b == 7
+    let red = px(out, 0, 1)
+    assert red.r == 255 && red.g == 0 && red.b == 0
+    let green = px(out, 1, 2)
+    assert green.r == 0 && green.g == 255 && green.b == 0
+}
+
+test "wave phase shifts the sine" {
+    let bg = Rgba { r: 0, g: 0, b: 0, a: 0 }
+    let img = effects_test_image()
+    let out = apply_wave(img, 1.0, 4.0, 90.0, bg)
+    let red = px(out, 0, 2)
+    assert red.r == 255 && red.g == 0 && red.b == 0
+}
+
+test "swirl zero degrees copies image" {
+    let img = effects_test_image()
+    let out = apply_swirl(img, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let i: u64 = 0
+    while i < 16 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "swirl rotates pixels around centre" {
+    let img = effects_test_image()
+    let out = apply_swirl(img, 90.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    assert out.w == 2 && out.h == 2
+    let corner = px(out, 0, 0)
+    assert corner.r > 200 && corner.r < 245
+    assert corner.g > 5 && corner.g < 35
+    assert corner.b == 0
+    assert !(corner.r == 255 && corner.g == 0)
+}
+
+test "swirl preserves centre pixel" {
+    let img = effects_constant_image(3, 3, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 1, 1, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    let out = apply_swirl(img, 120.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let center = px(out, 1, 1)
+    assert center.r == 255 && center.g == 0 && center.b == 0
+}
+
+test "implode zero amount copies image" {
+    let img = effects_gradient_image(5)
+    let out = apply_implode(img, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    assert img.pixels.len() == 100
+    let i: u64 = 0
+    while i < 100 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "implode pulls interior pixels toward centre" {
+    let img = effects_gradient_image(5)
+    let bg = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let out = apply_implode(img, 1.0, bg)
+    assert out.w == 5 && out.h == 5
+    let corner = px(out, 0, 0)
+    assert corner.r == 0 && corner.g == 0 && corner.b == 50
+    let center = px(out, 2, 2)
+    assert center.r == 80 && center.g == 80 && center.b == 50
+    let pulled = px(out, 2, 1)
+    assert pulled.g < 40 && pulled.g > 0
+    let exploded = apply_implode(img, -1.0, bg)
+    let pushed = px(exploded, 2, 1)
+    assert pushed.g > 40
+}
+
+test "shade constant surface reflects straight overhead light" {
+    let img = effects_constant_image(3, 3, Rgba { r: 255, g: 255, b: 255, a: 123 })
+    let bg = Rgba { r: 255, g: 255, b: 255, a: 255 }
+    let up = apply_shade(img, 0.0, 90.0, bg)
+    let lit = px(up, 1, 1)
+    assert lit.r == 255 && lit.g == 255 && lit.b == 255 && lit.a == 123
+    let side = apply_shade(img, 0.0, 0.0, bg)
+    let dark = px(side, 1, 1)
+    assert dark.r == 0 && dark.g == 0 && dark.b == 0 && dark.a == 123
+}
+
+test "shade gradient responds to light azimuth" {
+    let img = blank_image(3, 3, Rgba { r: 0, g: 0, b: 0, a: 180 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let y: u32 = 0
+    while y < 3 {
+        let x: u32 = 0
+        while x < 3 {
+            let v = (x * 100).to_u8()
+            set_px(mut dst, x, y, 3, Rgba { r: v, g: v, b: v, a: 180 })
+            x += 1
+        }
+        y += 1
+    }
+    let bg = Rgba { r: 0, g: 0, b: 0, a: 0 }
+    let from_right = apply_shade(img, 180.0, 0.0, bg)
+    let bright = px(from_right, 1, 1)
+    assert bright.r == bright.g && bright.g == bright.b
+    assert bright.r > 150
+    assert bright.a == 180
+    let from_left = apply_shade(img, 0.0, 0.0, bg)
+    let dark = px(from_left, 1, 1)
+    assert dark.r == 0 && dark.g == 0 && dark.b == 0
+}
+
+test "shear identity copies image" {
+    let img = effects_test_image()
+    let out = apply_shear(img, 0.0, 0.0, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    assert out.w == 2 && out.h == 2
+    let i: u64 = 0
+    while i < 16 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "shear x grows width and samples bilinearly" {
+    let bg = Rgba { r: 0, g: 0, b: 0, a: 0 }
+    let img = effects_test_image()
+    let out = apply_shear(img, 45.0, 0.0, bg)?
+    assert out.w == 4 && out.h == 2
+    let corner = px(out, 0, 0)
+    assert corner.r == 0 && corner.g == 0 && corner.b == 0
+    let blended = px(out, 2, 0)
+    assert blended.r == 128 && blended.g == 128 && blended.b == 0
+}
+
+test "shear rejects discontinuous angles" {
+    let img = effects_test_image()
+    let bg = Rgba { r: 0, g: 0, b: 0, a: 0 }
+    let rx: Result<image.Image, Error> = try { .Ok(apply_shear(img, 90.0, 0.0, bg)?) } catch { err => .Err(err) }
+    assert rx is .Err(.BadGeometry)
+    let ry: Result<image.Image, Error> = try { .Ok(apply_shear(img, 0.0, -90.0, bg)?) } catch { err => .Err(err) }
+    assert ry is .Err(.BadGeometry)
+}
+
+test "skew wrappers delegate to shear" {
+    let img = effects_test_image()
+    let bg = Rgba { r: 0, g: 0, b: 0, a: 0 }
+    let direct = apply_shear(img, 45.0, 0.0, bg)?
+    let via_x = apply_skew_x(img, 45.0, bg)?
+    assert via_x.w == direct.w && via_x.h == direct.h
+    let i: u64 = 0
+    while i < direct.pixels.len() {
+        assert via_x.pixels[i] == direct.pixels[i]
+        i += 1
+    }
+    let same = apply_skew_y(img, 0.0, bg)?
+    assert same.w == 2 && same.h == 2
+}

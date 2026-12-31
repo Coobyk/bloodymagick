@@ -1,0 +1,127 @@
+namespace svg
+
+test "inline style font-size and text-anchor apply to text" {
+    let image = scene(
+        "<text x='16' y='7' font-size='7' style='text-anchor:middle;fill:red'>I</text>",
+        32, 16,
+    )?
+    assert pixel(image, 15, 0) == RED
+    assert pixel(image, 13, 0) == 0
+    let styled_size = scene(
+        "<text x='0' y='14' style='font-size:14px;fill:red'>I</text>", 16, 16,
+    )?
+    assert pixel(styled_size, 4, 1) == RED
+    assert pixel(styled_size, 1, 1) == 0
+}
+
+test "style element element class and id selectors apply to shapes" {
+    let by_tag = scene("<style>rect { fill: red }</style><rect width='1' height='1'/>", 1, 1)?
+    assert pixel(by_tag, 0, 0) == RED
+    let by_class = scene(
+        "<style>.a { fill: red }</style><rect class='b a' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(by_class, 0, 0) == RED
+    let by_id = scene(
+        "<style>#b { fill: red }</style><rect id='b' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(by_id, 0, 0) == RED
+    let selector_list = scene(
+        "<style>.a, rect#b { fill: red }</style><rect id='b' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(selector_list, 0, 0) == RED
+}
+
+test "css cascade orders specificity source order and inline style" {
+    let specificity = scene(
+        "<style>rect { fill: red } .a { fill: blue } #b { fill: red }</style><rect id='b' class='a' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(specificity, 0, 0) == RED
+    let later = scene(
+        "<style>.a { fill: red } .a { fill: blue }</style><rect class='a' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(later, 0, 0) == BLUE
+    let inline = scene(
+        "<style>#b { fill: red }</style><rect id='b' fill='blue' style='fill:red' width='1' height='1'/>",
+        1, 1,
+    )?
+    assert pixel(inline, 0, 0) == RED
+    let style_over_attr = scene(
+        "<style>.a { fill: red }</style><rect class='a' fill='blue' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(style_over_attr, 0, 0) == RED
+}
+
+test "css selectors do not match unrelated elements" {
+    let image = scene(
+        "<style>circle { fill: red } .a { fill: red } #b { fill: red }</style><rect width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(image, 0, 0) == BLACK
+    let attr_exact = scene(
+        "<style>.A { fill: red }</style><rect class='a' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(attr_exact, 0, 0) == BLACK
+}
+
+test "css stroke and opacity properties apply to shapes" {
+    let image = scene(
+        "<style>.a { fill: red; fill-opacity: .5 } .s { fill: none; stroke: blue; stroke-width: 2 }</style><rect class='a' width='2' height='2'/><rect class='s' x='3' y='1' width='2' height='2'/>", 6, 4,
+    )?
+    assert pixel(image, 0, 0) == 0x8000_00FF
+    assert pixel(image, 2, 1) == BLUE
+}
+
+test "pattern fills tile in user space" {
+    let image = scene(
+        "<defs><pattern id='p' width='2' height='2' patternUnits='userSpaceOnUse'><rect width='1' height='1' fill='red'/><rect x='1' y='1' width='1' height='1' fill='blue'/></pattern></defs><rect width='4' height='4' fill='url(#p)'/>", 4, 4,
+    )?
+    assert pixel(image, 0, 0) == RED
+    assert pixel(image, 1, 1) == BLUE
+    assert pixel(image, 2, 0) == RED
+    assert pixel(image, 1, 2) == 0
+    assert pixel(image, 3, 3) == BLUE
+}
+
+test "pattern fills with objectBoundingBox units" {
+    let image = scene(
+        "<defs><pattern id='q' width='0.5' height='0.5'><rect width='2' height='2' fill='red'/></pattern></defs><rect x='1' y='1' width='4' height='4' fill='url(#q)'/>", 6, 6,
+    )?
+    assert pixel(image, 2, 2) == RED
+    assert pixel(image, 4, 4) == RED
+    assert pixel(image, 0, 0) == 0
+}
+
+test "css rules can reference paint servers" {
+    let image = scene(
+        "<defs><linearGradient id='g'><stop offset='0' stop-color='red'/><stop offset='1' stop-color='red'/></linearGradient></defs><style>.a { fill: url(#g) }</style><rect class='a' width='1' height='1'/>", 1, 1,
+    )?
+    assert pixel(image, 0, 0) == RED
+}
+
+test "unknown paint server falls back to the paint fallback color" {
+    let image = scene(
+        "<rect width='2' height='2' fill='url(#missing) red'/>", 2, 2,
+    )?
+    assert pixel(image, 0, 0) == RED
+}
+
+test "luminance mask clips an element and group" {
+    let image = scene(
+        "<defs><mask id='m'><rect width='2' height='2' fill='white'/></mask></defs><rect width='4' height='2' fill='red' mask='url(#m)'/>", 4, 2,
+    )?
+    assert pixel(image, 1, 1) == RED
+    assert pixel(image, 3, 1) == 0
+    let black = scene(
+        "<defs><mask id='m'><rect width='4' height='2' fill='white'/><rect x='2' width='2' height='2' fill='black'/></mask></defs><g mask='url(#m)'><rect width='4' height='2' fill='red'/></g>", 4, 2,
+    )?
+    assert pixel(black, 0, 0) == RED
+    assert pixel(black, 3, 0) == 0
+}
+
+test "feGaussianBlur filter blurs an element" {
+    let image = scene(
+        "<defs><filter id='f'><feGaussianBlur stdDeviation='1'/></filter></defs><rect x='2' y='2' width='1' height='1' fill='red' filter='url(#f)'/>", 6, 6,
+    )?
+    assert pixel(image, 1, 2) != 0
+    assert pixel(image, 2, 2) != RED
+    assert pixel(image, 5, 5) == 0
+}

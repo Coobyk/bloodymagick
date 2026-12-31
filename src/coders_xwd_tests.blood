@@ -1,0 +1,115 @@
+namespace app
+
+fn xwd_test_header(w: u32, h: u32, bpp: u32, bpl: u32, visual: u32, rmask: u32, gmask: u32, bmask: u32, ncolors: u32, byte_order: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(100)
+    out.push_u32_be(100)
+    out.push_u32_be(7)
+    out.push_u32_be(2)
+    out.push_u32_be(bpp)
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push_u32_be(0)
+    out.push_u32_be(byte_order)
+    out.push_u32_be(32)
+    out.push_u32_be(1)
+    out.push_u32_be(32)
+    out.push_u32_be(bpp)
+    out.push_u32_be(bpl)
+    out.push_u32_be(visual)
+    out.push_u32_be(rmask)
+    out.push_u32_be(gmask)
+    out.push_u32_be(bmask)
+    out.push_u32_be(24)
+    out.push_u32_be(256)
+    out.push_u32_be(ncolors)
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out
+}
+
+test "xwd truecolor round trip" {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 255, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 0, 1, 3, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut dst, 1, 1, 3, Rgba { r: 4, g: 5, b: 6, a: 255 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 7, g: 8, b: 9, a: 255 })
+    let encoded = encode_xwd(img)?
+    assert encoded.len() == 100 + 3 * 2 * 4
+    assert encoded[0] == 0 && encoded[3] == 100
+    let decoded = decode_xwd(encoded)?
+    assert decoded.w == 3 && decoded.h == 2
+    let c = px(decoded, 1, 0)
+    assert c.r == 200 && c.g == 100 && c.b == 50 && c.a == 255
+    let d = px(decoded, 2, 1)
+    assert d.r == 7 && d.g == 8 && d.b == 9 && d.a == 255
+}
+
+test "xwd 24-bit truecolor decode" {
+    let out = xwd_test_header(2, 1, 24, 6, 4, 0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0, 1)
+    out.push_byte(0xff)
+    out.push_byte(0x00)
+    out.push_byte(0x00)
+    out.push_byte(0x00)
+    out.push_byte(0x80)
+    out.push_byte(0xff)
+    let decoded = decode_xwd(out.into_vec())?
+    assert decoded.w == 2 && decoded.h == 1
+    let a = px(decoded, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 0 && b.g == 128 && b.b == 255 && b.a == 255
+}
+
+test "xwd 16-bit truecolor decode" {
+    let out = xwd_test_header(2, 1, 16, 4, 4, 0xf800, 0x07e0, 0x001f, 0, 1)
+    out.push_u16_be(0xf800)
+    out.push_u16_be(0x07e0)
+    let decoded = decode_xwd(out.into_vec())?
+    assert decoded.w == 2 && decoded.h == 1
+    let a = px(decoded, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0
+    let b = px(decoded, 1, 0)
+    assert b.r == 0 && b.g == 255 && b.b == 0
+}
+
+test "xwd 8-bit pseudocolor decode" {
+    let out = xwd_test_header(2, 1, 8, 2, 3, 0, 0, 0, 2, 1)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_byte(7)
+    out.push_byte(0)
+    out.push_u32_be(1)
+    out.push_u16_be(65535)
+    out.push_u16_be(32768)
+    out.push_u16_be(0)
+    out.push_byte(7)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(1)
+    let decoded = decode_xwd(out.into_vec())?
+    assert decoded.w == 2 && decoded.h == 1
+    let a = px(decoded, 0, 0)
+    assert a.r == 0 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 255 && b.g == 128 && b.b == 0 && b.a == 255
+}
+
+test "xwd rejects bad header" {
+    let out = xwd_test_header(1, 1, 32, 4, 4, 0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0, 1)
+    out.push_u32_be(0)
+    let bad = out.into_vec()
+    bad[4] = 0
+    bad[5] = 0
+    bad[6] = 0
+    bad[7] = 0
+    let r: Result<image.Image, Error> = try { .Ok(decode_xwd(bad)?) } catch { err => .Err(err) }
+    assert r is .Err
+}

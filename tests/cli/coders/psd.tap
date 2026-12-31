@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/psd.tap for merged-layer PSD output.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+for name in solid checker photo; do
+  case "$name" in
+    solid) src="$FIXTURES/solid-red.png" ;;
+    checker) src="$FIXTURES/checker.png" ;;
+    photo) src="$FIXTURES/photo-like.jpg" ;;
+  esac
+  "$MAGICK" "$src" "$TMP/$name.ppm" >/dev/null 2>&1
+  "$MAGICK" "$src" "$TMP/$name.psd" >/dev/null 2>&1
+  "$MAGICK" "$TMP/$name.psd" "$TMP/$name-out.ppm" >/dev/null 2>&1
+  tap_run "$name PSD round trips" "$MAGICK" compare "$TMP/$name.ppm" "$TMP/$name-out.ppm"
+done
+
+tap_finish

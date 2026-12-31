@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Extra effect and color operators coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" -swirl 90 "$TMP/swirl.ppm" >/dev/null 2>&1
+tap_eq "swirl keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/swirl.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -wave 8x64 "$TMP/wave.ppm" >/dev/null 2>&1
+tap_eq "wave grows the height" "64x80" "$(identify -format '%wx%h' "$TMP/wave.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -color-matrix "1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1" "$TMP/matrix.ppm" >/dev/null 2>&1
+tap_eq "color-matrix keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/matrix.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -unique-colors "$TMP/uniq.ppm" >/dev/null 2>&1
+tap_eq "unique-colors produces one row" "4x1" "$(identify -format '%wx%h' "$TMP/uniq.ppm" 2>/dev/null)"
+
+tap_finish

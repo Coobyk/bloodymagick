@@ -1,0 +1,995 @@
+namespace app
+
+// Self-contained MVG-style drawing engine plus a built-in 5x7 ASCII bitmap font.
+// Shapes are rasterized with 4x4 supersampling (per-pixel coverage) and composited
+// source-over, so edges are antialiased and opacity blends correctly.
+
+@derive(Copy)
+struct Affine {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+}
+
+struct Paint {
+    fill: Rgba
+    stroke: Rgba
+    stroke_width: f64
+    fill_opacity: f64
+    stroke_opacity: f64
+    opacity: f64
+    transform: Affine
+}
+
+fn affine_identity() -> Affine {
+    Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+fn affine_translate(tx: f64, ty: f64) -> Affine {
+    Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+}
+
+fn affine_scale(sx: f64, sy: f64) -> Affine {
+    Affine { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+}
+
+fn affine_rotate(deg: f64) -> Affine {
+    let rad = deg * std.f64.PI / 180.0
+    let s = std.f64.sin(rad)
+    let c = std.f64.cos(rad)
+    Affine { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 }
+}
+
+fn affine_mul(m: Affine, n: Affine) -> Affine {
+    Affine {
+        a: m.a * n.a + m.c * n.b,
+        b: m.b * n.a + m.d * n.b,
+        c: m.a * n.c + m.c * n.d,
+        d: m.b * n.c + m.d * n.d,
+        e: m.a * n.e + m.c * n.f + m.e,
+        f: m.b * n.e + m.d * n.f + m.f,
+    }
+}
+
+fn affine_apply(m: Affine, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+fn affine_scale_factor(m: Affine) -> f64 {
+    let sx = std.f64.hypot(m.a, m.b)
+    let sy = std.f64.hypot(m.c, m.d)
+    (sx + sy) * 0.5
+}
+
+fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    v
+}
+
+fn with_alpha(c: Rgba, factor: f64) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a: clamp_channel(c.a.to_f64() * clamp01(factor)) }
+}
+
+fn blend_pixel(mut dst: [u8], w: u32, h: u32, x: i64, y: i64, color: Rgba, coverage: f64) {
+    if x < 0 || y < 0 { return }
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    if x0 >= w.to_u64() || y0 >= h.to_u64() { return }
+    let cov = clamp01(coverage)
+    if cov <= 0.0 || color.a == 0 { return }
+    let idx = (y0 * w.to_u64() + x0) * 4
+    let sa = (color.a.to_f64() / 255.0) * cov
+    let da = dst[idx + 3].to_f64() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 {
+        dst[idx] = 0
+        dst[idx + 1] = 0
+        dst[idx + 2] = 0
+        dst[idx + 3] = 0
+        return
+    }
+    let rr = (color.r.to_f64() * sa + dst[idx].to_f64() * da * (1.0 - sa)) / out_a
+    let rg = (color.g.to_f64() * sa + dst[idx + 1].to_f64() * da * (1.0 - sa)) / out_a
+    let rb = (color.b.to_f64() * sa + dst[idx + 2].to_f64() * da * (1.0 - sa)) / out_a
+    dst[idx] = clamp_channel(rr)
+    dst[idx + 1] = clamp_channel(rg)
+    dst[idx + 2] = clamp_channel(rb)
+    dst[idx + 3] = clamp_channel(out_a * 255.0)
+}
+
+fn point_in_polygon(px: f64, py: f64, pts: [f64]) -> bool {
+    let n = pts.len() / 2
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    let i: u64 = 0
+    while i < n {
+        let xi = pts[i * 2]
+        let yi = pts[i * 2 + 1]
+        let xj = pts[j * 2]
+        let yj = pts[j * 2 + 1]
+        if (yi > py) != (yj > py) {
+            let x_at = xi + (py - yi) * (xj - xi) / (yj - yi)
+            if px < x_at { inside = !inside }
+        }
+        j = i
+        i += 1
+    }
+    inside
+}
+
+fn point_segment_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    if len2 <= 0.0 {
+        return std.f64.hypot(px - x0, py - y0)
+    }
+    let t = clamp01(((px - x0) * dx + (py - y0) * dy) / len2)
+    std.f64.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+}
+
+fn bounds(pts: [f64], pad: f64) -> (i64, i64, i64, i64) {
+    let n = pts.len() / 2
+    if n == 0 { return (0, -1, 0, -1) }
+    let minx = pts[0]
+    let maxx = pts[0]
+    let miny = pts[1]
+    let maxy = pts[1]
+    let i: u64 = 1
+    while i < n {
+        let x = pts[i * 2]
+        let y = pts[i * 2 + 1]
+        if x < minx { minx = x }
+        if x > maxx { maxx = x }
+        if y < miny { miny = y }
+        if y > maxy { maxy = y }
+        i += 1
+    }
+    (
+        std.f64.floor(minx - pad).to_i64(),
+        std.f64.floor(miny - pad).to_i64(),
+        std.f64.ceil(maxx + pad).to_i64(),
+        std.f64.ceil(maxy + pad).to_i64(),
+    )
+}
+
+fn transform_points(pts: [f64], m: Affine) -> Vec<f64> {
+    let n = pts.len() / 2
+    let out: Vec<f64> = Vec.with_capacity(pts.len())
+    let i: u64 = 0
+    while i < n {
+        let (x, y) = affine_apply(m, pts[i * 2], pts[i * 2 + 1])
+        out.push(x)
+        out.push(y)
+        i += 1
+    }
+    out
+}
+
+fn fill_polygon(mut dst: [u8], w: u32, h: u32, pts: [f64], color: Rgba, opacity: f64) {
+    let n = pts.len() / 2
+    if n < 3 || color.a == 0 || opacity <= 0.0 { return }
+    let (x0, y0, x1, y1) = bounds(pts, 1.0)
+    let tinted = with_alpha(color, opacity)
+    let py = y0
+    while py <= y1 {
+        let pxx = x0
+        while pxx <= x1 {
+            let hits: u32 = 0
+            let sy: u32 = 0
+            while sy < 4 {
+                let sx: u32 = 0
+                while sx < 4 {
+                    let fx = pxx.to_f64() + (sx.to_f64() + 0.5) / 4.0
+                    let fy = py.to_f64() + (sy.to_f64() + 0.5) / 4.0
+                    if point_in_polygon(fx, fy, pts) { hits += 1 }
+                    sx += 1
+                }
+                sy += 1
+            }
+            if hits > 0 {
+                blend_pixel(mut dst, w, h, pxx, py, tinted, hits.to_f64() / 16.0)
+            }
+            pxx += 1
+        }
+        py += 1
+    }
+}
+
+fn stroke_polyline(mut dst: [u8], w: u32, h: u32, pts: [f64], closed: bool, color: Rgba, opacity: f64, width: f64) {
+    let n = pts.len() / 2
+    if n == 0 || color.a == 0 || opacity <= 0.0 || width <= 0.0 { return }
+    let half = width * 0.5
+    let (x0, y0, x1, y1) = bounds(pts, half + 1.0)
+    let tinted = with_alpha(color, opacity)
+    let seg_count = if closed { n } else { if n > 1 { n - 1 } else { 0 } }
+    let py = y0
+    while py <= y1 {
+        let pxx = x0
+        while pxx <= x1 {
+            let hits: u32 = 0
+            let sy: u32 = 0
+            while sy < 4 {
+                let sx: u32 = 0
+                while sx < 4 {
+                    let fx = pxx.to_f64() + (sx.to_f64() + 0.5) / 4.0
+                    let fy = py.to_f64() + (sy.to_f64() + 0.5) / 4.0
+                    let hit = false
+                    if n == 1 {
+                        if std.f64.hypot(fx - pts[0], fy - pts[1]) <= half { hit = true }
+                    } else {
+                        let s: u64 = 0
+                        while s < seg_count {
+                            let a = s
+                            let b = if s + 1 == n { 0 } else { s + 1 }
+                            let d = point_segment_distance(fx, fy, pts[a * 2], pts[a * 2 + 1], pts[b * 2], pts[b * 2 + 1])
+                            if d <= half { hit = true }
+                            s += 1
+                            if hit { break }
+                        }
+                    }
+                    if hit { hits += 1 }
+                    sx += 1
+                }
+                sy += 1
+            }
+            if hits > 0 {
+                blend_pixel(mut dst, w, h, pxx, py, tinted, hits.to_f64() / 16.0)
+            }
+            pxx += 1
+        }
+        py += 1
+    }
+}
+
+fn append_arc(mut out: Vec<f64>, cx: f64, cy: f64, rx: f64, ry: f64, a0: f64, a1: f64, segs: u32) {
+    let i: u32 = 0
+    while i <= segs {
+        let t = i.to_f64() / segs.to_f64()
+        let ang = (a0 + (a1 - a0) * t) * std.f64.PI / 180.0
+        out.push(cx + rx * std.f64.cos(ang))
+        out.push(cy + ry * std.f64.sin(ang))
+        i += 1
+    }
+}
+
+fn ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64, a0: f64, a1: f64, segs: u32) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity((segs + 1).to_u64() * 2)
+    append_arc(mut out, cx, cy, rx, ry, a0, a1, segs)
+    out
+}
+
+fn rect_points(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<f64> {
+    let left = std.f64.min(x0, x1)
+    let right = std.f64.max(x0, x1)
+    let top = std.f64.min(y0, y1)
+    let bottom = std.f64.max(y0, y1)
+    let out: Vec<f64> = Vec.with_capacity(8)
+    out.push(left)
+    out.push(top)
+    out.push(right)
+    out.push(top)
+    out.push(right)
+    out.push(bottom)
+    out.push(left)
+    out.push(bottom)
+    out
+}
+
+fn roundrect_points(x0: f64, y0: f64, x1: f64, y1: f64, rx: f64, ry: f64) -> Vec<f64> {
+    let left = std.f64.min(x0, x1)
+    let right = std.f64.max(x0, x1)
+    let top = std.f64.min(y0, y1)
+    let bottom = std.f64.max(y0, y1)
+    let half_w = (right - left) * 0.5
+    let half_h = (bottom - top) * 0.5
+    let rrx = std.f64.min(std.f64.max(rx, 0.0), half_w)
+    let rry = std.f64.min(std.f64.max(ry, 0.0), half_h)
+    let out: Vec<f64> = Vec.with_capacity(80)
+    out.push(left + rrx)
+    out.push(top)
+    out.push(right - rrx)
+    out.push(top)
+    append_arc(mut out, right - rrx, top + rry, rrx, rry, -90.0, 0.0, 8)
+    out.push(right)
+    out.push(bottom - rry)
+    append_arc(mut out, right - rrx, bottom - rry, rrx, rry, 0.0, 90.0, 8)
+    out.push(left + rrx)
+    out.push(bottom)
+    append_arc(mut out, left + rrx, bottom - rry, rrx, rry, 90.0, 180.0, 8)
+    out.push(left)
+    out.push(top + rry)
+    append_arc(mut out, left + rrx, top + rry, rrx, rry, 180.0, 270.0, 8)
+    out
+}
+
+fn is_digit_byte(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn scan_number(text: str, start: u64) -> (f64, u64) fails { Error } {
+    let at = start
+    let begin = at
+    if at < text.len() && (text.byte(at) == 45 || text.byte(at) == 43) { at += 1 }
+    let any = false
+    while at < text.len() && is_digit_byte(text.byte(at)) {
+        at += 1
+        any = true
+    }
+    if at < text.len() && text.byte(at) == 46 {
+        at += 1
+        while at < text.len() && is_digit_byte(text.byte(at)) {
+            at += 1
+            any = true
+        }
+    }
+    if !any { fail .BadOption }
+    if at < text.len() && (text.byte(at) == 101 || text.byte(at) == 69) {
+        let look = at + 1
+        if look < text.len() && (text.byte(look) == 45 || text.byte(look) == 43) { look += 1 }
+        let exp_any = false
+        while look < text.len() && is_digit_byte(text.byte(look)) {
+            look += 1
+            exp_any = true
+        }
+        if exp_any { at = look }
+    }
+    let value = std.num.parse_f64(text[begin..at]) ?? fail .BadOption
+    if !std.f64.is_finite(value) { fail .BadOption }
+    (value, at)
+}
+
+fn parse_numbers(rest: str) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.new()
+    let at: u64 = 0
+    let n = rest.len()
+    while at < n {
+        let c = rest.byte(at)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 {
+            at += 1
+            continue
+        }
+        let (v, next) = scan_number(rest, at)?
+        out.push(v)
+        at = next
+    }
+    out
+}
+
+fn parse_prefix_number(rest: str) -> f64 fails { Error } {
+    let v = parse_numbers(rest)?
+    if v.len() == 0 { fail .BadOption }
+    v[0]
+}
+
+fn skip_seps(text: str, start: u64) -> u64 {
+    let at = start
+    let n = text.len()
+    while at < n {
+        let c = text.byte(at)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+fn is_path_cmd(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn parse_quoted_arg(rest: str) -> str fails { Error } {
+    let t = rest.trim()
+    if t.len() >= 2 {
+        let q = t.byte(0)
+        let end = t.len() - 1
+        if (q == 34 || q == 39) && t.byte(end) == q {
+            return t[1..end].clone()
+        }
+    }
+    if t.len() == 0 { fail .BadOption }
+    t.clone()
+}
+
+fn parse_text_command(rest: str) -> (f64, f64, str) fails { Error } {
+    let t = rest.trim()
+    let at = skip_seps(t, 0)
+    let (x, at1) = scan_number(t, at)?
+    let at2 = skip_seps(t, at1)
+    let (y, at3) = scan_number(t, at2)?
+    let at4 = skip_seps(t, at3)
+    let body = parse_quoted_arg(t[at4..t.len()].clone())?
+    (x, y, body)
+}
+
+fn path_read(data: str, at: u64) -> (f64, u64) fails { Error } {
+    let p = skip_seps(data, at)
+    scan_number(data, p)?
+}
+
+fn append_quad(mut out: Vec<f64>, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) {
+    let len = std.f64.hypot(x1 - x0, y1 - y0) + std.f64.hypot(x2 - x1, y2 - y1)
+    let steps = std.f64.min(std.f64.max(len / 2.0, 8.0), 96.0).to_u32()
+    let i: u32 = 1
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        let mt = 1.0 - t
+        out.push(mt * mt * x0 + 2.0 * mt * t * x1 + t * t * x2)
+        out.push(mt * mt * y0 + 2.0 * mt * t * y1 + t * t * y2)
+        i += 1
+    }
+}
+
+fn append_cubic(mut out: Vec<f64>, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
+    let len = std.f64.hypot(x1 - x0, y1 - y0) + std.f64.hypot(x2 - x1, y2 - y1) + std.f64.hypot(x3 - x2, y3 - y2)
+    let steps = std.f64.min(std.f64.max(len / 2.0, 8.0), 96.0).to_u32()
+    let i: u32 = 1
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        let mt = 1.0 - t
+        let b0 = mt * mt * mt
+        let b1 = 3.0 * mt * mt * t
+        let b2 = 3.0 * mt * t * t
+        let b3 = t * t * t
+        out.push(b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3)
+        out.push(b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3)
+        i += 1
+    }
+}
+
+fn path_flush(mut dst: [u8], w: u32, h: u32, cur: [f64], closed: bool, st: Paint) {
+    if cur.len() < 4 { return }
+    let dev = transform_points(cur, st.transform)
+    let factor = affine_scale_factor(st.transform)
+    fill_polygon(mut dst, w, h, dev.view_of(), st.fill, st.fill_opacity * st.opacity)
+    stroke_polyline(mut dst, w, h, dev.view_of(), closed, st.stroke, st.stroke_opacity * st.opacity, st.stroke_width * factor)
+}
+
+fn draw_path(mut dst: [u8], w: u32, h: u32, data: str, st: Paint) fails { Error } {
+    let cur: Vec<f64> = Vec.new()
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let last_ctrl_x = 0.0
+    let last_ctrl_y = 0.0
+    let prev_up: u8 = 0
+    let cmd: u8 = 0
+    let at: u64 = 0
+    let n = data.len()
+    while true {
+        let p = skip_seps(data, at)
+        if p >= n { break }
+        if is_path_cmd(data.byte(p)) {
+            cmd = data.byte(p)
+            at = p + 1
+        } else {
+            if cmd == 0 { fail .BadOption }
+            at = p
+            if cmd == 'M' { cmd = 'L' }
+            else if cmd == 'm' { cmd = 'l' }
+        }
+        let rel = cmd >= 'a'
+        let up = if rel { cmd - 32 } else { cmd }
+        match up {
+            'M' => {
+                let (x1, n1) = path_read(data, at)?
+                let (y1, n2) = path_read(data, n1)?
+                at = n2
+                let nx = if rel { cx + x1 } else { x1 }
+                let ny = if rel { cy + y1 } else { y1 }
+                path_flush(mut dst, w, h, cur.view_of(), false, st)
+                cur.clear()
+                cur.push(nx)
+                cur.push(ny)
+                cx = nx
+                cy = ny
+                sx = nx
+                sy = ny
+            },
+            'L' => {
+                let (x1, n1) = path_read(data, at)?
+                let (y1, n2) = path_read(data, n1)?
+                at = n2
+                let nx = if rel { cx + x1 } else { x1 }
+                let ny = if rel { cy + y1 } else { y1 }
+                if cur.len() == 0 { cur.push(cx); cur.push(cy) }
+                cur.push(nx)
+                cur.push(ny)
+                cx = nx
+                cy = ny
+            },
+            'H' => {
+                let (x1, n1) = path_read(data, at)?
+                at = n1
+                let nx = if rel { cx + x1 } else { x1 }
+                if cur.len() == 0 { cur.push(cx); cur.push(cy) }
+                cur.push(nx)
+                cur.push(cy)
+                cx = nx
+            },
+            'V' => {
+                let (y1, n1) = path_read(data, at)?
+                at = n1
+                let ny = if rel { cy + y1 } else { y1 }
+                if cur.len() == 0 { cur.push(cx); cur.push(cy) }
+                cur.push(cx)
+                cur.push(ny)
+                cy = ny
+            },
+            'C' => {
+                let (x1, n1) = path_read(data, at)?
+                let (y1, n2) = path_read(data, n1)?
+                let (x2, n3) = path_read(data, n2)?
+                let (y2, n4) = path_read(data, n3)?
+                let (x3, n5) = path_read(data, n4)?
+                let (y3, n6) = path_read(data, n5)?
+                at = n6
+                let c1x = if rel { cx + x1 } else { x1 }
+                let c1y = if rel { cy + y1 } else { y1 }
+                let c2x = if rel { cx + x2 } else { x2 }
+                let c2y = if rel { cy + y2 } else { y2 }
+                let nx = if rel { cx + x3 } else { x3 }
+                let ny = if rel { cy + y3 } else { y3 }
+                if cur.len() == 0 { cur.push(cx); cur.push(cy) }
+                append_cubic(mut cur, cx, cy, c1x, c1y, c2x, c2y, nx, ny)
+                last_ctrl_x = c2x
+                last_ctrl_y = c2y
+                cx = nx
+                cy = ny
+            },
+            'S' => {
+                let (x2, n1) = path_read(data, at)?
+                let (y2, n2) = path_read(data, n1)?
+                let (x3, n3) = path_read(data, n2)?
+                let (y3, n4) = path_read(data, n3)?
+                at = n4
+                let c1x = if prev_up == 'C' || prev_up == 'S' { 2.0 * cx - last_ctrl_x } else { cx }
+                let c1y = if prev_up == 'C' || prev_up == 'S' { 2.0 * cy - last_ctrl_y } else { cy }
+                let c2x = if rel { cx + x2 } else { x2 }
+                let c2y = if rel { cy + y2 } else { y2 }
+                let nx = if rel { cx + x3 } else { x3 }
+                let ny = if rel { cy + y3 } else { y3 }
+                if cur.len() == 0 { cur.push(cx); cur.push(cy) }
+                append_cubic(mut cur, cx, cy, c1x, c1y, c2x, c2y, nx, ny)
+                last_ctrl_x = c2x
+                last_ctrl_y = c2y
+                cx = nx
+                cy = ny
+            },
+            'Q' => {
+                let (x1, n1) = path_read(data, at)?
+                let (y1, n2) = path_read(data, n1)?
+                let (x2, n3) = path_read(data, n2)?
+                let (y2, n4) = path_read(data, n3)?
+                at = n4
+                let c1x = if rel { cx + x1 } else { x1 }
+                let c1y = if rel { cy + y1 } else { y1 }
+                let nx = if rel { cx + x2 } else { x2 }
+                let ny = if rel { cy + y2 } else { y2 }
+                if cur.len() == 0 { cur.push(cx); cur.push(cy) }
+                append_quad(mut cur, cx, cy, c1x, c1y, nx, ny)
+                last_ctrl_x = c1x
+                last_ctrl_y = c1y
+                cx = nx
+                cy = ny
+            },
+            'T' => {
+                let (x2, n1) = path_read(data, at)?
+                let (y2, n2) = path_read(data, n1)?
+                at = n2
+                let c1x = if prev_up == 'Q' || prev_up == 'T' { 2.0 * cx - last_ctrl_x } else { cx }
+                let c1y = if prev_up == 'Q' || prev_up == 'T' { 2.0 * cy - last_ctrl_y } else { cy }
+                let nx = if rel { cx + x2 } else { x2 }
+                let ny = if rel { cy + y2 } else { y2 }
+                if cur.len() == 0 { cur.push(cx); cur.push(cy) }
+                append_quad(mut cur, cx, cy, c1x, c1y, nx, ny)
+                last_ctrl_x = c1x
+                last_ctrl_y = c1y
+                cx = nx
+                cy = ny
+            },
+            'Z' => {
+                path_flush(mut dst, w, h, cur.view_of(), true, st)
+                cur.clear()
+                cx = sx
+                cy = sy
+            },
+            _ => fail .BadOption,
+        }
+        prev_up = up
+    }
+    path_flush(mut dst, w, h, cur.view_of(), false, st)
+}
+
+fn draw_text_mvg(mut dst: [u8], w: u32, h: u32, text: str, x: i64, y: i64, scale: u32, color: Rgba) {
+    let s = if scale == 0 { 1 } else { scale }
+    let step: i64 = 6 * s.to_i64()
+    let pen_x = x
+    let pen_y = y
+    for ch in text.chars() {
+        if ch == 10 {
+            pen_x = x
+            pen_y += step
+            continue
+        }
+        if ch >= 32 && ch <= 126 {
+            draw_glyph(mut dst, w, h, ch.to_u8(), pen_x, pen_y, s, color)
+        }
+        pen_x += step
+    }
+}
+
+fn apply_fill_and_stroke(mut dst: [u8], w: u32, h: u32, user_pts: [f64], st: Paint) {
+    let dev = transform_points(user_pts, st.transform)
+    let factor = affine_scale_factor(st.transform)
+    fill_polygon(mut dst, w, h, dev.view_of(), st.fill, st.fill_opacity * st.opacity)
+    stroke_polyline(mut dst, w, h, dev.view_of(), true, st.stroke, st.stroke_opacity * st.opacity, st.stroke_width * factor)
+}
+
+fn apply_stroke_only(mut dst: [u8], w: u32, h: u32, user_pts: [f64], closed: bool, st: Paint) {
+    let dev = transform_points(user_pts, st.transform)
+    let factor = affine_scale_factor(st.transform)
+    stroke_polyline(mut dst, w, h, dev.view_of(), closed, st.stroke, st.stroke_opacity * st.opacity, st.stroke_width * factor)
+}
+
+fn apply_statement(mut dst: [u8], w: u32, h: u32, stmt: str, mut st: Paint, mut stack: Vec<Paint>) -> () fails { Error } {
+    let s = stmt.trim()
+    if s.is_empty() { return }
+    let n = s.len()
+    let at: u64 = 0
+    while at < n && s.byte(at) != 32 && s.byte(at) != 9 { at += 1 }
+    let name = std.text.ascii_lower_str(s[0..at].clone())
+    let rest = s[at..n].trim()
+    match name {
+        "fill" => { st.fill = parse_color(rest)? },
+        "stroke" => { st.stroke = parse_color(rest)? },
+        "stroke-width" => { st.stroke_width = parse_prefix_number(rest)? },
+        "fill-opacity" => { st.fill_opacity = clamp01(parse_prefix_number(rest)?) },
+        "stroke-opacity" => { st.stroke_opacity = clamp01(parse_prefix_number(rest)?) },
+        "opacity" => { st.opacity = clamp01(parse_prefix_number(rest)?) },
+        "translate" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 2 { fail .BadOption }
+            st.transform = affine_mul(st.transform, affine_translate(v[0], v[1]))
+        },
+        "scale" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 1 { fail .BadOption }
+            let sx = v[0]
+            let sy = if v.len() >= 2 { v[1] } else { sx }
+            st.transform = affine_mul(st.transform, affine_scale(sx, sy))
+        },
+        "rotate" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 1 { fail .BadOption }
+            st.transform = affine_mul(st.transform, affine_rotate(v[0]))
+        },
+        "affine" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 6 { fail .BadOption }
+            let m = Affine { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+            st.transform = affine_mul(st.transform, m)
+        },
+        "viewbox" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let vw = v[2]
+            let vh = v[3]
+            if vw > 0.0 && vh > 0.0 {
+                let sx = w.to_f64() / vw
+                let sy = h.to_f64() / vh
+                st.transform = affine_mul(affine_scale(sx, sy), affine_translate(-v[0], -v[1]))
+            }
+        },
+        "line" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let pts = [v[0], v[1], v[2], v[3]]
+            apply_stroke_only(mut dst, w, h, pts, false, st)
+        },
+        "rectangle" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let pts = rect_points(v[0], v[1], v[2], v[3])
+            apply_fill_and_stroke(mut dst, w, h, pts.view_of(), st)
+        },
+        "roundrectangle" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let rx = if v.len() >= 5 { v[4] } else { 0.0 }
+            let ry = if v.len() >= 6 { v[5] } else { rx }
+            let pts = roundrect_points(v[0], v[1], v[2], v[3], rx, ry)
+            apply_fill_and_stroke(mut dst, w, h, pts.view_of(), st)
+        },
+        "circle" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 3 { fail .BadOption }
+            let radius = if v.len() >= 4 {
+                std.f64.hypot(v[2] - v[0], v[3] - v[1])
+            } else {
+                v[2]
+            }
+            let pts = ellipse_points(v[0], v[1], radius, radius, 0.0, 360.0, 96)
+            apply_fill_and_stroke(mut dst, w, h, pts.view_of(), st)
+        },
+        "ellipse" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let a0 = if v.len() >= 5 { v[4] } else { 0.0 }
+            let a1 = if v.len() >= 6 { v[5] } else { 360.0 }
+            let full = std.f64.abs(a1 - a0) >= 360.0
+            let pts = ellipse_points(v[0], v[1], v[2], v[3], a0, a1, 96)
+            if full {
+                apply_fill_and_stroke(mut dst, w, h, pts.view_of(), st)
+            } else {
+                apply_stroke_only(mut dst, w, h, pts.view_of(), false, st)
+            }
+        },
+        "polygon" | "polyline" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let pts: Vec<f64> = Vec.with_capacity(v.len())
+            let i: u64 = 0
+            while i + 1 < v.len() {
+                pts.push(v[i])
+                pts.push(v[i + 1])
+                i += 2
+            }
+            if name == "polygon" {
+                apply_fill_and_stroke(mut dst, w, h, pts.view_of(), st)
+            } else {
+                apply_stroke_only(mut dst, w, h, pts.view_of(), false, st)
+            }
+        },
+        "point" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 2 { fail .BadOption }
+            let color = if st.fill.a > 0 { st.fill } else { st.stroke }
+            let opacity = if st.fill.a > 0 { st.fill_opacity } else { st.stroke_opacity }
+            let factor = affine_scale_factor(st.transform)
+            let side = std.f64.max(1.0, st.stroke_width * factor)
+            let pts = rect_points(v[0], v[1], v[0] + side, v[1] + side)
+            let dev = transform_points(pts.view_of(), st.transform)
+            fill_polygon(mut dst, w, h, dev.view_of(), color, opacity * st.opacity)
+        },
+        "arc" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let a0 = if v.len() >= 5 { v[4] } else { 0.0 }
+            let a1 = if v.len() >= 6 { v[5] } else { 360.0 }
+            let cx = (v[0] + v[2]) * 0.5
+            let cy = (v[1] + v[3]) * 0.5
+            let rx = std.f64.abs(v[2] - v[0]) * 0.5
+            let ry = std.f64.abs(v[3] - v[1]) * 0.5
+            let full = std.f64.abs(a1 - a0) >= 360.0
+            let pts = ellipse_points(cx, cy, rx, ry, a0, a1, 96)
+            if full {
+                apply_fill_and_stroke(mut dst, w, h, pts.view_of(), st)
+            } else {
+                apply_stroke_only(mut dst, w, h, pts.view_of(), false, st)
+            }
+        },
+        "bezier" => {
+            let v = parse_numbers(rest)?
+            if v.len() < 4 { fail .BadOption }
+            let m = v.len() / 2
+            let pts: Vec<f64> = Vec.with_capacity(v.len() + 128)
+            pts.push(v[0])
+            pts.push(v[1])
+            if m == 3 {
+                append_quad(mut pts, v[0], v[1], v[2], v[3], v[4], v[5])
+            } else if m == 4 {
+                append_cubic(mut pts, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+            } else if (m - 1) % 3 == 0 {
+                let seg_count = (m - 1) / 3
+                let s: u64 = 0
+                let ptx = v[0]
+                let pty = v[1]
+                while s < seg_count {
+                    let i0 = (s * 3 + 1) * 2
+                    let i1 = (s * 3 + 2) * 2
+                    let i2 = (s * 3 + 3) * 2
+                    append_cubic(mut pts, ptx, pty, v[i0], v[i0 + 1], v[i1], v[i1 + 1], v[i2], v[i2 + 1])
+                    ptx = v[i2]
+                    pty = v[i2 + 1]
+                    s += 1
+                }
+            } else {
+                let i: u64 = 1
+                while i < m {
+                    pts.push(v[i * 2])
+                    pts.push(v[i * 2 + 1])
+                    i += 1
+                }
+            }
+            path_flush(mut dst, w, h, pts.view_of(), false, st)
+        },
+        "path" => {
+            let data = parse_quoted_arg(rest)?
+            draw_path(mut dst, w, h, data, st)?
+        },
+        "text" => {
+            let (tx, ty, body) = parse_text_command(rest)?
+            let (px, py) = affine_apply(st.transform, tx, ty)
+            let factor = affine_scale_factor(st.transform)
+            let scale = std.f64.max(1.0, std.f64.floor(factor + 0.5)).to_u32()
+            let color = with_alpha(st.fill, st.fill_opacity * st.opacity)
+            draw_text_mvg(mut dst, w, h, body, px.to_i64(), py.to_i64(), scale, color)
+        },
+        "push" => {
+            if rest == "graphic-context" || rest.len() == 0 { stack.push(st.clone()) }
+        },
+        "pop" => {
+            if rest == "graphic-context" || rest.len() == 0 {
+                if stack.len() > 0 { st = stack.pop() ?? st }
+            }
+        },
+        _ => fail .BadOption,
+    }
+}
+
+pub fn draw_commands(img: view image.Image, mvg: str) -> image.Image fails { Error } {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = img.pixels.clone()
+    let dst = pixels.slice_mut(0, count)
+    let st = Paint {
+        fill: Rgba { r: 0, g: 0, b: 0, a: 255 },
+        stroke: Rgba { r: 0, g: 0, b: 0, a: 0 },
+        stroke_width: 1.0,
+        fill_opacity: 1.0,
+        stroke_opacity: 1.0,
+        opacity: 1.0,
+        transform: affine_identity(),
+    }
+    let stack: Vec<Paint> = Vec.new()
+    for raw_line in mvg.split("\n") {
+        for raw_stmt in raw_line.split(";") {
+            apply_statement(mut dst, img.w, img.h, raw_stmt, mut st, mut stack)?
+        }
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn draw_glyph(mut dst: [u8], w: u32, h: u32, code: u8, x: i64, y: i64, scale: u32, color: Rgba) {
+    let cols = glyph_columns(code)
+    let s = scale.to_i64()
+    let col: u64 = 0
+    while col < 5 {
+        let bits = cols[col]
+        let row: u64 = 0
+        while row < 7 {
+            if ((bits >> row.to_u8()) & 1) == 1 {
+                let dy: u32 = 0
+                while dy < scale {
+                    let dx: u32 = 0
+                    while dx < scale {
+                        let gx = x + col.to_i64() * s + dx.to_i64()
+                        let gy = y + row.to_i64() * s + dy.to_i64()
+                        blend_pixel(mut dst, w, h, gx, gy, color, 1.0)
+                        dx += 1
+                    }
+                    dy += 1
+                }
+            }
+            row += 1
+        }
+        col += 1
+    }
+}
+
+pub fn draw_text(img: view image.Image, text: str, x: i64, y: i64, scale: u32, fill: Rgba) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = img.pixels.clone()
+    let dst = pixels.slice_mut(0, count)
+    draw_text_mvg(mut dst, img.w, img.h, text, x, y, scale, fill)
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn glyph_columns(code: u8) -> [u8; 5] {
+    match code {
+        32 => [0x00, 0x00, 0x00, 0x00, 0x00],
+        33 => [0x00, 0x00, 0x5F, 0x00, 0x00],
+        34 => [0x00, 0x07, 0x00, 0x07, 0x00],
+        35 => [0x14, 0x7F, 0x14, 0x7F, 0x14],
+        36 => [0x24, 0x2A, 0x7F, 0x2A, 0x12],
+        37 => [0x23, 0x13, 0x08, 0x64, 0x62],
+        38 => [0x36, 0x49, 0x55, 0x22, 0x50],
+        39 => [0x00, 0x05, 0x03, 0x00, 0x00],
+        40 => [0x00, 0x1C, 0x22, 0x41, 0x00],
+        41 => [0x00, 0x41, 0x22, 0x1C, 0x00],
+        42 => [0x14, 0x08, 0x3E, 0x08, 0x14],
+        43 => [0x08, 0x08, 0x3E, 0x08, 0x08],
+        44 => [0x00, 0x50, 0x30, 0x00, 0x00],
+        45 => [0x08, 0x08, 0x08, 0x08, 0x08],
+        46 => [0x00, 0x60, 0x60, 0x00, 0x00],
+        47 => [0x20, 0x10, 0x08, 0x04, 0x02],
+        48 => [0x3E, 0x51, 0x49, 0x45, 0x3E],
+        49 => [0x00, 0x42, 0x7F, 0x40, 0x00],
+        50 => [0x42, 0x61, 0x51, 0x49, 0x46],
+        51 => [0x21, 0x41, 0x45, 0x4B, 0x31],
+        52 => [0x18, 0x14, 0x12, 0x7F, 0x10],
+        53 => [0x27, 0x45, 0x45, 0x45, 0x39],
+        54 => [0x3C, 0x4A, 0x49, 0x49, 0x30],
+        55 => [0x01, 0x71, 0x09, 0x05, 0x03],
+        56 => [0x36, 0x49, 0x49, 0x49, 0x36],
+        57 => [0x06, 0x49, 0x49, 0x29, 0x1E],
+        58 => [0x00, 0x36, 0x36, 0x00, 0x00],
+        59 => [0x00, 0x56, 0x36, 0x00, 0x00],
+        60 => [0x00, 0x08, 0x14, 0x22, 0x41],
+        61 => [0x14, 0x14, 0x14, 0x14, 0x14],
+        62 => [0x41, 0x22, 0x14, 0x08, 0x00],
+        63 => [0x02, 0x01, 0x51, 0x09, 0x06],
+        64 => [0x32, 0x49, 0x79, 0x41, 0x3E],
+        65 => [0x7E, 0x11, 0x11, 0x11, 0x7E],
+        66 => [0x7F, 0x49, 0x49, 0x49, 0x36],
+        67 => [0x3E, 0x41, 0x41, 0x41, 0x22],
+        68 => [0x7F, 0x41, 0x41, 0x22, 0x1C],
+        69 => [0x7F, 0x49, 0x49, 0x49, 0x41],
+        70 => [0x7F, 0x09, 0x09, 0x09, 0x01],
+        71 => [0x3E, 0x41, 0x49, 0x49, 0x7A],
+        72 => [0x7F, 0x08, 0x08, 0x08, 0x7F],
+        73 => [0x00, 0x41, 0x7F, 0x41, 0x00],
+        74 => [0x20, 0x40, 0x41, 0x3F, 0x01],
+        75 => [0x7F, 0x08, 0x14, 0x22, 0x41],
+        76 => [0x7F, 0x40, 0x40, 0x40, 0x40],
+        77 => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
+        78 => [0x7F, 0x04, 0x08, 0x10, 0x7F],
+        79 => [0x3E, 0x41, 0x41, 0x41, 0x3E],
+        80 => [0x7F, 0x09, 0x09, 0x09, 0x06],
+        81 => [0x3E, 0x41, 0x51, 0x21, 0x5E],
+        82 => [0x7F, 0x09, 0x19, 0x29, 0x46],
+        83 => [0x46, 0x49, 0x49, 0x49, 0x31],
+        84 => [0x01, 0x01, 0x7F, 0x01, 0x01],
+        85 => [0x3F, 0x40, 0x40, 0x40, 0x3F],
+        86 => [0x1F, 0x20, 0x40, 0x20, 0x1F],
+        87 => [0x3F, 0x40, 0x38, 0x40, 0x3F],
+        88 => [0x63, 0x14, 0x08, 0x14, 0x63],
+        89 => [0x07, 0x08, 0x70, 0x08, 0x07],
+        90 => [0x61, 0x51, 0x49, 0x45, 0x43],
+        91 => [0x00, 0x7F, 0x41, 0x41, 0x00],
+        92 => [0x02, 0x04, 0x08, 0x10, 0x20],
+        93 => [0x00, 0x41, 0x41, 0x7F, 0x00],
+        94 => [0x04, 0x02, 0x01, 0x02, 0x04],
+        95 => [0x40, 0x40, 0x40, 0x40, 0x40],
+        96 => [0x00, 0x01, 0x02, 0x04, 0x00],
+        97 => [0x20, 0x54, 0x54, 0x54, 0x78],
+        98 => [0x7F, 0x48, 0x44, 0x44, 0x38],
+        99 => [0x38, 0x44, 0x44, 0x44, 0x20],
+        100 => [0x38, 0x44, 0x44, 0x48, 0x7F],
+        101 => [0x38, 0x54, 0x54, 0x54, 0x18],
+        102 => [0x08, 0x7E, 0x09, 0x01, 0x02],
+        103 => [0x0C, 0x52, 0x52, 0x52, 0x3E],
+        104 => [0x7F, 0x08, 0x04, 0x04, 0x78],
+        105 => [0x00, 0x44, 0x7D, 0x40, 0x00],
+        106 => [0x20, 0x40, 0x44, 0x3D, 0x00],
+        107 => [0x7F, 0x10, 0x28, 0x44, 0x00],
+        108 => [0x00, 0x41, 0x7F, 0x40, 0x00],
+        109 => [0x7C, 0x04, 0x18, 0x04, 0x78],
+        110 => [0x7C, 0x08, 0x04, 0x04, 0x78],
+        111 => [0x38, 0x44, 0x44, 0x44, 0x38],
+        112 => [0x7C, 0x14, 0x14, 0x14, 0x08],
+        113 => [0x08, 0x14, 0x14, 0x18, 0x7C],
+        114 => [0x7C, 0x08, 0x04, 0x04, 0x08],
+        115 => [0x48, 0x54, 0x54, 0x54, 0x20],
+        116 => [0x04, 0x3F, 0x44, 0x40, 0x20],
+        117 => [0x3C, 0x40, 0x40, 0x20, 0x7C],
+        118 => [0x1C, 0x20, 0x40, 0x20, 0x1C],
+        119 => [0x3C, 0x40, 0x30, 0x40, 0x3C],
+        120 => [0x44, 0x28, 0x10, 0x28, 0x44],
+        121 => [0x0C, 0x50, 0x50, 0x50, 0x3C],
+        122 => [0x44, 0x64, 0x54, 0x4C, 0x44],
+        123 => [0x00, 0x08, 0x36, 0x41, 0x00],
+        124 => [0x00, 0x00, 0x7F, 0x00, 0x00],
+        125 => [0x00, 0x41, 0x36, 0x08, 0x00],
+        126 => [0x10, 0x08, 0x08, 0x10, 0x08],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}

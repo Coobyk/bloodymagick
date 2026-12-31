@@ -1,0 +1,39 @@
+namespace app
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Usage
+    Io
+    Malformed
+    Unsupported
+    UnsupportedFormat
+    BadGeometry
+    BadColor
+    BadOption
+    NoInput
+    NoOutput
+    PixelLimit
+}
+
+pub fn Error.exit_code(e: Error) -> u8 {
+    match e {
+        .Usage | .BadOption | .BadGeometry | .BadColor | .NoInput | .NoOutput => 2,
+        _ => 1,
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Usage => "invalid usage",
+        .Io => "file operation failed",
+        .Malformed => "malformed image",
+        .Unsupported => "unsupported operation",
+        .UnsupportedFormat => "unsupported image format",
+        .BadGeometry => "invalid geometry",
+        .BadColor => "invalid color",
+        .BadOption => "invalid option",
+        .NoInput => "no input image",
+        .NoOutput => "no output file specified",
+        .PixelLimit => "image exceeds pixel limit",
+    }
+}

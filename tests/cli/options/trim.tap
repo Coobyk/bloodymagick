@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/options/trim.tap for the supported trim path.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 1
+
+"$MAGICK" "$FIXTURES/bordered.png" -trim +repage "$TMP/trim.ppm" >/dev/null 2>&1
+tap_eq "trim removes uniform border" "24x24" \
+  "$(identify -format '%wx%h' "$TMP/trim.ppm" 2>/dev/null)"
+
+tap_finish

@@ -1,0 +1,86 @@
+namespace app
+
+fn seq_pixel_image(r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    let img = blank_image(1, 1, Rgba { r: r, g: g, b: b, a: a })
+    img
+}
+
+fn seq_two_image() -> Vec<image.Image> {
+    let a = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = a.pixels.slice_mut(0, 8)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 20, g: 40, b: 100, a: 200 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 10 })
+    let b = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst_b = b.pixels.slice_mut(0, 8)
+    set_px(mut dst_b, 0, 0, 2, Rgba { r: 100, g: 80, b: 50, a: 100 })
+    set_px(mut dst_b, 1, 0, 2, Rgba { r: 100, g: 200, b: 150, a: 50 })
+    [a, b].to_vec()
+}
+
+test "sequence add subtract multiply" {
+    let imgs = seq_two_image()
+    let added = evaluate_sequence(imgs, "Add")?
+    assert added.pixels[0] == 120 && added.pixels[1] == 120 && added.pixels[2] == 150
+    assert added.pixels[3] == 255
+    let sub = evaluate_sequence(imgs, "subtract")?
+    assert sub.pixels[0] == 80 && sub.pixels[1] == 40 && sub.pixels[2] == 0
+    assert sub.pixels[3] == 0
+    assert sub.pixels[4] == 0 && sub.pixels[5] == 100 && sub.pixels[6] == 100
+    assert sub.pixels[7] == 40
+    let mul = evaluate_sequence(imgs, "MULTIPLY")?
+    assert mul.pixels[0] == 8 && mul.pixels[1] == 13 && mul.pixels[2] == 20
+    assert mul.pixels[3] == 78
+    assert mul.pixels[4] == 78 && mul.pixels[5] == 78 && mul.pixels[6] == 29
+    assert mul.pixels[7] == 2
+}
+
+test "sequence divide min max mean" {
+    let imgs = seq_two_image()
+    let div = evaluate_sequence(imgs, "Divide")?
+    assert div.pixels[0] == 5 && div.pixels[1] == 2 && div.pixels[2] == 1
+    assert div.pixels[3] == 1
+    assert div.pixels[4] == 1 && div.pixels[5] == 2 && div.pixels[6] == 3
+    assert div.pixels[7] == 5
+    let lo = evaluate_sequence(imgs, "min")?
+    assert lo.pixels[0] == 20 && lo.pixels[1] == 40 && lo.pixels[2] == 50
+    assert lo.pixels[3] == 100
+    let hi = evaluate_sequence(imgs, "max")?
+    assert hi.pixels[0] == 100 && hi.pixels[1] == 80 && hi.pixels[2] == 100
+    assert hi.pixels[3] == 200
+    let mean = evaluate_sequence(imgs, "mean")?
+    assert mean.pixels[0] == 60 && mean.pixels[1] == 60 && mean.pixels[2] == 75
+    assert mean.pixels[3] == 150
+    assert mean.pixels[4] == 150 && mean.pixels[5] == 150 && mean.pixels[6] == 100
+    assert mean.pixels[7] == 30
+}
+
+test "sequence median" {
+    let a = seq_pixel_image(10, 90, 0, 255)
+    let b = seq_pixel_image(50, 10, 0, 1)
+    let c = seq_pixel_image(30, 50, 0, 128)
+    let imgs: Vec<image.Image> = [a, b, c].to_vec()
+    let med = evaluate_sequence(imgs, "median")?
+    assert med.pixels[0] == 30
+    assert med.pixels[1] == 50
+    assert med.pixels[2] == 0
+    assert med.pixels[3] == 128
+}
+
+test "sequence uses intersection of bounds" {
+    let a = blank_image(2, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let b = blank_image(1, 1, Rgba { r: 20, g: 30, b: 40, a: 255 })
+    let imgs: Vec<image.Image> = [a, b].to_vec()
+    let out = evaluate_sequence(imgs, "add")?
+    assert out.w == 1 && out.h == 1
+    assert out.pixels[0] == 30 && out.pixels[1] == 50 && out.pixels[2] == 70
+}
+
+test "sequence rejects bad operators and empty input" {
+    let img = seq_pixel_image(1, 2, 3, 4)
+    let single: Vec<image.Image> = [img].to_vec()
+    let bad: Result<image.Image, Error> = try { .Ok(evaluate_sequence(single, "bogus")?) } catch { err => .Err(err) }
+    assert bad is .Err(.BadOption)
+    let empty: Vec<image.Image> = []
+    let none: Result<image.Image, Error> = try { .Ok(evaluate_sequence(empty, "add")?) } catch { err => .Err(err) }
+    assert none is .Err(.NoInput)
+}

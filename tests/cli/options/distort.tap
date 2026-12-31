@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# -distort and -evaluate coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" -size 4x4 xc:red -distort SRT "1,90" "$TMP/rot.ppm" >/dev/null 2>&1
+tap_eq "distort SRT keeps geometry" "4x4" "$(identify -format '%wx%h' "$TMP/rot.ppm" 2>/dev/null)"
+
+"$MAGICK" -size 4x4 xc:red -distort Affine "1,0,0,1,0,0" "$TMP/aff.ppm" >/dev/null 2>&1
+tap_eq "distort Affine keeps geometry" "4x4" "$(identify -format '%wx%h' "$TMP/aff.ppm" 2>/dev/null)"
+
+"$MAGICK" -size 1x1 xc:black -evaluate Set 255 "$TMP/set.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/set.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "evaluate Set 255 fills white" "255 255 255" "$pixel"
+
+"$MAGICK" -size 1x1 xc:white -evaluate Multiply 0 "$TMP/mul.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/mul.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "evaluate Multiply 0 fills black" "0 0 0" "$pixel"
+
+tap_finish

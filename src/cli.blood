@@ -1,0 +1,2480 @@
+namespace app
+
+@derive(Copy)
+pub struct Settings {
+    pub background: Rgba = Rgba { r: 255, g: 255, b: 255, a: 255 }
+    pub bordercolor: Rgba = Rgba { r: 223, g: 223, b: 223, a: 255 }
+    pub fill: Rgba = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    pub gravity: Gravity = .NorthWest
+    pub fuzz: f64 = 0.0
+    pub size_w: u32 = 0
+    pub size_h: u32 = 0
+    pub quality: u32 = 0
+    pub depth: u32 = 8
+    pub depth_explicit: bool = false
+    pub compose: Compose = .Over
+    pub verbose: bool = false
+    pub ping: bool = false
+    pub quiet: bool = false
+    pub strip: bool = false
+    pub png_level: i64 = -1
+    pub png_filter: i64 = -1
+    pub tiff_compress: u32 = 1
+    pub channel_mask: ChannelMask = .All
+    pub resize_filter: ResizeFilter = .Auto
+}
+
+fn print_out(text: str) needs { std.sys.Stdio } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes) catch { _ => fail .Io }
+}
+
+fn print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn is_option(token: str) -> bool {
+    if token == "-" || token == "--" || token.is_empty() { return false }
+    let c = token.byte(0)
+    c == '-' || c == '+'
+}
+
+fn is_known_setting(lower: str) -> bool {
+    match lower {
+        "-background" | "-bordercolor" | "-fill" | "-gravity" | "-quality" | "-fuzz" | "-size" | "-depth" | "-define" | "-compose" | "-channel" | "-density" | "-units" | "-filter" | "-interlace" | "-compress" | "-virtual-pixel" | "-format" | "-profile" | "-intent" => true,
+        _ => false,
+    }
+}
+
+fn option_arity(lower: str) -> u64 {
+    match lower {
+        "-morphology" | "-annotate" | "-distort" | "-evaluate" | "-function" | "-statistic" => 2,
+        "-resize" | "-thumbnail" | "-scale" | "-sample" | "-crop" | "-extent" | "-rotate" | "-shave" | "-border" | "-roll" | "-grayscale" | "-colorspace" | "-threshold" | "-sepia-tone" | "-modulate" | "-brightness-contrast" | "-gamma" | "-level" | "-posterize" | "-solarize" | "-colorize" | "-opaque" | "+opaque" | "-transparent" | "+transparent" | "-alpha" | "-colors" | "-blur" | "-gaussian-blur" | "-box-blur" | "-sharpen" | "-edge" | "-emboss" | "-charcoal" | "-background" | "-bordercolor" | "-fill" | "-gravity" | "-quality" | "-fuzz" | "-size" | "-depth" | "-define" | "-compose" | "-channel" | "-density" | "-units" | "-filter" | "-interlace" | "-compress" | "-virtual-pixel" | "-format" | "-geometry" | "-metric" | "-fx" | "-draw" | "-connected-components" | "-font" | "-profile" | "-intent" | "-color-matrix" | "-wave" | "-swirl" | "-implode" | "-shade" | "-shear" | "-sigmoidal-contrast" | "-contrast-stretch" | "-level-colors" | "-black-threshold" | "-white-threshold" | "-median" | "-unsharp" | "-motion-blur" | "-radial-blur" | "-spin-blur" | "-noise" | "-vignette" | "-oil-paint" | "-evaluate-sequence" | "-kuwahara" | "-sketch" | "-selective-blur" | "-adaptive-blur" | "-blue-shift" | "-linear-stretch" | "-contrast" | "-tint" | "-tritone" | "-local-contrast" | "-swap" | "-duplicate" | "-delete" | "-insert" | "-clone" | "-chop" | "-splice" | "-frame" | "-adaptive-threshold" | "-auto-threshold" | "-spread" | "-cycle" | "-convolve" | "-ordered-dither" => 1,
+        _ => 0,
+    }
+}
+
+fn find_output_index(args: [str]) -> Option<u64> {
+    let last: Option<u64> = .None
+    let i: u64 = 0
+    let free = false
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" {
+            free = true
+            i += 1
+        } else if free || !is_option(tok) {
+            last = .Some(i)
+            i += 1
+        } else {
+            let lower = std.text.ascii_lower_str(tok)
+            let arity = option_arity(lower)
+            i += 1 + arity
+        }
+    }
+    last
+}
+
+fn prefix_kind(path: str) -> Option<str> {
+    let bytes = std.bytes.of_str(path)
+    let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+    if colon < bytes.len() {
+        let p = std.text.ascii_lower_str(path[0..colon].clone())
+        if p == "xc" || p == "canvas" || p == "gradient" || p == "radial-gradient" || p == "label" || p == "caption" { return .Some(p) }
+    }
+    .None
+}
+
+fn orientation_from(data: [u8]) -> u8 {
+    match image_orientation(data) {
+        .Some(v) => if v >= 1 && v <= 8 { v } else { 1 },
+        .None => 1,
+    }
+}
+
+fn orientation_at(orientations: [u8], index: u64) -> u8 {
+    if index >= orientations.len() { return 1 }
+    let v = orientations[index]
+    if v >= 1 && v <= 8 { v } else { 1 }
+}
+
+fn load_input_oriented(path: str, settings: Settings, font_path: str) -> (image.Image, u8) needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    if path == "-" {
+        let data = read_stdin()?
+        let orientation = orientation_from(data)
+        let img = decode_image(data, settings.size_w, settings.size_h)?
+        return (img, orientation)
+    }
+    if prefix_kind(path) is .Some(kind) {
+        let bytes = std.bytes.of_str(path)
+        let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+        let arg = path[colon + 1..].clone()
+        return (make_pseudo(kind, arg, settings.size_w, settings.size_h, font_path)?, 1)
+    }
+    let (fmt0, rest) = split_format_prefix(path)
+    let fmt = if fmt0 == .Unknown { format_from_path(rest) } else { fmt0 }
+    if fmt == .Svg {
+        let data = if rest == "-" { read_stdin()? } else { read_file(rest)? }
+        return (decode_svg(data, settings.size_w, settings.size_h)?, 1)
+    }
+    let data = if rest == "-" { read_stdin()? } else { read_file(rest)? }
+    let pnm16 = pnm_is_16bit(data) catch { Error.Malformed => false, _ => ? }
+    if pnm16 {
+        let img16 = decode_pnm16(data)?
+        return (Image16.to_rgba8(img16), 1)
+    }
+    if fmt == .Pix { return (decode_pix(data)?, 1) }
+    if fmt == .Sct { return (decode_sct(data)?, 1) }
+    if fmt == .Rla { return (decode_rla(data)?, 1) }
+    if fmt == .Pdb { return (decode_pdb(data)?, 1) }
+    if fmt == .Dcm { return (decode_dcm(data)?, 1) }
+    if fmt == .Cin { return (decode_cin(data)?, 1) }
+    if fmt == .Cur { return (decode_cur(data)?, 1) }
+    if fmt == .Cut { return (decode_cut(data)?, 1) }
+    if fmt == .Xv { return (decode_xv(data)?, 1) }
+    if fmt == .Picon { return (decode_picon(data)?, 1) }
+    if fmt == .Rgf { return (decode_rgf(data)?, 1) }
+    if fmt == .Mtv { return (decode_mtv(data)?, 1) }
+    if fmt == .Uil { return (decode_uil(data)?, 1) }
+    if fmt == .Vicar { return (decode_vicar(data)?, 1) }
+    if fmt == .Pwp { return (decode_pwp(data)?, 1) }
+    if fmt == .Jp2 { return (decode_jp2(data)?, 1) }
+    if fmt == .Wbmp { return (decode_wbmp(data)?, 1) }
+    if fmt == .Pfm { return (decode_pfm(data)?, 1) }
+    if fmt == .Pgx { return (decode_pgx(data)?, 1) }
+    if fmt == .Rle { return (decode_rle(data)?, 1) }
+    if fmt == .Tim { return (decode_tim(data)?, 1) }
+    if fmt == .Jng { return (decode_jng(data)?, 1) }
+    if fmt == .Palm { return (decode_palm(data)?, 1) }
+    if fmt == .Sixel { return (decode_sixel(data)?, 1) }
+    if fmt == .Yuv {
+        return (decode_yuv(data, settings.size_w, settings.size_h)?, 1)
+    }
+    if fmt == .Rgb || fmt == .Rgba || fmt == .Bgr || fmt == .Bgra || fmt == .Gray || fmt == .Graya || fmt == .Rgbo {
+        return (decode_raw(data, fmt, settings.size_w, settings.size_h)?, 1)
+    }
+    let orientation = orientation_from(data)
+    let img = decode_image(data, settings.size_w, settings.size_h)?
+    (img, orientation)
+}
+
+fn load_input(path: str, settings: Settings, font_path: str) -> image.Image needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let (img, _) = load_input_oriented(path, settings, font_path)?
+    img
+}
+
+fn load_frames(path: str, settings: Settings, font_path: str) -> (Vec<image.Image>, Vec<u8>) needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let (fmt0, rest) = split_format_prefix(path)
+    let fmt = if fmt0 == .Unknown { format_from_path(rest) } else { fmt0 }
+    if fmt == .Gif || fmt == .Tiff || fmt == .Webp || fmt == .Psd || fmt == .Ico || fmt == .Dcx {
+        let data = if rest == "-" { read_stdin()? } else { read_file(rest)? }
+        let frames = decode_frames(data, fmt, settings.size_w, settings.size_h)?
+        let orientations: Vec<u8> = Vec.with_capacity(frames.len())
+        let k: u64 = 0
+        while k < frames.len() {
+            orientations.push(1)
+            k += 1
+        }
+        return (frames, orientations)
+    }
+    let (img, orientation) = load_input_oriented(path, settings, font_path)?
+    let out: Vec<image.Image> = Vec.with_capacity(1)
+    out.push(img)
+    let orientations: Vec<u8> = Vec.with_capacity(1)
+    orientations.push(orientation)
+    (out, orientations)
+}
+
+fn load_frames16(path: str, settings: Settings, font_path: str) -> (Vec<Image16>, Vec<u8>) needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let (fmt0, rest) = split_format_prefix(path)
+    let fmt = if fmt0 == .Unknown { format_from_path(rest) } else { fmt0 }
+    if fmt == .Tiff {
+        let data = if rest == "-" { read_stdin()? } else { read_file(rest)? }
+        let frames = if tiff_is_16bit(data) {
+            decode_tiff16_pages(data)?
+        } else {
+            let decoded = decode_frames(data, fmt, settings.size_w, settings.size_h)?
+            let converted: Vec<Image16> = Vec.with_capacity(decoded.len())
+            for img in move decoded { converted.push(Image16.from_rgba8(img)) }
+            converted
+        }
+        let orientations: Vec<u8> = Vec.with_capacity(frames.len())
+        let k: u64 = 0
+        while k < frames.len() {
+            orientations.push(1)
+            k += 1
+        }
+        return (frames, orientations)
+    }
+    if fmt == .Gif || fmt == .Webp || fmt == .Psd || fmt == .Ico || fmt == .Dcx {
+        let (frames, orientations) = load_frames(path, settings, font_path)?
+        let out: Vec<Image16> = Vec.with_capacity(frames.len())
+        for img in move frames { out.push(Image16.from_rgba8(img)) }
+        return (out, orientations)
+    }
+    let (img16, orientation) = load_input16_oriented(path, settings, font_path)?
+    let out: Vec<Image16> = Vec.with_capacity(1)
+    out.push(img16)
+    let orientations: Vec<u8> = Vec.with_capacity(1)
+    orientations.push(orientation)
+    (out, orientations)
+}
+
+fn load_input16_oriented(path: str, settings: Settings, font_path: str) -> (Image16, u8) needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    if path == "-" {
+        let data = read_stdin()?
+        let pnm16 = pnm_is_16bit(data) catch { Error.Malformed => false, _ => ? }
+        if pnm16 { return (decode_pnm16(data)?, 1) }
+        if png_is_16bit(data) { return (decode_png16(data)?, 1) }
+        if tiff_is_16bit(data) { return (decode_tiff16(data)?, 1) }
+        return (Image16.from_rgba8(decode_image(data, settings.size_w, settings.size_h)?), 1)
+    }
+    let (fmt0, rest) = split_format_prefix(path)
+    let fmt = if fmt0 == .Unknown { format_from_path(rest) } else { fmt0 }
+    if rest != "-" && fmt != .Svg {
+        let data = read_file(rest) catch { Error.Io => Vec.new(), _ => ? }
+        if data.len() > 0 {
+            let pnm16 = pnm_is_16bit(data) catch { Error.Malformed => false, _ => ? }
+            if pnm16 { return (decode_pnm16(data)?, 1) }
+            if png_is_16bit(data) { return (decode_png16(data)?, 1) }
+            if tiff_is_16bit(data) { return (decode_tiff16(data)?, 1) }
+        }
+    }
+    let (img, orientation) = load_input_oriented(path, settings, font_path)?
+    (Image16.from_rgba8(img), orientation)
+}
+
+fn input_file_is_16bit(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if path == "-" { return false }
+    let (fmt0, rest) = split_format_prefix(path)
+    let fmt = if fmt0 == .Unknown { format_from_path(rest) } else { fmt0 }
+    if rest == "-" || fmt == .Svg { return false }
+    if fmt == .Sct || fmt == .Rla { return true }
+    let data: Vec<u8> = read_file(rest) catch { Error.Io => Vec.new(), _ => ? }
+    if data.len() == 0 { return false }
+    if pnm_is_16bit(data) catch { Error.Malformed => false, _ => ? } { return true }
+    if tiff_is_16bit(data) { return true }
+    if png_is_16bit(data) { return true }
+    false
+}
+
+pub fn args_request_depth16(args: Vec<str>, start: u64, output_index: u64) -> bool {
+    let i = start
+    let free = false
+    while i < args.len() {
+        if i == output_index { i += 1; continue }
+        let tok = args[i]
+        if tok == "--" { free = true; i += 1; continue }
+        if !free && is_option(tok) {
+            let lower = std.text.ascii_lower_str(tok)
+            let arity = option_arity(lower)
+            if lower == "-depth" && i + 1 < args.len() {
+                let v = std.num.parse_u64(args[i + 1].trim().clone()) catch { std.Malformed => 0, std.Overflow => 0 }
+                if v == 16 { return true }
+            }
+            i += 1 + arity
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+fn images16_to_images(move images: Vec<Image16>) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(Image16.to_rgba8(img)) }
+    out
+}
+
+fn map_resize_all(move images: Vec<image.Image>, spec: ResizeSpec, filter: ResizeFilter) -> Vec<image.Image> fails { Error } {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images {
+        let resized = match filter {
+            .Auto => apply_resize(img, spec)?,
+            _ => apply_resize_with_filter(img, spec, filter)?,
+        }
+        out.push(resized)
+    }
+    out
+}
+
+fn map_sample_all(move images: Vec<image.Image>, spec: ResizeSpec) -> Vec<image.Image> fails { Error } {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_sample(img, spec)?) }
+    out
+}
+
+fn map_crop_all(move images: Vec<image.Image>, spec: CropSpec, gravity: Gravity) -> Vec<image.Image> fails { Error } {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_crop(img, spec, gravity)?) }
+    out
+}
+
+fn map_extent_all(move images: Vec<image.Image>, w: u32, h: u32, x: i64, y: i64, gravity: Gravity, bg: Rgba) -> Vec<image.Image> fails { Error } {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_extent(img, w, h, x, y, gravity, bg)?) }
+    out
+}
+
+fn map_rotate_all(move images: Vec<image.Image>, degrees: f64, bg: Rgba) -> Vec<image.Image> fails { Error } {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_rotate(img, degrees, bg)?) }
+    out
+}
+
+fn map_grayscale_all(move images: Vec<image.Image>, method: str) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_grayscale(img, method)) }
+    out
+}
+
+fn map_negate_all(move images: Vec<image.Image>, mask: ChannelMask) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images {
+        let result = apply_negate(img)
+        out.push(apply_channel_mask(img, result, mask))
+    }
+    out
+}
+
+fn map_normalize_all(move images: Vec<image.Image>, mask: ChannelMask) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images {
+        let result = apply_normalize(img)
+        out.push(apply_channel_mask(img, result, mask))
+    }
+    out
+}
+
+fn map_flip_all(move images: Vec<image.Image>) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_flip(img)) }
+    out
+}
+
+fn map_flop_all(move images: Vec<image.Image>) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_flop(img)) }
+    out
+}
+
+fn map_transpose_all(move images: Vec<image.Image>) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_transpose(img)) }
+    out
+}
+
+fn map_icc_all(move images: Vec<image.Image>, src_profile: [u8], dst_profile: [u8]) -> Vec<image.Image> fails { Error } {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_icc_transform(img, src_profile, dst_profile)?) }
+    out
+}
+
+fn map_transverse_all(move images: Vec<image.Image>) -> Vec<image.Image> {
+    let out: Vec<image.Image> = Vec.with_capacity(images.len())
+    for img in move images { out.push(apply_transverse(img)) }
+    out
+}
+
+fn parse_percent_value(text: str) -> f64 fails { Error } {
+    let s = text.trim()
+    let pct = s.ends_with("%")
+    let n = if pct { s[0..s.len() - 1].clone() } else { s.clone() }
+    let v = std.num.parse_f64(n) ?? fail .BadOption
+    if !std.f64.is_finite(v) { fail .BadOption }
+    if pct { v } else { v }
+}
+
+fn parse_sepia_threshold(text: str) -> f64 fails { Error } {
+    let s = text.trim()
+    let pct = s.ends_with("%")
+    let n = if pct { s[0..s.len() - 1].clone() } else { s.clone() }
+    let v = std.num.parse_f64(n) ?? fail .BadOption
+    if !std.f64.is_finite(v) { fail .BadOption }
+    let threshold = if pct { v * 65535.0 / 100.0 } else { v }
+    std.f64.clamp(threshold, 0.0, 65535.0)
+}
+
+fn parse_threshold_value(text: str) -> f64 fails { Error } {
+    let s = text.trim()
+    if s.ends_with("%") {
+        let v = std.num.parse_f64(s[0..s.len() - 1].clone()) ?? fail .BadOption
+        return v * 2.55
+    }
+    std.num.parse_f64(s) ?? fail .BadOption
+}
+
+fn parse_triplet(text: str) -> (f64, f64, f64) fails { Error } {
+    let parts = text.split(",")
+    if parts.len() == 0 { fail .BadOption }
+    let a = std.num.parse_f64(parts[0]) ?? 100.0
+    let b = if parts.len() > 1 { std.num.parse_f64(parts[1]) ?? 100.0 } else { 100.0 }
+    let c = if parts.len() > 2 { std.num.parse_f64(parts[2]) ?? 100.0 } else { 100.0 }
+    (a, b, c)
+}
+
+fn parse_brightness_contrast(text: str) -> (f64, f64) fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let x = std.bytes.find_byte(bytes, 0, bytes.len(), 'x')
+    if x >= bytes.len() {
+        let b = std.num.parse_f64(text.trim().clone()) ?? fail .BadOption
+        return (b, 0.0)
+    }
+    let b = std.num.parse_f64(text[0..x].trim().clone()) ?? fail .BadOption
+    let c = std.num.parse_f64(text[x + 1..].trim().clone()) ?? fail .BadOption
+    (b, c)
+}
+
+fn parse_level_pair(text: str) -> (f64, f64) fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let comma = std.bytes.find_byte(bytes, 0, bytes.len(), ',')
+    if comma >= bytes.len() { fail .BadOption }
+    let a = parse_threshold_value(text[0..comma].clone())?
+    let b = parse_threshold_value(text[comma + 1..].clone())?
+    (a, b)
+}
+
+fn parse_float_list(text: str) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.new()
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let n = bytes.len()
+    while at < n {
+        let c = bytes[at]
+        if c == ',' || c == ' ' || c == '\t' { at += 1; continue }
+        let start = at
+        while at < n {
+            let d = bytes[at]
+            if d == ',' || d == ' ' || d == '\t' { break }
+            at += 1
+        }
+        let tok = text[start..at].trim()
+        if tok.len() > 0 {
+            out.push(std.num.parse_f64(tok) ?? fail .BadOption)
+        }
+    }
+    out
+}
+
+fn image16_settings_bg(settings: Settings) -> Rgba16 {
+    Rgba16 {
+        r: scale_quantum_to_short(settings.background.r),
+        g: scale_quantum_to_short(settings.background.g),
+        b: scale_quantum_to_short(settings.background.b),
+        a: scale_quantum_to_short(settings.background.a),
+    }
+}
+
+fn image16_settings_fill(settings: Settings) -> Rgba16 {
+    Rgba16 {
+        r: scale_quantum_to_short(settings.fill.r),
+        g: scale_quantum_to_short(settings.fill.g),
+        b: scale_quantum_to_short(settings.fill.b),
+        a: scale_quantum_to_short(settings.fill.a),
+    }
+}
+
+fn image16_color16(c: Rgba) -> Rgba16 {
+    Rgba16 {
+        r: scale_quantum_to_short(c.r),
+        g: scale_quantum_to_short(c.g),
+        b: scale_quantum_to_short(c.b),
+        a: scale_quantum_to_short(c.a),
+    }
+}
+
+fn image16_auto_orient(img: view Image16, orientation: u8) -> Image16 {
+    match orientation {
+        2 => Image16.flop(img),
+        3 => Image16.flip(Image16.flop(img)),
+        4 => Image16.flip(img),
+        5 => image16_transpose(img),
+        6 => Image16.flop(image16_transpose(img)),
+        7 => image16_transverse(img),
+        8 => image16_transpose(Image16.flop(img)),
+        _ => image16_ops_copy(img),
+    }
+}
+
+/// Apply a supported operator to a 16-bit pipeline. Returns `.None` for
+/// operators that have no 16-bit implementation; the caller then converts
+/// the pipeline to 8-bit and replays the operator on the 8-bit path.
+pub fn apply_operator16(lower: str, arg: str, arg2: str, move images: Vec<Image16>, settings: Settings) -> Option<Vec<Image16>> fails { Error } {
+    if lower == "-resize" || lower == "-thumbnail" || lower == "-scale" {
+        let spec = parse_resize(arg)?
+        let filter = settings.resize_filter
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_resize_spec(img, spec, filter)) }
+        return .Some(out)
+    }
+    if lower == "-sample" {
+        let spec = parse_resize(arg)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_sample_spec(img, spec)) }
+        return .Some(out)
+    }
+    if lower == "-crop" {
+        let spec = parse_crop(arg)?
+        let gravity = settings.gravity
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(Image16.crop(img, spec, gravity)?) }
+        return .Some(out)
+    }
+    if lower == "-extent" {
+        let c = parse_crop(arg)?
+        let bg = image16_settings_bg(settings)
+        let gravity = settings.gravity
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(Image16.extent(img, c.w, c.h, c.x, c.y, gravity, bg)?) }
+        return .Some(out)
+    }
+    if lower == "-rotate" {
+        let deg = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let normalized = std.f64.rem_euclid(deg, 360.0)
+        let d = if normalized < 0.000001 || normalized > 359.999999 { 0.0 } else { normalized }
+        let quarter: u64 = if d == 0.0 { 0 } else if d == 90.0 { 1 } else if d == 180.0 { 2 } else if d == 270.0 { 3 } else { return .None }
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let rotated = img
+            let k: u64 = 0
+            while k < quarter {
+                rotated = Image16.rotate90(rotated)
+                k += 1
+            }
+            out.push(rotated)
+        }
+        return .Some(out)
+    }
+    if lower == "-flip" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(Image16.flip(img)) }
+        return .Some(out)
+    }
+    if lower == "-flop" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(Image16.flop(img)) }
+        return .Some(out)
+    }
+    if lower == "-transpose" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_transpose(img)) }
+        return .Some(out)
+    }
+    if lower == "-transverse" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_transverse(img)) }
+        return .Some(out)
+    }
+    if lower == "-trim" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_trim(img, settings.fuzz)?) }
+        return .Some(out)
+    }
+    if lower == "-shave" {
+        let (sx, sy) = parse_size(arg)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_shave(img, sx, sy)?) }
+        return .Some(out)
+    }
+    if lower == "-border" {
+        let (bx, by) = parse_size(arg)?
+        let color = image16_color16(settings.bordercolor)
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_border(img, bx, by, color)?) }
+        return .Some(out)
+    }
+    if lower == "-roll" {
+        let p = parse_point(arg)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_roll(img, p.x, p.y)) }
+        return .Some(out)
+    }
+    if lower == "-chop" {
+        let spec = parse_crop(arg)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_chop(img, spec.w, spec.h, spec.x, spec.y)?) }
+        return .Some(out)
+    }
+    if lower == "-splice" {
+        let spec = parse_crop(arg)?
+        let bg = image16_settings_bg(settings)
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_splice(img, spec.w, spec.h, spec.x, spec.y, bg)) }
+        return .Some(out)
+    }
+    if lower == "-grayscale" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(Image16.grayscale(img, arg)) }
+        return .Some(out)
+    }
+    if lower == "-colorspace" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_colorspace(img, arg)?) }
+        return .Some(out)
+    }
+    if lower == "-negate" {
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = Image16.negate(img)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-threshold" {
+        let t = parse_threshold_value(arg)? * 257.0
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = Image16.threshold(img, t)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-sepia-tone" {
+        let threshold = parse_sepia_threshold(arg)?
+        let t = threshold / 655.36
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_sepia_tone(img, t)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-modulate" {
+        let (b, s, h) = parse_triplet(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_modulate(img, b, s, h)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-brightness-contrast" {
+        let (b, c) = parse_brightness_contrast(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = Image16.brightness_contrast(img, b, c)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-gamma" {
+        let g = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = Image16.gamma(img, g)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-level" {
+        let (b, w) = parse_level_pair(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = Image16.level(img, b * 257.0, w * 257.0)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-normalize" || lower == "-auto-level" {
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = Image16.normalize(img)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-posterize" {
+        let n = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_posterize(img, n.to_u32())
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-solarize" {
+        let t = parse_threshold_value(arg)? * 257.0
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_solarize(img, t)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-colorize" {
+        let t = parse_percent_value(arg)?
+        let fill = image16_settings_fill(settings)
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_colorize(img, t, fill)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-opaque" || lower == "+opaque" {
+        let target = image16_color16(parse_color(arg)?)
+        let fill = image16_settings_fill(settings)
+        let invert = lower == "+opaque"
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_opaque(img, target, fill, settings.fuzz, invert)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-transparent" || lower == "+transparent" {
+        let target = image16_color16(parse_color(arg)?)
+        let invert = lower == "+transparent"
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_transparent(img, target, settings.fuzz, invert)
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-alpha" {
+        let bg = image16_settings_bg(settings)
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_alpha_mode(img, arg, bg)?) }
+        return .Some(out)
+    }
+    if lower == "-colors" {
+        let n = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_colors(img, n.to_u32())) }
+        return .Some(out)
+    }
+    if lower == "-blur" || lower == "-gaussian-blur" {
+        let (r, s) = parse_pair(arg)?
+        if s <= 0.0 || !std.f64.is_finite(s) { fail .BadOption }
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(Image16.gaussian_blur(img, s)) }
+        return .Some(out)
+    }
+    if lower == "-box-blur" {
+        let (r, _) = parse_pair(arg)?
+        if r <= 0.0 || !std.f64.is_finite(r) { fail .BadOption }
+        let radius = r.to_u32()
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(Image16.box_blur(img, radius)) }
+        return .Some(out)
+    }
+    if lower == "-sigmoidal-contrast" {
+        let (sharp, mid) = parse_pair(arg)?
+        let bits = channel_mask_bits(settings.channel_mask)
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_sigmoidal_contrast(img, sharp, mid, bits)) }
+        return .Some(out)
+    }
+    if lower == "-contrast-stretch" {
+        let (b, w) = parse_pair(arg)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_contrast_stretch(img, b, w)) }
+        return .Some(out)
+    }
+    if lower == "-level-colors" {
+        let parts = arg.split(",")
+        if parts.len() < 2 { fail .BadOption }
+        let black = image16_color16(parse_color(parts[0])?)
+        let white = image16_color16(parse_color(parts[1])?)
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_level_colors(img, black, white)) }
+        return .Some(out)
+    }
+    if lower == "-black-threshold" {
+        let t = parse_threshold_value(arg)? * 257.0
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_black_threshold(img, t)) }
+        return .Some(out)
+    }
+    if lower == "-white-threshold" {
+        let t = parse_threshold_value(arg)? * 257.0
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_white_threshold(img, t)) }
+        return .Some(out)
+    }
+    if lower == "-auto-gamma" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_auto_gamma(img)) }
+        return .Some(out)
+    }
+    if lower == "-clamp" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_clamp(img)) }
+        return .Some(out)
+    }
+    if lower == "-white-balance" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_white_balance(img)) }
+        return .Some(out)
+    }
+    if lower == "-equalize" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_equalize(img)) }
+        return .Some(out)
+    }
+    if lower == "-linear-stretch" {
+        let (b, w) = parse_pair(arg)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_linear_stretch(img, b, w)) }
+        return .Some(out)
+    }
+    if lower == "-contrast" {
+        let a = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_contrast(img, a)) }
+        return .Some(out)
+    }
+    if lower == "-tint" {
+        let c = image16_color16(parse_color(arg)?)
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_tint(img, c)) }
+        return .Some(out)
+    }
+    if lower == "-tritone" {
+        let parts = arg.split(",")
+        if parts.len() < 3 { fail .BadOption }
+        let light = image16_color16(parse_color(parts[0])?)
+        let mid = image16_color16(parse_color(parts[1])?)
+        let dark = image16_color16(parse_color(parts[2])?)
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_tritone(img, light, mid, dark)) }
+        return .Some(out)
+    }
+    if lower == "-color-matrix" {
+        let m = parse_float_list(arg)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images { out.push(image16_apply_color_matrix(img, m)?) }
+        return .Some(out)
+    }
+    if lower == "-evaluate" {
+        let v = std.num.parse_f64(arg2.trim().clone()) ?? fail .BadOption
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_evaluate(img, arg.trim(), v)?
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-function" {
+        let params = parse_float_list(arg2)?
+        let mask = settings.channel_mask
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = image16_apply_function(img, arg.trim(), params)?
+            out.push(image16_apply_channel_mask(img, result, mask))
+        }
+        return .Some(out)
+    }
+    if lower == "-clut" {
+        if images.len() < 2 { fail .Usage }
+        let clut = image16_ops_copy(images[images.len() - 1])
+        let base = image16_ops_copy(images[images.len() - 2])
+        let merged = image16_apply_clut(base, clut)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len() - 1)
+        for i in 0..images.len() - 2 { out.push(image16_ops_copy(images[i])) }
+        out.push(merged)
+        return .Some(out)
+    }
+    if lower == "-composite" {
+        if images.len() < 2 { fail .Usage }
+        let overlay = image16_ops_copy(images[images.len() - 1])
+        let base = image16_ops_copy(images[images.len() - 2])
+        let merged = image16_composite(base, overlay, settings.compose, 0, 0, settings.gravity)?
+        let out: Vec<Image16> = Vec.with_capacity(images.len() - 1)
+        for i in 0..images.len() - 2 { out.push(image16_ops_copy(images[i])) }
+        out.push(merged)
+        return .Some(out)
+    }
+    if lower == "-flatten" {
+        let flat = image16_flatten(images, image16_settings_bg(settings))?
+        let out: Vec<Image16> = Vec.with_capacity(1)
+        out.push(flat)
+        return .Some(out)
+    }
+    if lower == "-append" || lower == "+append" {
+        let vertical = lower == "-append"
+        let merged = image16_append(images, vertical, image16_settings_bg(settings), settings.gravity)?
+        let out: Vec<Image16> = Vec.with_capacity(1)
+        out.push(merged)
+        return .Some(out)
+    }
+    if lower == "-evaluate-sequence" {
+        let merged = image16_evaluate_sequence(images, arg.trim())?
+        let out: Vec<Image16> = Vec.with_capacity(1)
+        out.push(merged)
+        return .Some(out)
+    }
+    if lower == "-separate" {
+        let out: Vec<Image16> = Vec.new()
+        for img in move images {
+            let ch = image16_separate_channels(img)
+            for c in move ch { out.push(c) }
+        }
+        return .Some(out)
+    }
+    if lower == "-combine" {
+        let merged = image16_combine_channels(images)?
+        let out: Vec<Image16> = Vec.with_capacity(1)
+        out.push(merged)
+        return .Some(out)
+    }
+    if lower == "-swap" {
+        let parts = arg.split(",")
+        if parts.len() < 2 { fail .BadOption }
+        let i = std.num.parse_u64(parts[0].trim().clone()) ?? fail .BadOption
+        let j = std.num.parse_u64(parts[1].trim().clone()) ?? fail .BadOption
+        if i >= images.len() || j >= images.len() { fail .BadOption }
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        let k: u64 = 0
+        while k < images.len() {
+            if k == i { out.push(image16_ops_copy(images[j])) }
+            else if k == j { out.push(image16_ops_copy(images[i])) }
+            else { out.push(image16_ops_copy(images[k])) }
+            k += 1
+        }
+        return .Some(out)
+    }
+    if lower == "-duplicate" {
+        let n = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let base = images.len()
+        let out: Vec<Image16> = Vec.with_capacity(base * (n + 1))
+        let k: u64 = 0
+        while k < base {
+            out.push(image16_ops_copy(images[k]))
+            k += 1
+        }
+        let rep: u64 = 0
+        while rep < n {
+            let j: u64 = 0
+            while j < base {
+                out.push(image16_ops_copy(images[j]))
+                j += 1
+            }
+            rep += 1
+        }
+        return .Some(out)
+    }
+    if lower == "-delete" {
+        let idx = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let total = images.len()
+        let stop: u64 = if idx >= total { idx } else { idx + 1 }
+        let out: Vec<Image16> = Vec.with_capacity(total)
+        let k: u64 = 0
+        while k < total {
+            if k < idx || k >= stop { out.push(image16_ops_copy(images[k])) }
+            k += 1
+        }
+        return .Some(out)
+    }
+    if lower == "-reverse" {
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        let k = images.len()
+        while k > 0 {
+            k -= 1
+            out.push(image16_ops_copy(images[k]))
+        }
+        return .Some(out)
+    }
+    if lower == "-insert" {
+        let idx = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        if images.len() == 0 { return .Some(images) }
+        let last = image16_ops_copy(images[images.len() - 1])
+        let total = images.len() - 1
+        let at: u64 = if idx > total { total } else { idx }
+        let out: Vec<Image16> = Vec.with_capacity(images.len())
+        let k: u64 = 0
+        while k < total {
+            if k == at { out.push(image16_ops_copy(last)) }
+            out.push(image16_ops_copy(images[k]))
+            k += 1
+        }
+        if at == total { out.push(last) }
+        return .Some(out)
+    }
+    if lower == "-clone" {
+        let idx = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<Image16> = Vec.with_capacity(images.len() * 2)
+        let k: u64 = 0
+        while k < images.len() {
+            out.push(image16_ops_copy(images[k]))
+            k += 1
+        }
+        if idx < images.len() {
+            out.push(image16_ops_copy(images[idx]))
+        } else {
+            let n: u64 = 0
+            while n < images.len() {
+                out.push(image16_ops_copy(images[n]))
+                n += 1
+            }
+        }
+        return .Some(out)
+    }
+    match lower {
+        "-strip" | "+repage" | "-respect-parentheses" => return .Some(images),
+        _ => {}
+    }
+    .None
+}
+
+fn apply_operator(lower: str, arg: str, arg2: str, move images: Vec<image.Image>, settings: Settings, font_path: str) -> Vec<image.Image> needs { std.sys.Fs } fails { Error } {
+    if lower == "-resize" || lower == "-thumbnail" {
+        return map_resize_all(move images, parse_resize(arg)?, settings.resize_filter)?
+    }
+    if lower == "-scale" {
+        return map_resize_all(move images, parse_resize(arg)?, settings.resize_filter)?
+    }
+    if lower == "-sample" {
+        return map_sample_all(move images, parse_resize(arg)?)?
+    }
+    if lower == "-crop" {
+        return map_crop_all(move images, parse_crop(arg)?, settings.gravity)?
+    }
+    if lower == "-extent" {
+        let c = parse_crop(arg)?
+        return map_extent_all(move images, c.w, c.h, c.x, c.y, settings.gravity, settings.background)?
+    }
+    if lower == "-rotate" {
+        let deg = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        return map_rotate_all(move images, deg, settings.background)?
+    }
+    if lower == "-flip" { return map_flip_all(move images) }
+    if lower == "-flop" { return map_flop_all(move images) }
+    if lower == "-transpose" { return map_transpose_all(move images) }
+    if lower == "-transverse" { return map_transverse_all(move images) }
+    if lower == "-trim" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_trim(img, settings.fuzz)?) }
+        return out
+    }
+    if lower == "-shave" {
+        let (sx, sy) = parse_size(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_shave(img, sx, sy)?) }
+        return out
+    }
+    if lower == "-border" {
+        let (bx, by) = parse_size(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_border(img, bx, by, settings.bordercolor)?) }
+        return out
+    }
+    if lower == "-roll" {
+        let p = parse_point(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_roll(img, p.x, p.y)) }
+        return out
+    }
+    if lower == "-grayscale" { return map_grayscale_all(move images, arg) }
+    if lower == "-colorspace" {
+        let name = std.text.ascii_lower_str(arg.trim())
+        if name == "gray" || name == "grey" { return map_grayscale_all(move images, "Rec709Luma") }
+        if name == "srgb" || name == "rgb" { return images }
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_colorspace(img, name)?) }
+        return out
+    }
+    if lower == "-negate" { return map_negate_all(move images, settings.channel_mask) }
+    if lower == "-threshold" {
+        let t = parse_threshold_value(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_threshold(img, t)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-sepia-tone" {
+        // Bare values are raw Q16 thresholds; "N%" is a percentage of Q16.
+        let threshold = parse_sepia_threshold(arg)?
+        let t = threshold / 655.36
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_sepia_tone(img, t)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-modulate" {
+        let (b, s, h) = parse_triplet(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_modulate(img, b, s, h)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-brightness-contrast" {
+        let (b, c) = parse_brightness_contrast(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_brightness_contrast(img, b, c)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-gamma" {
+        let g = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_gamma(img, g)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-level" {
+        let (b, w) = parse_level_pair(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_level(img, b, w)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-normalize" || lower == "-auto-level" { return map_normalize_all(move images, settings.channel_mask) }
+    if lower == "-posterize" {
+        let n = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_posterize(img, n.to_u32())
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-solarize" {
+        let t = parse_threshold_value(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_solarize(img, t)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-colorize" {
+        let t = parse_percent_value(arg)?
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_colorize(img, t, settings.fill)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-opaque" || lower == "+opaque" {
+        let target = parse_color(arg)?
+        let invert = lower == "+opaque"
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_opaque(img, target, settings.fill, settings.fuzz, invert)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-transparent" || lower == "+transparent" {
+        let target = parse_color(arg)?
+        let invert = lower == "+transparent"
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_transparent(img, target, settings.fuzz, invert)
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-alpha" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_alpha_mode(img, arg, settings.background)?) }
+        return out
+    }
+    if lower == "-blur" || lower == "-gaussian-blur" {
+        let (r, s) = parse_pair(arg)?
+        let gaussian = lower == "-gaussian-blur"
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            if gaussian { out.push(apply_gaussian_blur(img, r, s)?) }
+            else { out.push(apply_blur(img, r, s)?) }
+        }
+        return out
+    }
+    if lower == "-box-blur" {
+        let (r, _) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_box_blur(img, r)?) }
+        return out
+    }
+    if lower == "-sharpen" {
+        let (r, s) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_sharpen(img, r, s)?) }
+        return out
+    }
+    if lower == "-edge" {
+        let r = parse_radius(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_edge(img, r)?) }
+        return out
+    }
+    if lower == "-emboss" {
+        let r = parse_radius(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_emboss(img, r)?) }
+        return out
+    }
+    if lower == "-charcoal" {
+        let (r, s) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_charcoal(img, r, s)?) }
+        return out
+    }
+    if lower == "-colors" {
+        let n = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_colors(img, n.to_u32())) }
+        return out
+    }
+    if lower == "-composite" {
+        if images.len() < 2 { fail .Usage }
+        let overlay = images[images.len() - 1]
+        let base = images[images.len() - 2]
+        let merged = apply_composite(base, overlay, settings.compose, 0, 0, settings.gravity)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len() - 1)
+        for i in 0..images.len() - 2 { out.push(images[i].clone()) }
+        out.push(merged)
+        return out
+    }
+    if lower == "-flatten" {
+        let flat = apply_flatten(move images, settings.background)?
+        let out: Vec<image.Image> = Vec.with_capacity(1)
+        out.push(flat)
+        return out
+    }
+    if lower == "-append" || lower == "+append" {
+        let vertical = lower == "-append"
+        let merged = apply_append(images, vertical, settings.background, settings.gravity)?
+        let out: Vec<image.Image> = Vec.with_capacity(1)
+        out.push(merged)
+        return out
+    }
+    if lower == "-fx" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_fx(img, arg)?) }
+        return out
+    }
+    if lower == "-draw" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(draw_commands(img, arg)?) }
+        return out
+    }
+    if lower == "-annotate" {
+        let p = parse_point(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        if font_path.len() > 0 {
+            let font_lower = std.text.ascii_lower_str(font_path)
+            let fdata = read_file(font_path)?
+            if font_lower.ends_with(".ttf") || font_lower.ends_with(".otf") {
+                let font = load_ttf(fdata)?
+                for img in move images { out.push(draw_ttf_text(img, font, arg2, p.x, p.y, 16.0, settings.fill)) }
+            } else {
+                let font = load_bdf(fdata)?
+                for img in move images { out.push(draw_bdf_text(img, font, arg2, p.x, p.y, 1, settings.fill)) }
+            }
+        } else {
+            for img in move images { out.push(draw_text(img, arg2, p.x, p.y, 1, settings.fill)) }
+        }
+        return out
+    }
+    if lower == "-morphology" {
+        let op = parse_morph_op(arg.trim()) ?? fail .BadOption
+        let spec = arg2.trim()
+        let bytes = std.bytes.of_str(spec)
+        let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+        let shape: KernelShape = if colon < bytes.len() {
+            parse_kernel_shape(std.text.ascii_lower_str(spec[0..colon].clone())) ?? .Square
+        } else { .Square }
+        let radius: u64 = if colon < bytes.len() {
+            std.num.parse_u64(spec[colon + 1..].trim().clone()) ?? 1
+        } else {
+            std.num.parse_u64(spec) ?? 1
+        }
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_morphology(img, op, shape, radius.to_u32(), 1)?) }
+        return out
+    }
+    if lower == "-connected-components" {
+        let conn = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let map = connected_components(img, conn.to_u8(), settings.fuzz)?
+            let w = img.w
+            let h = img.h
+            let count = w.to_u64() * h.to_u64() * 4
+            let pixels: Vec<u8> = Vec.filled(count, 0)
+            let dst = pixels.slice_mut(0, count)
+            let k: u64 = 0
+            while k < map.labels.len() {
+                let label = map.labels[k].to_u64()
+                dst[k * 4] = ((label * 83) % 256).to_u8()
+                dst[k * 4 + 1] = ((label * 157) % 256).to_u8()
+                dst[k * 4 + 2] = ((label * 61) % 256).to_u8()
+                dst[k * 4 + 3] = 255
+                k += 1
+            }
+            out.push(image.Image { w: w, h: h, pixels: move pixels })
+        }
+        return out
+    }
+    if lower == "-evaluate" {
+        let v = std.num.parse_f64(arg2.trim().clone()) ?? fail .BadOption
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_evaluate(img, arg.trim(), v)?
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-function" {
+        let params = parse_float_list(arg2)?
+        let mask = settings.channel_mask
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images {
+            let result = apply_function(img, arg.trim(), params)?
+            out.push(apply_channel_mask(img, result, mask))
+        }
+        return out
+    }
+    if lower == "-distort" {
+        let method = std.text.ascii_lower_str(arg.trim())
+        let p = parse_float_list(arg2)?
+        if method == "srt" {
+            let scale = if p.len() >= 2 { p[0] } else { 1.0 }
+            let deg = if p.len() >= 2 { p[1] } else if p.len() == 1 { p[0] } else { 0.0 }
+            let tx = if p.len() >= 4 { p[2] } else { 0.0 }
+            let ty = if p.len() >= 4 { p[3] } else { 0.0 }
+            let out: Vec<image.Image> = Vec.with_capacity(images.len())
+            for img in move images {
+                out.push(apply_distort_srt(img, scale, deg, tx, ty, settings.background))
+            }
+            return out
+        }
+        if method == "affine" {
+            if p.len() < 6 { fail .BadOption }
+            let out: Vec<image.Image> = Vec.with_capacity(images.len())
+            for img in move images {
+                out.push(apply_distort_affine(img, p[0], p[2], p[4], p[1], p[3], p[5], settings.background)?)
+            }
+            return out
+        }
+        if method == "perspective" {
+            if p.len() < 16 { fail .BadOption }
+            let src: Vec<f64> = Vec.with_capacity(8)
+            let dst: Vec<f64> = Vec.with_capacity(8)
+            let k: u64 = 0
+            while k < 8 {
+                src.push(p[k])
+                dst.push(p[k + 8])
+                k += 1
+            }
+            let out: Vec<image.Image> = Vec.with_capacity(images.len())
+            for img in move images {
+                out.push(apply_distort_perspective(img, src, dst, settings.background)?)
+            }
+            return out
+        }
+        if method == "polar" || method == "depolar" {
+            let invert = method == "depolar"
+            let out: Vec<image.Image> = Vec.with_capacity(images.len())
+            for img in move images {
+                out.push(apply_distort_polar(img, settings.background, invert))
+            }
+            return out
+        }
+        if method == "barrel" {
+            let factor: f64 = if p.len() >= 1 { p[0] } else { 0.0 }
+            let out: Vec<image.Image> = Vec.with_capacity(images.len())
+            for img in move images {
+                out.push(apply_distort_barrel(img, factor, settings.background))
+            }
+            return out
+        }
+        if method == "arc" {
+            let degrees: f64 = if p.len() >= 1 { p[0] } else { 0.0 }
+            let out: Vec<image.Image> = Vec.with_capacity(images.len())
+            for img in move images {
+                out.push(apply_distort_arc(img, degrees, settings.background))
+            }
+            return out
+        }
+        if method == "resize" {
+            if p.len() < 2 { fail .BadOption }
+            let out: Vec<image.Image> = Vec.with_capacity(images.len())
+            for img in move images {
+                out.push(apply_distort_resize(img, p[0], p[1], settings.background))
+            }
+            return out
+        }
+        fail .BadOption
+    }
+    if lower == "-statistic" {
+        let kind = arg.trim()
+        let r = std.num.parse_f64(arg2.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_statistic(img, kind, r)?) }
+        return out
+    }
+    if lower == "-color-matrix" {
+        let m = parse_float_list(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_color_matrix(img, m)?) }
+        return out
+    }
+    if lower == "-clut" {
+        if images.len() < 2 { fail .Usage }
+        let clut = images[images.len() - 1]
+        let base = images[images.len() - 2]
+        let merged = apply_clut(base, clut)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len() - 1)
+        for i in 0..images.len() - 2 { out.push(images[i].clone()) }
+        out.push(merged)
+        return out
+    }
+    if lower == "-histogram" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(histogram_image(img)) }
+        return out
+    }
+    if lower == "-unique-colors" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(unique_colors(img)) }
+        return out
+    }
+    if lower == "-wave" {
+        let (a, wl) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_wave(img, a, wl, 0.0, settings.background)) }
+        return out
+    }
+    if lower == "-swirl" {
+        let d = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_swirl(img, d, settings.background)) }
+        return out
+    }
+    if lower == "-implode" {
+        let a = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_implode(img, a, settings.background)) }
+        return out
+    }
+    if lower == "-shade" {
+        let (az, el) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_shade(img, az, el, settings.background)) }
+        return out
+    }
+    if lower == "-shear" {
+        let (xd, yd) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_shear(img, xd, yd, settings.background)?) }
+        return out
+    }
+    if lower == "-sigmoidal-contrast" {
+        let (sharp, mid) = parse_pair(arg)?
+        let bits = channel_mask_bits(settings.channel_mask)
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_sigmoidal_contrast(img, sharp, mid, bits)) }
+        return out
+    }
+    if lower == "-contrast-stretch" {
+        let (b, w) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_contrast_stretch(img, b, w)) }
+        return out
+    }
+    if lower == "-level-colors" {
+        let parts = arg.split(",")
+        if parts.len() < 2 { fail .BadOption }
+        let black = parse_color(parts[0])?
+        let white = parse_color(parts[1])?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_level_colors(img, black, white)) }
+        return out
+    }
+    if lower == "-black-threshold" {
+        let t = parse_threshold_value(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_black_threshold(img, t)) }
+        return out
+    }
+    if lower == "-white-threshold" {
+        let t = parse_threshold_value(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_white_threshold(img, t)) }
+        return out
+    }
+    if lower == "-auto-gamma" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_auto_gamma(img)) }
+        return out
+    }
+    if lower == "-clamp" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_clamp(img)) }
+        return out
+    }
+    if lower == "-white-balance" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_white_balance(img)) }
+        return out
+    }
+    if lower == "-median" {
+        let r = parse_radius(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_median(img, r)?) }
+        return out
+    }
+    if lower == "-unsharp" {
+        let (r, s) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_unsharp(img, r, s, 1.0, 0.05)?) }
+        return out
+    }
+    if lower == "-motion-blur" {
+        let t = arg.trim()
+        let bytes = std.bytes.of_str(t)
+        let plus = std.bytes.find_byte(bytes, 0, bytes.len(), '+')
+        let rs = if plus < bytes.len() { t[0..plus].clone() } else { t.clone() }
+        let (r, s) = parse_pair(rs)?
+        let angle: f64 = if plus < bytes.len() {
+            std.num.parse_f64(t[plus + 1..].trim().clone()) ?? 0.0
+        } else { 0.0 }
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_motion_blur(img, r, s, angle)?) }
+        return out
+    }
+    if lower == "-radial-blur" {
+        let a = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_radial_blur(img, a)?) }
+        return out
+    }
+    if lower == "-spin-blur" {
+        let a = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_spin_blur(img, a)?) }
+        return out
+    }
+    if lower == "-noise" {
+        let kind = arg.trim()
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_noise(img, kind, 1.0, 0)?) }
+        return out
+    }
+    if lower == "-vignette" {
+        let (r, s) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_vignette(img, r, s, 0.0, 0.0)?) }
+        return out
+    }
+    if lower == "-oil-paint" {
+        let r = parse_radius(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_oil_paint(img, r)?) }
+        return out
+    }
+    if lower == "-evaluate-sequence" {
+        let merged = evaluate_sequence(images, arg.trim())?
+        let out: Vec<image.Image> = Vec.with_capacity(1)
+        out.push(merged)
+        return out
+    }
+    if lower == "-kuwahara" {
+        let r = parse_radius(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_kuwahara(img, r)?) }
+        return out
+    }
+    if lower == "-sketch" {
+        let t = arg.trim()
+        let bytes = std.bytes.of_str(t)
+        let plus = std.bytes.find_byte(bytes, 0, bytes.len(), '+')
+        let rs = if plus < bytes.len() { t[0..plus].clone() } else { t.clone() }
+        let (r, s) = parse_pair(rs)?
+        let angle: f64 = if plus < bytes.len() {
+            std.num.parse_f64(t[plus + 1..].trim().clone()) ?? 0.0
+        } else { 0.0 }
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_sketch(img, r, s, angle)?) }
+        return out
+    }
+    if lower == "-selective-blur" {
+        let t = arg.trim()
+        let bytes = std.bytes.of_str(t)
+        let plus = std.bytes.find_byte(bytes, 0, bytes.len(), '+')
+        let rs = if plus < bytes.len() { t[0..plus].clone() } else { t.clone() }
+        let (r, s) = parse_pair(rs)?
+        let threshold: f64 = if plus < bytes.len() {
+            std.num.parse_f64(t[plus + 1..].trim().clone()) ?? 15.0
+        } else { 15.0 }
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_selective_blur(img, r, s, threshold)?) }
+        return out
+    }
+    if lower == "-adaptive-blur" {
+        let (r, s) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_adaptive_blur(img, r, s)?) }
+        return out
+    }
+    if lower == "-blue-shift" {
+        let (f, s) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_blue_shift(img, f, s)?) }
+        return out
+    }
+    if lower == "-despeckle" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_despeckle(img)?) }
+        return out
+    }
+    if lower == "-enhance" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_enhance(img)?) }
+        return out
+    }
+    if lower == "-local-contrast" {
+        let (r, s) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_local_contrast(img, r, s)?) }
+        return out
+    }
+    if lower == "-equalize" {
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_equalize(img)) }
+        return out
+    }
+    if lower == "-linear-stretch" {
+        let (b, w) = parse_pair(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_linear_stretch(img, b, w)) }
+        return out
+    }
+    if lower == "-contrast" {
+        let a = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_contrast(img, a)) }
+        return out
+    }
+    if lower == "-tint" {
+        let c = parse_color(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_tint(img, c)) }
+        return out
+    }
+    if lower == "-tritone" {
+        let parts = arg.split(",")
+        if parts.len() < 3 { fail .BadOption }
+        let light = parse_color(parts[0])?
+        let mid = parse_color(parts[1])?
+        let dark = parse_color(parts[2])?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_tritone(img, light, mid, dark)) }
+        return out
+    }
+    if lower == "-separate" {
+        let out: Vec<image.Image> = Vec.new()
+        for img in move images {
+            let ch = separate_channels(img)
+            for c in move ch { out.push(c) }
+        }
+        return out
+    }
+    if lower == "-combine" {
+        let merged = combine_channels(images)?
+        let out: Vec<image.Image> = Vec.with_capacity(1)
+        out.push(merged)
+        return out
+    }
+    if lower == "-swap" {
+        let parts = arg.split(",")
+        if parts.len() < 2 { fail .BadOption }
+        let i = std.num.parse_u64(parts[0].trim().clone()) ?? fail .BadOption
+        let j = std.num.parse_u64(parts[1].trim().clone()) ?? fail .BadOption
+        return swap_images(images, i, j)?
+    }
+    if lower == "-duplicate" {
+        let n = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        let base = images.len()
+        let k: u64 = 0
+        while k < n {
+            let j: u64 = 0
+            while j < base {
+                let copy = images[j].clone()
+                images.push(copy)
+                j += 1
+            }
+            k += 1
+        }
+        return images
+    }
+    if lower == "-delete" {
+        let idx = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        return delete_images(images, idx, 1)
+    }
+    if lower == "-reverse" {
+        return reverse_images(images)
+    }
+    if lower == "-insert" {
+        let idx = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        if images.len() == 0 { return images }
+        let last = images[images.len() - 1].clone()
+        let trimmed = delete_images(images, images.len() - 1, 1)
+        return insert_image(trimmed, idx, last)
+    }
+    if lower == "-clone" {
+        let idx = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+        return clone_image(images, idx)
+    }
+    if lower == "-chop" {
+        let spec = parse_crop(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_chop(img, spec.w, spec.h, spec.x, spec.y)?) }
+        return out
+    }
+    if lower == "-splice" {
+        let spec = parse_crop(arg)?
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_splice(img, spec.w, spec.h, spec.x, spec.y, settings.background)) }
+        return out
+    }
+    if lower == "-frame" {
+        let spec = parse_crop(arg)?
+        let outer: u32 = if spec.x > 0 { spec.x.to_u32() } else { 6 }
+        let bevel: f64 = if spec.y > 0 { spec.y.to_f64() } else { 6.0 }
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_frame(img, spec.w, spec.h, outer, bevel, settings.background)) }
+        return out
+    }
+    if lower == "-adaptive-threshold" {
+        let spec = parse_crop(arg)?
+        let off = spec.x.to_f64()
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_adaptive_threshold(img, spec.w, spec.h, off)) }
+        return out
+    }
+    if lower == "-auto-threshold" {
+        let method = arg.trim()
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_auto_threshold(img, method)) }
+        return out
+    }
+    if lower == "-spread" {
+        let r = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_spread(img, r)) }
+        return out
+    }
+    if lower == "-cycle" {
+        let a = std.num.parse_f64(arg.trim().clone()) ?? fail .BadOption
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_cycle(img, a)) }
+        return out
+    }
+    if lower == "-convolve" {
+        let k = parse_float_list(arg)?
+        if k.len() == 0 { fail .BadOption }
+        let n = std.f64.sqrt(k.len().to_f64()).to_u32()
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_convolve(img, k, n, n, 0.0)?) }
+        return out
+    }
+    if lower == "-ordered-dither" {
+        let m = arg.trim()
+        let out: Vec<image.Image> = Vec.with_capacity(images.len())
+        for img in move images { out.push(apply_ordered_dither(img, m)?) }
+        return out
+    }
+    match lower {
+        "-strip" | "+repage" | "-respect-parentheses" => return images,
+        _ => fail .BadOption,
+    }
+}
+
+fn format_from_output(path: str) -> (Format, str) {
+    let (fmt, rest) = split_format_prefix(path)
+    if fmt != .Unknown { return (fmt, rest) }
+    (format_from_path(path), path.clone())
+}
+
+fn sequence_name(template: str, index: u64) -> str {
+    let out = std.text.from_utf8_lossy(std.bytes.of_str(""))
+    let i: u64 = 0
+    let replaced = false
+    while i < template.len() {
+        if template.byte(i) == '%' && i + 1 < template.len() && template.byte(i + 1) == 'd' {
+            std.text.push_u64(mut out, index)
+            i += 2
+        } else {
+            out.push(template[i..i + 1].clone())
+            i += 1
+        }
+    }
+    if replaced { out } else { out }
+}
+
+fn numbered_name(path: str, index: u64) -> str {
+    let bytes = std.bytes.of_str(path)
+    let last_dot: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' { last_dot = 0 }
+        else if bytes[i] == '.' { last_dot = i }
+        i += 1
+    }
+    let out = std.text.from_utf8_lossy(std.bytes.of_str(""))
+    if last_dot == 0 {
+        out.push(path)
+        out.push("-")
+        std.text.push_u64(mut out, index)
+        return out
+    }
+    out.push(path[0..last_dot].clone())
+    out.push("-")
+    std.text.push_u64(mut out, index)
+    out.push(path[last_dot..].clone())
+    out
+}
+
+fn write_image_file(path: str, img: view image.Image, fmt: Format, settings: Settings, source: [u8]) -> () needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let encoded = if fmt == .Png && settings.depth == 16 {
+        encode_png16(Image16.from_rgba8(img))?
+    } else if fmt == .Png && settings.strip && settings.png_level == 0 && settings.png_filter == 0 {
+        encode_png_stored(img)?
+    } else if fmt == .Xpm || fmt == .Xbm {
+        let name = output_stem(path)
+        encode_image_named(img, fmt, settings.quality, name)?
+    } else if fmt == .Tiff {
+        if settings.depth == 16 { encode_tiff_with_compression_depth(img, settings.tiff_compress, 16)? }
+        else { encode_tiff_with_compression(img, settings.tiff_compress)? }
+    } else if fmt == .Heic {
+        encode_heif(img, settings.quality, path_wants_avif(path))?
+    } else if settings.depth == 16 {
+        encode_image_depth(img, fmt, settings.quality, 16)?
+    } else {
+        encode_image(img, fmt, settings.quality)?
+    }
+    let bytes = if source.len() > 0 && !settings.strip && (fmt == .Jpeg || fmt == .Png) {
+        if fmt == .Jpeg { insert_jpeg_metadata(encoded, source) }
+        else { insert_png_metadata(encoded, source) }
+    } else {
+        encoded
+    }
+    if path == "-" { return write_stdout(bytes)? }
+    write_file(path, bytes)?
+}
+
+fn write_outputs(move images: Vec<image.Image>, output: str, settings: Settings, source: [u8]) -> () needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    if images.len() == 0 { fail .NoInput }
+    let (fmt, rest) = format_from_output(output)
+    if fmt == .Unknown || fmt == .Svg { fail .UnsupportedFormat }
+    let count = images.len()
+    let has_seq = rest.contains("%d")
+    if count > 1 && !has_seq && fmt == .Webp {
+        let w = images[0].w
+        let h = images[0].h
+        let frames: Vec<WebpFrame> = Vec.with_capacity(count)
+        for img in move images { frames.push(WebpFrame { image: img, delay_ms: 100, disposal: 0 }) }
+        let bytes = encode_webp_animation(frames, w, h, 0)?
+        if rest == "-" { return write_stdout(bytes)? }
+        write_file(rest, bytes)?
+        return
+    }
+    if count > 1 && !has_seq && fmt == .Gif {
+        let frames: Vec<GifFrame> = Vec.with_capacity(count)
+        for img in move images { frames.push(GifFrame { image: img, delay_cs: 10, disposal: 0 }) }
+        let bytes = encode_gif(frames, false)?
+        if rest == "-" { return write_stdout(bytes)? }
+        write_file(rest, bytes)?
+        return
+    }
+    if count > 1 && !has_seq && fmt == .Tiff {
+        let bytes = if settings.depth == 16 {
+            encode_tiff_pages_with_compression_depth(move images, settings.tiff_compress, 16)?
+        } else {
+            encode_tiff_pages_with_compression(move images, settings.tiff_compress)?
+        }
+        if rest == "-" { return write_stdout(bytes)? }
+        write_file(rest, bytes)?
+        return
+    }
+    if count > 1 && !has_seq && fmt == .Dcx {
+        let bytes = encode_dcx(images)?
+        if rest == "-" { return write_stdout(bytes)? }
+        write_file(rest, bytes)?
+        return
+    }
+    let paths: Vec<str> = Vec.with_capacity(count)
+    if count == 1 {
+        paths.push(rest.clone())
+    } else {
+        for i in 0..count {
+            if has_seq { paths.push(sequence_name(rest, i)) }
+            else { paths.push(numbered_name(rest, i)) }
+        }
+    }
+    for i in 0..count {
+        write_image_file(paths[i], images[i], fmt, settings, source)?
+    }
+}
+
+fn write_image_file16(path: str, img: view Image16, fmt: Format, settings: Settings, source: [u8]) -> () needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    if fmt == .Png {
+        let encoded = encode_png16(img)?
+        let bytes = if source.len() > 0 && !settings.strip { insert_png_metadata(encoded, source) } else { encoded }
+        if path == "-" { return write_stdout(bytes)? }
+        write_file(path, bytes)?
+        return
+    }
+    if fmt == .Ppm || fmt == .Pgm || fmt == .Pam {
+        let encoded = if fmt == .Ppm { encode_ppm16(img)? } else if fmt == .Pgm { encode_pgm16(img)? } else { encode_pam16(img)? }
+        if path == "-" { return write_stdout(encoded)? }
+        write_file(path, encoded)?
+        return
+    }
+    if fmt == .Tiff {
+        let encoded = encode_tiff16_with_compression(img, settings.tiff_compress)?
+        if path == "-" { return write_stdout(encoded)? }
+        write_file(path, encoded)?
+        return
+    }
+    if fmt == .Pgx {
+        let encoded = encode_pgx16(img)?
+        if path == "-" { return write_stdout(encoded)? }
+        write_file(path, encoded)?
+        return
+    }
+    if fmt == .Farbfeld {
+        let encoded = encode_farbfeld16(img)?
+        if path == "-" { return write_stdout(encoded)? }
+        write_file(path, encoded)?
+        return
+    }
+    write_image_file(path, Image16.to_rgba8(img), fmt, settings, source)?
+}
+
+fn write_outputs16(move images: Vec<Image16>, output: str, settings: Settings, source: [u8]) -> () needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    if images.len() == 0 { fail .NoInput }
+    let (fmt, rest) = format_from_output(output)
+    if fmt == .Unknown || fmt == .Svg { fail .UnsupportedFormat }
+    let count = images.len()
+    let has_seq = rest.contains("%d")
+    if count > 1 && !has_seq && fmt == .Tiff {
+        let bytes = encode_tiff16_pages_with_compression(move images, settings.tiff_compress)?
+        if rest == "-" { return write_stdout(bytes)? }
+        write_file(rest, bytes)?
+        return
+    }
+    if count > 1 && !has_seq && (fmt == .Webp || fmt == .Gif) {
+        let eight = images16_to_images(move images)
+        write_outputs(move eight, output, settings, source)?
+        return
+    }
+    let paths: Vec<str> = Vec.with_capacity(count)
+    if count == 1 {
+        paths.push(rest.clone())
+    } else {
+        for i in 0..count {
+            if has_seq { paths.push(sequence_name(rest, i)) }
+            else { paths.push(numbered_name(rest, i)) }
+        }
+    }
+    for i in 0..count {
+        write_image_file16(paths[i], images[i], fmt, settings, source)?
+    }
+}
+
+fn run_convert(args: Vec<str>, start: u64, output_index: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let settings = Settings {}
+    let images: Vec<image.Image> = Vec.new()
+    let images16: Vec<Image16> = Vec.new()
+    let use16 = args_request_depth16(args, start, output_index)
+    let orientations: Vec<u8> = Vec.new()
+    let font_path = ""
+    let profile_path = ""
+    let profile_count: u64 = 0
+    let source: Vec<u8> = Vec.new()
+    let i = start
+    let free = false
+    while i < args.len() {
+        if i == output_index { i += 1; continue }
+        let tok = args[i]
+        if tok == "--" { free = true; i += 1; continue }
+        if !free && is_option(tok) {
+            let lower = std.text.ascii_lower_str(tok)
+            let arity = option_arity(lower)
+            if i + arity >= args.len() { fail .BadOption }
+            let arg = if arity >= 1 { args[i + 1] } else { "" }
+            let arg2 = if arity >= 2 { args[i + 2] } else { "" }
+            if lower == "-background" { settings.background = parse_color(arg)? }
+            else if lower == "-bordercolor" { settings.bordercolor = parse_color(arg)? }
+            else if lower == "-fill" { settings.fill = parse_color(arg)? }
+            else if lower == "-font" { font_path = arg.clone() }
+            else if lower == "-profile" {
+                if profile_count == 0 {
+                    profile_path = arg.clone()
+                    profile_count = 1
+                } else {
+                    if use16 {
+                        images = images16_to_images(move images16)
+                        images16 = Vec.new()
+                        use16 = false
+                    }
+                    let src_bytes = read_file(profile_path)?
+                    let dst_bytes = read_file(arg)?
+                    images = map_icc_all(move images, src_bytes, dst_bytes)?
+                    profile_count = 2
+                }
+            }
+            else if lower == "-intent" { }
+            else if lower == "-gravity" { settings.gravity = parse_gravity(arg)? }
+            else if lower == "-quality" {
+                let q = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+                if q > 100 { fail .BadOption }
+                settings.quality = q.to_u32()
+            }
+            else if lower == "-fuzz" {
+                let s = arg.trim()
+                if s.ends_with("%") { settings.fuzz = parse_percent_value(s)? }
+                else {
+                    let v = std.num.parse_f64(s) ?? fail .BadOption
+                    settings.fuzz = std.f64.clamp(v / 65535.0 * 100.0, 0.0, 100.0)
+                }
+            }
+            else if lower == "-size" {
+                let (w, h) = parse_size(arg)?
+                settings.size_w = w
+                settings.size_h = h
+            }
+            else if lower == "-depth" {
+                let d = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+                settings.depth = d.to_u32()
+                settings.depth_explicit = true
+            }
+            else if lower == "-compose" { settings.compose = parse_compose(arg)? }
+            else if lower == "-channel" {
+                if parse_channel_mask(arg) is .Some(m) { settings.channel_mask = m }
+            }
+            else if lower == "-filter" { settings.resize_filter = parse_resize_filter(arg)? }
+            else if lower == "-format" { }
+            else if lower == "-compress" {
+                let cname = std.text.ascii_lower_str(arg.trim())
+                if cname == "none" { settings.tiff_compress = 1 }
+                else if cname == "lzw" { settings.tiff_compress = 5 }
+                else if cname == "packbits" || cname == "rle" { settings.tiff_compress = 32773 }
+                else if cname == "zip" || cname == "deflate" { settings.tiff_compress = 8 }
+                else { fail .BadOption }
+            }
+            else if lower == "-strip" {
+                // Decoded metadata never round-trips: outputs are always re-encoded
+                // from pixel data, so EXIF/ICC/etc. are dropped even without -strip.
+                // The flag stays accepted for CLI compatibility.
+                settings.strip = true
+            }
+            else if lower == "-define" {
+                let bytes = std.bytes.of_str(arg)
+                let eq = std.bytes.find_byte(bytes, 0, bytes.len(), '=')
+                if eq < bytes.len() {
+                    let key = std.text.ascii_lower_str(arg[0..eq].clone())
+                    let value = arg[eq + 1..].clone()
+                    if key == "png:compression-level" {
+                        settings.png_level = if value.trim() == "0" { 0 } else { 1 }
+                    } else if key == "png:filter" {
+                        settings.png_filter = if value.trim() == "0" { 0 } else { 1 }
+                    }
+                }
+            }
+            else if lower == "-verbose" { settings.verbose = true }
+            else if lower == "-ping" { settings.ping = true }
+            else if lower == "-quiet" { settings.quiet = true }
+            else if is_known_setting(lower) { }
+            else if lower == "-auto-orient" {
+                if use16 {
+                    let oriented: Vec<Image16> = Vec.with_capacity(images16.len())
+                    let reset: Vec<u8> = Vec.with_capacity(images16.len())
+                    let k: u64 = 0
+                    while k < images16.len() {
+                        oriented.push(image16_auto_orient(images16[k], orientation_at(orientations, k)))
+                        reset.push(1)
+                        k += 1
+                    }
+                    images16 = oriented
+                    orientations = reset
+                } else {
+                    let oriented: Vec<image.Image> = Vec.with_capacity(images.len())
+                    let reset: Vec<u8> = Vec.with_capacity(images.len())
+                    let k: u64 = 0
+                    for img in move images {
+                        oriented.push(auto_orient(img, orientation_at(orientations, k)))
+                        reset.push(1)
+                        k += 1
+                    }
+                    images = oriented
+                    orientations = reset
+                }
+            }
+            else {
+                if use16 {
+                    let fallback: Vec<image.Image> = Vec.with_capacity(images16.len())
+                    let fi: u64 = 0
+                    while fi < images16.len() {
+                        fallback.push(Image16.to_rgba8(images16[fi]))
+                        fi += 1
+                    }
+                    let result = apply_operator16(lower, arg, arg2, move images16, settings)?
+                    if result is .Some(updated) {
+                        images16 = updated
+                    } else {
+                        images = fallback
+                        images16 = Vec.new()
+                        use16 = false
+                        images = apply_operator(lower, arg, arg2, move images, settings, font_path)?
+                    }
+                } else {
+                    images = apply_operator(lower, arg, arg2, move images, settings, font_path)?
+                }
+                let active_count = if use16 { images16.len() } else { images.len() }
+                if active_count != orientations.len() {
+                    // Collapsing operators (-append/-flatten/-composite) change the
+                    // image count; rebuild the parallel orientation list with the
+                    // default so later -auto-orient stays aligned.
+                    let reset: Vec<u8> = Vec.with_capacity(active_count)
+                    let k: u64 = 0
+                    while k < active_count {
+                        reset.push(1)
+                        k += 1
+                    }
+                    orientations = reset
+                }
+            }
+            i += 1 + arity
+        } else {
+            if source.len() == 0 && tok != "-" {
+                let (f0, r0) = split_format_prefix(tok)
+                let sf = if f0 == .Unknown { format_from_path(r0) } else { f0 }
+                if (sf == .Jpeg || sf == .Png) && r0 != "-" {
+                    source = read_file(r0)?
+                }
+            }
+            let input16 = if use16 { false } else { input_file_is_16bit(tok) catch { Error.Malformed => false, _ => ? } }
+            if use16 || input16 {
+                if !use16 {
+                    for img in move images { images16.push(Image16.from_rgba8(img)) }
+                    images = Vec.new()
+                    use16 = true
+                }
+                let (frames, orients) = load_frames16(tok, settings, font_path)?
+                for f in move frames { images16.push(f) }
+                for o in move orients { orientations.push(o) }
+            } else {
+                let (frames, orients) = load_frames(tok, settings, font_path)?
+                for f in move frames { images.push(f) }
+                for o in move orients { orientations.push(o) }
+            }
+            i += 1
+        }
+    }
+    if profile_count == 1 {
+        if use16 {
+            images = images16_to_images(move images16)
+            images16 = Vec.new()
+            use16 = false
+        }
+        let src_bytes = srgb_icc_profile()
+        let dst_bytes = read_file(profile_path)?
+        images = map_icc_all(move images, src_bytes, dst_bytes)?
+    }
+    if use16 {
+        let write16 = if settings.depth_explicit { settings.depth == 16 } else { true }
+        if write16 {
+            write_outputs16(move images16, args[output_index], settings, source)?
+        } else {
+            let eight = images16_to_images(move images16)
+            write_outputs(move eight, args[output_index], settings, source)?
+        }
+    } else {
+        write_outputs(images, args[output_index], settings, source)?
+    }
+    0
+}
+
+fn run_identify(args: Vec<str>, start: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let settings = Settings {}
+    let template = ""
+    let inputs: Vec<str> = Vec.new()
+    let i = start
+    while i < args.len() {
+        let tok = args[i]
+        if is_option(tok) {
+            let lower = std.text.ascii_lower_str(tok)
+            let arity = option_arity(lower)
+            if i + arity >= args.len() { fail .BadOption }
+            let arg = if arity == 1 { args[i + 1] } else { "" }
+            if lower == "-format" { template = arg.clone() }
+            else if lower == "-verbose" { settings.verbose = true }
+            else if lower == "-ping" { settings.ping = true }
+            else if lower == "-quiet" { settings.quiet = true }
+            else if lower == "-fuzz" { settings.fuzz = parse_percent_value(arg)? }
+            else if lower == "-quality" {
+                let q = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+                settings.quality = q.to_u32()
+            }
+            else if !is_known_setting(lower) { fail .BadOption }
+            i += 1 + arity
+        } else {
+            inputs.push(tok.clone())
+            i += 1
+        }
+    }
+    if inputs.len() == 0 { fail .NoInput }
+    for index in 0..inputs.len() {
+        let path = inputs[index]
+        let bytes = read_input(path)?
+        let byte_count = bytes.len()
+        let label = detect_label_from_bytes(bytes)
+        let (prefixed, _) = split_format_prefix(path)
+        let fmt = if prefixed != .Unknown { prefixed }
+            else if label != .Unknown { label }
+            else { format_from_path(path) }
+        let depth: u8 = if pnm_is_16bit(bytes) catch { Error.Malformed => false, _ => ? } {
+            16
+        } else if tiff_is_16bit(bytes) || png_is_16bit(bytes) {
+            16
+        } else if fmt == .Sct || fmt == .Rla {
+            16
+        } else {
+            8
+        }
+        let img = if fmt == .Pix { decode_pix(bytes)? }
+            else if fmt == .Rla { decode_rla(bytes)? }
+            else if fmt == .Sct { decode_sct(bytes)? }
+            else if fmt == .Pdb { decode_pdb(bytes)? }
+            else if fmt == .Dcm { decode_dcm(bytes)? }
+            else { decode_image(bytes, 0, 0)? }
+        let info = info_from_image(fmt, img, byte_count)
+        info.depth = depth
+        let line = if template.len() > 0 {
+            format_identify(template, path, info, index, settings.quality)
+        } else if settings.verbose {
+            verbose_identify(path, info)
+        } else {
+            default_identify_line(path, info)
+        }
+        print_out(line)?
+        if !line.ends_with("\n") { print_out("\n")? }
+    }
+    0
+}
+
+fn collect_mogrify_ops(args: Vec<str>, start: u64) -> (Vec<str>, Vec<str>) fails { Error } {
+    let ops: Vec<str> = Vec.new()
+    let inputs: Vec<str> = Vec.new()
+    let i = start
+    while i < args.len() {
+        let tok = args[i]
+        if is_option(tok) {
+            let lower = std.text.ascii_lower_str(tok)
+            let arity = option_arity(lower)
+            if i + arity >= args.len() { fail .BadOption }
+            ops.push(tok.clone())
+            if arity == 1 { ops.push(args[i + 1].clone()) }
+            i += 1 + arity
+        } else {
+            inputs.push(tok.clone())
+            i += 1
+        }
+    }
+    (ops, inputs)
+}
+
+fn run_mogrify(args: Vec<str>, start: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let (ops, inputs) = collect_mogrify_ops(args, start)?
+    if inputs.len() == 0 { fail .NoInput }
+    for index in 0..inputs.len() {
+        let path = inputs[index]
+        let cmd: Vec<str> = Vec.new()
+        cmd.push("bloodymagick")
+        cmd.push(path.clone())
+        for op in ops { cmd.push(op.clone()) }
+        cmd.push(path.clone())
+        let out_idx = cmd.len() - 1
+        let code = run_convert(cmd, 1, out_idx)?
+        if code != 0 { return code }
+    }
+    0
+}
+
+fn parse_composite_inputs(args: Vec<str>, start: u64) -> (Settings, Vec<str>) fails { Error } {
+    let settings = Settings {}
+    let positional: Vec<str> = Vec.new()
+    let i = start
+    while i < args.len() {
+        let tok = args[i]
+        if is_option(tok) {
+            let lower = std.text.ascii_lower_str(tok)
+            let arity = option_arity(lower)
+            if i + arity >= args.len() { fail .BadOption }
+            let arg = if arity == 1 { args[i + 1] } else { "" }
+            if lower == "-gravity" { settings.gravity = parse_gravity(arg)? }
+            else if lower == "-compose" { settings.compose = parse_compose(arg)? }
+            else if lower == "-quality" {
+                let q = std.num.parse_u64(arg.trim().clone()) ?? fail .BadOption
+                settings.quality = q.to_u32()
+            }
+            else if lower == "-background" { settings.background = parse_color(arg)? }
+            else if lower == "-geometry" { }
+            else if !is_known_setting(lower) && lower != "-geometry" { fail .BadOption }
+            i += 1 + arity
+        } else {
+            positional.push(tok.clone())
+            i += 1
+        }
+    }
+    (settings, positional)
+}
+
+fn run_composite(args: Vec<str>, start: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let (settings, pos) = parse_composite_inputs(args, start)?
+    if pos.len() < 3 { fail .Usage }
+    let overlay = load_input(pos[0], settings, "")?
+    let base = load_input(pos[1], settings, "")?
+    let merged = apply_composite(base, overlay, settings.compose, 0, 0, settings.gravity)?
+    let images: Vec<image.Image> = Vec.with_capacity(1)
+    images.push(merged)
+    let no_source: Vec<u8> = Vec.new()
+    write_outputs(images, pos[2], settings, no_source)?
+    0
+}
+
+fn run_compare(args: Vec<str>, start: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let settings = Settings {}
+    let pos: Vec<str> = Vec.new()
+    let i = start
+    while i < args.len() {
+        let tok = args[i]
+        if is_option(tok) {
+            let lower = std.text.ascii_lower_str(tok)
+            let arity = option_arity(lower)
+            if i + arity >= args.len() { fail .BadOption }
+            let arg = if arity == 1 { args[i + 1] } else { "" }
+            if lower == "-fuzz" { settings.fuzz = parse_percent_value(arg)? }
+            else if lower == "-metric" {
+                let m = std.text.ascii_lower_str(arg.trim())
+                if m != "ae" { fail .BadOption }
+            }
+            else if !is_known_setting(lower) && lower != "-metric" { fail .BadOption }
+            i += 1 + arity
+        } else {
+            pos.push(tok.clone())
+            i += 1
+        }
+    }
+    if pos.len() < 2 { fail .Usage }
+    let a = load_input(pos[0], settings, "")?
+    let b = load_input(pos[1], settings, "")?
+    let (count, diff) = apply_diff(a, b, settings.fuzz)?
+    print_err("$count")
+    if pos.len() >= 3 {
+        let images: Vec<image.Image> = Vec.with_capacity(1)
+        images.push(diff)
+        let no_source: Vec<u8> = Vec.new()
+        write_outputs(images, pos[2], settings, no_source)?
+    }
+    if count > 0 { 1 } else { 0 }
+}
+
+fn usage_text() -> str {
+    "Usage: magick [options] input [options] output\n\nVerbs: identify, mogrify, composite, compare\nCommon operators:\n  -resize WxH  -thumbnail WxH  -crop WxH+X+Y  -extent WxH+X+Y  -rotate DEG\n  -flip  -flop  -grayscale M  -negate  -threshold N  -blur RxS  -sharpen RxS\n  -colorize N  -opaque COLOR  -transparent COLOR  -alpha MODE  -composite\n  -append  +append  -flatten  -profile FILE.icc  -intent NAME\nPseudo-images: xc:COLOR, gradient:COLOR1-COLOR2, radial-gradient:COLOR1-COLOR2\n"
+}
+
+fn version_text() -> str {
+    "bloodymagick 0.1.0 (ImageMagick-compatible CLI, pure Blood)\nFormats: PNG JPEG GIF WEBP BMP BMP2 BMP3 QOI PPM PGM PBM PAM TGA TIFF SUN PCX FARBFELD ICO VIFF PSD SVG TXT XPM XBM RGB RGBA BGR BGRA GRAY GRAYA RGBO YUV\n"
+}
+
+fn program_basename(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' { last = i + 1 }
+        i += 1
+    }
+    path[last..].clone()
+}
+
+fn mode_for(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "identify" || lower == "mogrify" || lower == "composite" || lower == "compare" { return lower }
+    "convert"
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, LibHeif, RawLib, VideoFfi, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let program = if std.os.argv0_bytes() is .Some(raw) {
+        let text = std.text.from_utf8_lossy(raw.view_of())
+        program_basename(text)
+    } else {
+        "bloodymagick"
+    }
+    let mode = mode_for(program)
+    if args.len() > 0 {
+        let first = mode_for(args[0])
+        if first != "convert" {
+            if first == "identify" { return run_identify(args, 1)? }
+            if first == "mogrify" { return run_mogrify(args, 1)? }
+            if first == "composite" { return run_composite(args, 1)? }
+            if first == "compare" { return run_compare(args, 1)? }
+        }
+    }
+    if mode == "identify" { return run_identify(args, 0)? }
+    if mode == "mogrify" { return run_mogrify(args, 0)? }
+    if mode == "composite" { return run_composite(args, 0)? }
+    if mode == "compare" { return run_compare(args, 0)? }
+    let i: u64 = 0
+    while i < args.len() {
+        let lower = std.text.ascii_lower_str(args[i])
+        if lower == "-version" || lower == "--version" || lower == "-v" {
+            print_out(version_text())?
+            return 0
+        }
+        if lower == "-help" || lower == "--help" || lower == "-h" {
+            print_out(usage_text())?
+            return 0
+        }
+        i += 1
+    }
+    let out_idx = find_output_index(args) ?? fail .NoOutput
+    run_convert(args, 0, out_idx)?
+}

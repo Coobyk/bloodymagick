@@ -1,0 +1,204 @@
+namespace app
+
+fn rare_put_str(mut buf: [u8], at: u64, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        buf[at + i] = text.byte(i)
+        i += 1
+    }
+}
+
+fn rare_put_u16_be(mut buf: [u8], at: u64, v: u32) {
+    buf[at] = ((v >> 8) & 255).to_u8()
+    buf[at + 1] = (v & 255).to_u8()
+}
+
+fn rare_put_u32_be(mut buf: [u8], at: u64, v: u32) {
+    buf[at] = ((v >> 24) & 255).to_u8()
+    buf[at + 1] = ((v >> 16) & 255).to_u8()
+    buf[at + 2] = ((v >> 8) & 255).to_u8()
+    buf[at + 3] = (v & 255).to_u8()
+}
+
+fn rare_put_u16_le(mut buf: [u8], at: u64, v: u32) {
+    buf[at] = (v & 255).to_u8()
+    buf[at + 1] = ((v >> 8) & 255).to_u8()
+}
+
+fn rare_put_u32_le(mut buf: [u8], at: u64, v: u32) {
+    buf[at] = (v & 255).to_u8()
+    buf[at + 1] = ((v >> 8) & 255).to_u8()
+    buf[at + 2] = ((v >> 16) & 255).to_u8()
+    buf[at + 3] = ((v >> 24) & 255).to_u8()
+}
+
+test "sct decoder reads planar rgb" {
+    let buf: Vec<u8> = Vec.filled(2048 + 24, 0)
+    let dst = buf.slice_mut(0, buf.len())
+    rare_put_str(mut dst, 80, "CT")
+    dst[1025] = 3
+    rare_put_u16_be(mut dst, 1026, 0x0007)
+    rare_put_str(mut dst, 1028, "2.0")
+    rare_put_str(mut dst, 1042, "4.0")
+    rare_put_str(mut dst, 1056, "2")
+    rare_put_str(mut dst, 1068, "4")
+    let r: [u8; 4] = [0, 50, 100, 150]
+    let g: [u8; 4] = [10, 60, 110, 160]
+    let b: [u8; 4] = [20, 70, 120, 170]
+    let row: u64 = 0
+    while row < 2 {
+        let base = 2048 + row * 12
+        let i: u64 = 0
+        while i < 4 {
+            dst[base + i] = r[i]
+            dst[base + 4 + i] = g[i]
+            dst[base + 8 + i] = b[i]
+            i += 1
+        }
+        row += 1
+    }
+    let img = decode_sct(buf)?
+    assert img.w == 4 && img.h == 2
+    assert img.pixels[0] == 0 && img.pixels[1] == 10 && img.pixels[2] == 20
+    assert img.pixels[4] == 50 && img.pixels[5] == 60 && img.pixels[6] == 70
+}
+
+test "pix decoder expands 24 bit rle packets" {
+    let buf: Vec<u8> = Vec.filled(10 + 8, 0)
+    let dst = buf.slice_mut(0, buf.len())
+    rare_put_u16_be(mut dst, 0, 4)
+    rare_put_u16_be(mut dst, 2, 2)
+    rare_put_u16_be(mut dst, 8, 24)
+    dst[10] = 4
+    dst[11] = 30
+    dst[12] = 40
+    dst[13] = 50
+    dst[14] = 4
+    dst[15] = 60
+    dst[16] = 70
+    dst[17] = 80
+    let img = decode_pix(buf)?
+    assert img.w == 4 && img.h == 2
+    assert img.pixels[0] == 50 && img.pixels[1] == 40 && img.pixels[2] == 30
+    assert img.pixels[16] == 80 && img.pixels[17] == 70 && img.pixels[18] == 60
+}
+
+test "rla decoder reads big endian scanline runs" {
+    let buf: Vec<u8> = Vec.filled(744 + 12, 0)
+    let dst = buf.slice_mut(0, buf.len())
+    rare_put_u16_be(mut dst, 8, 0)
+    rare_put_u16_be(mut dst, 10, 1)
+    rare_put_u16_be(mut dst, 12, 0)
+    rare_put_u16_be(mut dst, 14, 0)
+    rare_put_u16_be(mut dst, 20, 3)
+    rare_put_u16_be(mut dst, 658, 8)
+    rare_put_u32_be(mut dst, 740, 744)
+    let ch: u64 = 0
+    let values: [u8; 3] = [10, 20, 30]
+    while ch < 3 {
+        rare_put_u16_be(mut dst, 744 + ch * 4, 2)
+        dst[746 + ch * 4] = 1
+        dst[747 + ch * 4] = values[ch]
+        ch += 1
+    }
+    let img = decode_rla(buf)?
+    assert img.w == 2 && img.h == 1
+    assert img.pixels[0] == 10 && img.pixels[1] == 20 && img.pixels[2] == 30 && img.pixels[3] == 255
+    assert img.pixels[4] == 10 && img.pixels[7] == 255
+}
+
+test "pdb decoder reads one bit raw pixels" {
+    let buf: Vec<u8> = Vec.filled(78 + 58 + 2, 0)
+    let dst = buf.slice_mut(0, buf.len())
+    rare_put_str(mut dst, 60, "vIMGView")
+    rare_put_u16_be(mut dst, 76, 1)
+    rare_put_u32_be(mut dst, 78, 78)
+    let img_at: u64 = 78
+    dst[img_at + 32] = 0
+    dst[img_at + 33] = 0xFF
+    rare_put_u16_be(mut dst, img_at + 54, 4)
+    rare_put_u16_be(mut dst, img_at + 56, 2)
+    dst[img_at + 58] = 0xAA
+    dst[img_at + 58 + 1] = 0xF0
+    let img = decode_pdb(buf)?
+    assert img.w == 4 && img.h == 2
+    assert img.pixels[0] == 0 && img.pixels[4] == 255
+    assert img.pixels[8] == 0 && img.pixels[12] == 255
+    assert img.pixels[16] == 0 && img.pixels[28] == 0
+}
+
+fn rare_dcm_element(group: u16, el: u16, vr: str, value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12 + value.len())
+    out.push_u16_le(group)
+    out.push_u16_le(el)
+    out.push_str(vr)
+    let long = vr == "OB" || vr == "OW" || vr == "SQ" || vr == "UN" || vr == "UT"
+    if long {
+        out.push_u16_le(0)
+        out.push_u32_le(value.len().to_u32())
+    } else {
+        out.push_u16_le(value.len().to_u16())
+    }
+    out.push_bytes(value)
+    out.into_vec()
+}
+
+fn rare_us(v: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_u16_le(v)
+    out.into_vec()
+}
+
+test "dcm decoder reads explicit vr little endian rgb" {
+    let ts: Vec<u8> = Vec.filled(20, 0)
+    let ts_dst = ts.slice_mut(0, 20)
+    rare_put_str(mut ts_dst, 0, "1.2.840.10008.1.2.1")
+    let rgb: Vec<u8> = Vec.filled(3, 0)
+    let rgb_dst = rgb.slice_mut(0, 3)
+    rgb_dst[0] = 10
+    rgb_dst[1] = 20
+    rgb_dst[2] = 30
+    let pixels: Vec<u8> = Vec.filled(6, 0)
+    let p_dst = pixels.slice_mut(0, 6)
+    p_dst[0] = 10
+    p_dst[1] = 20
+    p_dst[2] = 30
+    p_dst[3] = 40
+    p_dst[4] = 50
+    p_dst[5] = 60
+    let body: Vec<u8> = Vec.with_capacity(256)
+    for e in rare_dcm_element(0x0002, 0x0010, "UI", ts) { body.push(e) }
+    for e in rare_dcm_element(0x0028, 0x0010, "US", rare_us(1)) { body.push(e) }
+    for e in rare_dcm_element(0x0028, 0x0011, "US", rare_us(2)) { body.push(e) }
+    for e in rare_dcm_element(0x0028, 0x0002, "US", rare_us(3)) { body.push(e) }
+    for e in rare_dcm_element(0x0028, 0x0004, "CS", rgb) { body.push(e) }
+    for e in rare_dcm_element(0x0028, 0x0100, "US", rare_us(8)) { body.push(e) }
+    for e in rare_dcm_element(0x0028, 0x0103, "US", rare_us(0)) { body.push(e) }
+    for e in rare_dcm_element(0x7FE0, 0x0010, "OB", pixels) { body.push(e) }
+    let file: Vec<u8> = Vec.filled(132 + body.len(), 0)
+    let f_dst = file.slice_mut(0, file.len())
+    rare_put_str(mut f_dst, 128, "DICM")
+    let i: u64 = 0
+    while i < body.len() {
+        f_dst[132 + i] = body[i]
+        i += 1
+    }
+    let img = decode_dcm(file)?
+    assert img.w == 2 && img.h == 1
+    assert img.pixels[0] == 10 && img.pixels[1] == 20 && img.pixels[2] == 30
+    assert img.pixels[4] == 40 && img.pixels[6] == 60
+}
+
+test "dcx round trips two pages" {
+    let a = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let b = blank_image(2, 1, Rgba { r: 40, g: 50, b: 60, a: 255 })
+    let pages: Vec<image.Image> = Vec.with_capacity(2)
+    pages.push(a)
+    pages.push(b)
+    let dcx = encode_dcx(pages)?
+    let back = decode_dcx_pages(dcx)?
+    assert back.len() == 2
+    assert back[0].w == 2 && back[1].w == 2
+    assert back[0].pixels[0] == 10 && back[0].pixels[1] == 20 && back[0].pixels[2] == 30
+    assert back[1].pixels[0] == 40 && back[1].pixels[1] == 50 && back[1].pixels[2] == 60
+}

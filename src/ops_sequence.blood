@@ -1,0 +1,118 @@
+namespace app
+
+//
+// `-evaluate-sequence OPERATOR` (ImageMagick `EvaluateImages` in
+// MagickCore/statistic.c).
+//
+// Images are combined pixel-by-pixel over the intersection of their bounds.
+// Channels are combined in 8-bit units and clamped on write, matching the
+// rest of this port. All four channels (R, G, B and A) are evaluated, as in
+// upstream `EvaluateImages`.
+//
+// Operator semantics mirror upstream `EvaluateImages` +
+// `ApplyEvaluateOperator`:
+// Add       sum of all images
+// Subtract  rolling `next - accumulator` (two images: second - first)
+// Multiply  product of all images, rescaled by 1/255 per step
+// Divide    rolling `next / accumulator` (a zero divisor is treated as 1)
+// Min       minimum across images
+// Max       maximum across images
+// Mean      arithmetic mean across images
+// Median    upper median across images (sorted index n/2)
+//
+
+@derive(Eq, Copy)
+enum SequenceOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Min,
+    Max,
+    Mean,
+    Median,
+}
+
+fn parse_evaluate_sequence_operator(name: str) -> SequenceOperator fails { Error } {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "add" { return SequenceOperator.Add }
+    if lower == "subtract" { return SequenceOperator.Subtract }
+    if lower == "multiply" { return SequenceOperator.Multiply }
+    if lower == "divide" { return SequenceOperator.Divide }
+    if lower == "min" { return SequenceOperator.Min }
+    if lower == "max" { return SequenceOperator.Max }
+    if lower == "mean" { return SequenceOperator.Mean }
+    if lower == "median" { return SequenceOperator.Median }
+    fail .BadOption
+}
+
+fn sequence_accumulate(op: SequenceOperator, acc: f64, value: f64) -> f64 {
+    match op {
+        .Add => acc + value,
+        .Subtract => value - acc,
+        .Multiply => (value * acc) / 255.0,
+        .Divide => if acc == 0.0 { value } else { value / acc },
+        .Min => std.f64.min(acc, value),
+        .Max => std.f64.max(acc, value),
+        .Mean => acc + value,
+        .Median => acc,
+    }
+}
+
+pub fn evaluate_sequence(images: [image.Image], operator: str) -> image.Image fails { Error } {
+    if images.len() == 0 { fail .NoInput }
+    let op = parse_evaluate_sequence_operator(operator)?
+    let w = images[0].w
+    let h = images[0].h
+    let i: u64 = 0
+    while i < images.len() {
+        validate_image(images[i])?
+        if images[i].w < w { w = images[i].w }
+        if images[i].h < h { h = images[i].h }
+        i += 1
+    }
+    if w == 0 || h == 0 { fail .Malformed }
+    let count = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let c: u32 = 0
+            while c < 4 {
+                if op == .Median {
+                    let values: Vec<f64> = Vec.filled(images.len(), 0.0)
+                    let j: u64 = 0
+                    while j < images.len() {
+                        let at = (y.to_u64() * images[j].w.to_u64() + x.to_u64()) * 4 + c.to_u64()
+                        values[j] = images[j].pixels[at].to_f64()
+                        j += 1
+                    }
+                    values.sort_by(|a: f64, b: f64| -> std.Ordering {
+                        if a < b { return std.Ordering.Less }
+                        if a > b { return std.Ordering.Greater }
+                        std.Ordering.Equal
+                    })
+                    dst[base + c.to_u64()] = clamp_channel(values[images.len() / 2])
+                } else {
+                    let acc: f64 = 0.0
+                    let j: u64 = 0
+                    while j < images.len() {
+                        let at = (y.to_u64() * images[j].w.to_u64() + x.to_u64()) * 4 + c.to_u64()
+                        let value = images[j].pixels[at].to_f64()
+                        acc = if j == 0 { value } else { sequence_accumulate(op, acc, value) }
+                        j += 1
+                    }
+                    let result = if op == .Mean { acc / images.len().to_f64() } else { acc }
+                    dst[base + c.to_u64()] = clamp_channel(result)
+                }
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

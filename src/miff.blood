@@ -1,0 +1,425 @@
+namespace app
+
+pub struct MiffHeader {
+    pub id: str
+    pub storage_class: str
+    pub columns: u32
+    pub rows: u32
+    pub depth: u32
+    pub colorspace: str
+    pub has_alpha: bool
+    pub compression: str
+    pub colors: u64
+    pub number_channels: u64
+    pub endian: str
+    pub scene: u64
+    pub data_offset: u64
+}
+
+priv fn miff_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+priv fn miff_colorspace_gray(colorspace: str) -> bool {
+    let lower = std.text.ascii_lower_str(colorspace.trim())
+    lower == "gray" || lower == "grey" || lower == "graycolorspace" || lower == "greycolorspace"
+}
+
+priv fn miff_image_gray(img: view image.Image) -> bool {
+    let total = img.w.to_u64() * img.h.to_u64()
+    let i: u64 = 0
+    while i < total {
+        let base = i * 4
+        if img.pixels[base] != img.pixels[base + 1] || img.pixels[base] != img.pixels[base + 2] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn parse_miff_header(bytes: [u8], start: u64) -> MiffHeader fails { Error } {
+    if start >= bytes.len() { fail .UnsupportedFormat }
+    let header_id = ""
+    let storage_class = ""
+    let columns: u32 = 0
+    let rows: u32 = 0
+    let depth: u32 = 8
+    let colorspace = ""
+    let has_alpha = false
+    let compression = "none"
+    let colors: u64 = 0
+    let number_channels: u64 = 0
+    let endian = "msb"
+    let scene: u64 = 0
+    let data_offset: u64 = 0
+    let found_end = false
+    let at = start
+    while at < bytes.len() && !found_end {
+        let b = bytes[at]
+        if b == 12 {
+            let scan = at + 1
+            while scan < bytes.len() && miff_is_space(bytes[scan]) { scan += 1 }
+            if scan >= bytes.len() || bytes[scan] != ':' { fail .Malformed }
+            data_offset = scan + 1
+            if data_offset < bytes.len() && bytes[data_offset] == 26 { data_offset += 1 }
+            found_end = true
+            break
+        }
+        if miff_is_space(b) {
+            at += 1
+            continue
+        }
+        if b == '{' {
+            at += 1
+            while at < bytes.len() && bytes[at] != '}' {
+                if bytes[at] == '\\' && at + 1 < bytes.len() { at += 2 } else { at += 1 }
+            }
+            if at >= bytes.len() { fail .Malformed }
+            at += 1
+            continue
+        }
+        let key_start = at
+        while at < bytes.len() && bytes[at] != '=' && !miff_is_space(bytes[at]) && bytes[at] != 12 {
+            at += 1
+        }
+        if at >= bytes.len() || bytes[at] != '=' { fail .Malformed }
+        let key = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[key_start..at]))
+        at += 1
+        let value = ""
+        if at < bytes.len() && bytes[at] == '{' {
+            at += 1
+            let buf: Vec<u8> = Vec.new<u8>()
+            while at < bytes.len() && bytes[at] != '}' {
+                if bytes[at] == '\\' && at + 1 < bytes.len() {
+                    buf.push(bytes[at + 1])
+                    at += 2
+                } else {
+                    buf.push(bytes[at])
+                    at += 1
+                }
+            }
+            if at >= bytes.len() { fail .Malformed }
+            at += 1
+            value = std.text.from_utf8_lossy(buf.view_of())
+        } else {
+            let value_start = at
+            while at < bytes.len() && !miff_is_space(bytes[at]) && bytes[at] != 12 && bytes[at] != '}' {
+                at += 1
+            }
+            value = std.text.from_utf8_lossy(bytes[value_start..at])
+        }
+        if key == "id" {
+            header_id = value.clone()
+        } else if key == "class" {
+            let lower = std.text.ascii_lower_str(value.trim())
+            if lower == "directclass" {
+                storage_class = "DirectClass"
+            } else if lower == "pseudoclass" {
+                storage_class = "PseudoClass"
+            } else {
+                fail .Malformed
+            }
+        } else if key == "columns" {
+            let n = std.num.parse_u64(value.trim()) ?? fail .Malformed
+            if n == 0 || n > 0xFFFF_FFFF { fail .Malformed }
+            columns = n.to_u32()
+        } else if key == "rows" {
+            let n = std.num.parse_u64(value.trim()) ?? fail .Malformed
+            if n == 0 || n > 0xFFFF_FFFF { fail .Malformed }
+            rows = n.to_u32()
+        } else if key == "depth" {
+            let n = std.num.parse_u64(value.trim()) ?? fail .Malformed
+            if n == 0 || n > 64 { fail .Malformed }
+            depth = n.to_u32()
+        } else if key == "colorspace" {
+            colorspace = value.trim().clone()
+        } else if key == "matte" {
+            let lower = std.text.ascii_lower_str(value.trim())
+            has_alpha = lower == "true" || lower == "1" || lower == "yes"
+        } else if key == "alpha-trait" {
+            let lower = std.text.ascii_lower_str(value.trim())
+            has_alpha = !(lower == "undefined" || lower == "none")
+        } else if key == "compression" {
+            let lower = std.text.ascii_lower_str(value.trim())
+            if lower == "none" || lower == "undefined" || lower == "nocompression" || lower == "" {
+                compression = "none"
+            } else if lower == "rle" || lower == "rlecompression" {
+                compression = "rle"
+            } else {
+                compression = lower
+            }
+        } else if key == "colors" {
+            colors = std.num.parse_u64(value.trim()) ?? fail .Malformed
+        } else if key == "number-channels" {
+            number_channels = std.num.parse_u64(value.trim()) ?? fail .Malformed
+        } else if key == "endian" {
+            let lower = std.text.ascii_lower_str(value.trim())
+            endian = if lower == "lsb" || lower == "little" { "lsb" } else { "msb" }
+        } else if key == "scene" {
+            scene = std.num.parse_u64(value.trim()) ?? fail .Malformed
+        }
+    }
+    if !found_end { fail .Malformed }
+    if std.text.ascii_lower_str(header_id) != "imagemagick" { fail .UnsupportedFormat }
+    if storage_class == "" || columns == 0 || rows == 0 { fail .Malformed }
+    let colorspace_out = if colorspace == "" { "sRGB" } else { colorspace }
+    MiffHeader {
+        id: header_id,
+        storage_class: storage_class,
+        columns: columns,
+        rows: rows,
+        depth: depth,
+        colorspace: colorspace_out,
+        has_alpha: has_alpha,
+        compression: compression,
+        colors: colors,
+        number_channels: number_channels,
+        endian: endian,
+        scene: scene,
+        data_offset: data_offset,
+    }
+}
+
+priv fn miff_pixel_byte(bytes: [u8], at: u64, sample_bytes: u64, little: bool) -> u8 {
+    if sample_bytes == 1 {
+        bytes[at]
+    } else if sample_bytes == 2 {
+        if little { bytes[at + 1] } else { bytes[at] }
+    } else {
+        if little { bytes[at + 3] } else { bytes[at] }
+    }
+}
+
+priv fn miff_index_value(bytes: [u8], at: u64, sample_bytes: u64, little: bool) -> u64 {
+    if sample_bytes == 1 {
+        bytes[at].to_u64()
+    } else if sample_bytes == 2 {
+        if little {
+            bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+        } else {
+            (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+        }
+    } else if little {
+        bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+    } else {
+        (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+    }
+}
+
+priv fn miff_decode_pixel(bytes: [u8], at: u64, sample_bytes: u64, gray: bool, pseudo: bool, alpha: bool, little: bool, colormap: [Rgba]) -> Rgba fails { Error } {
+    if pseudo {
+        let index = miff_index_value(bytes, at, sample_bytes, little)
+        if index >= colormap.len() { fail .Malformed }
+        let color = colormap[index]
+        let a: u8 = if alpha { miff_pixel_byte(bytes, at + sample_bytes, sample_bytes, little) } else { 255 }
+        Rgba { r: color.r, g: color.g, b: color.b, a: a }
+    } else if gray {
+        let v = miff_pixel_byte(bytes, at, sample_bytes, little)
+        let a: u8 = if alpha { miff_pixel_byte(bytes, at + sample_bytes, sample_bytes, little) } else { 255 }
+        Rgba { r: v, g: v, b: v, a: a }
+    } else {
+        let a: u8 = if alpha { miff_pixel_byte(bytes, at + sample_bytes * 3, sample_bytes, little) } else { 255 }
+        Rgba {
+            r: miff_pixel_byte(bytes, at, sample_bytes, little),
+            g: miff_pixel_byte(bytes, at + sample_bytes, sample_bytes, little),
+            b: miff_pixel_byte(bytes, at + sample_bytes * 2, sample_bytes, little),
+            a: a,
+        }
+    }
+}
+
+priv fn miff_decode_frame(bytes: [u8], header: MiffHeader) -> (image.Image, u64) fails { Error } {
+    if header.depth != 8 && header.depth != 16 && header.depth != 32 { fail .UnsupportedFormat }
+    let sample_bytes = (header.depth / 8).to_u64()
+    let gray = miff_colorspace_gray(header.colorspace)
+    let pseudo = header.storage_class == "PseudoClass"
+    let alpha = header.has_alpha
+    let little = header.endian == "lsb"
+    let total = header.columns.to_u64() * header.rows.to_u64()
+    if total == 0 { fail .Malformed }
+    if total > image.DEFAULT_MAX_PIXELS { fail .PixelLimit }
+    let colormap: Vec<Rgba> = Vec.new<Rgba>()
+    let data_at = header.data_offset
+    let pixel_start: u64 = if pseudo {
+        let count = if header.colors == 0 { 256 } else { header.colors }
+        if count == 0 || count > 65536 { fail .Malformed }
+        let map_len = count * 3 * sample_bytes
+        if data_at > bytes.len() || map_len > bytes.len() - data_at { fail .Malformed }
+        let k: u64 = 0
+        while k < count {
+            let base = data_at + k * 3 * sample_bytes
+            colormap.push(Rgba {
+                r: bytes[base],
+                g: bytes[base + sample_bytes],
+                b: bytes[base + sample_bytes * 2],
+                a: 255,
+            })
+            k += 1
+        }
+        data_at + map_len
+    } else {
+        data_at
+    }
+    let samples: u64 = if pseudo {
+        if alpha { 2 } else { 1 }
+    } else if gray {
+        if alpha { 2 } else { 1 }
+    } else {
+        if alpha { 4 } else { 3 }
+    }
+    let pixel_bytes = samples * sample_bytes
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    if header.compression == "none" {
+        let required = total * pixel_bytes
+        if pixel_start > bytes.len() || required > bytes.len() - pixel_start { fail .Malformed }
+        let p: u64 = 0
+        while p < total {
+            let color = miff_decode_pixel(bytes, pixel_start + p * pixel_bytes, sample_bytes, gray, pseudo, alpha, little, colormap.view_of())?
+            let base = p * 4
+            dst[base] = color.r
+            dst[base + 1] = color.g
+            dst[base + 2] = color.b
+            dst[base + 3] = color.a
+            p += 1
+        }
+        return (image.Image { w: header.columns, h: header.rows, pixels: move pixels }, pixel_start + required)
+    }
+    if header.compression == "rle" {
+        let pos = pixel_start
+        let y: u64 = 0
+        while y < header.rows.to_u64() {
+            let x: u64 = 0
+            while x < header.columns.to_u64() {
+                if pos + pixel_bytes + 1 > bytes.len() { fail .Malformed }
+                let color = miff_decode_pixel(bytes, pos, sample_bytes, gray, pseudo, alpha, little, colormap.view_of())?
+                let extra = bytes[pos + pixel_bytes].to_u64()
+                pos += pixel_bytes + 1
+                let run = extra + 1
+                if x + run > header.columns.to_u64() { fail .Malformed }
+                let k: u64 = 0
+                while k < run {
+                    let base = (y * header.columns.to_u64() + x + k) * 4
+                    dst[base] = color.r
+                    dst[base + 1] = color.g
+                    dst[base + 2] = color.b
+                    dst[base + 3] = color.a
+                    k += 1
+                }
+                x += run
+            }
+            y += 1
+        }
+        return (image.Image { w: header.columns, h: header.rows, pixels: move pixels }, pos)
+    }
+    fail .UnsupportedFormat
+}
+
+pub fn decode_miff_frames(bytes: [u8]) -> Vec<image.Image> fails { Error } {
+    let frames: Vec<image.Image> = Vec.new<image.Image>()
+    let at: u64 = 0
+    while at < bytes.len() {
+        while at < bytes.len() && miff_is_space(bytes[at]) { at += 1 }
+        if at >= bytes.len() { break }
+        if bytes[at] != 'i' && bytes[at] != 'I' { break }
+        let header = parse_miff_header(bytes, at)?
+        let (frame, next) = miff_decode_frame(bytes, header)?
+        frames.push(move frame)
+        at = next
+    }
+    if frames.len() == 0 { fail .UnsupportedFormat }
+    frames
+}
+
+pub fn decode_miff(bytes: [u8]) -> image.Image fails { Error } {
+    let frames = decode_miff_frames(bytes)?
+    frames.get(0) ?? fail .Malformed
+}
+
+priv fn miff_push_sample(mut out: std.bytes.Bytes, value: u8, depth: u32) {
+    if depth == 8 {
+        out.push_byte(value)
+    } else {
+        let wide = value.to_u32() * 257
+        out.push_u16_be(wide.to_u16())
+    }
+}
+
+priv fn miff_write_frame(mut out: std.bytes.Bytes, img: view image.Image, depth: u32, scene: u64) fails { Error } {
+    validate_image(img)?
+    let alpha = image_has_alpha(img)
+    let gray = miff_image_gray(img)
+    let samples: u64 = if gray {
+        if alpha { 2 } else { 1 }
+    } else {
+        if alpha { 4 } else { 3 }
+    }
+    out.push_str("id=ImageMagick version=1.0\n")
+    out.push_str("class=DirectClass colors=0 alpha-trait=")
+    out.push_str(if alpha { "Blend" } else { "Undefined" })
+    out.push_str("\nnumber-channels=")
+    out.push_u64(samples)
+    out.push_str(" number-meta-channels=0 channel-mask=0x0000000007ffffff\n")
+    if alpha { out.push_str("matte=True\n") }
+    out.push_str("columns=")
+    out.push_u64(img.w.to_u64())
+    out.push_str(" rows=")
+    out.push_u64(img.h.to_u64())
+    out.push_str(" depth=")
+    out.push_u64(depth.to_u64())
+    out.push_str("\ncolorspace=")
+    out.push_str(if gray { "Gray" } else { "sRGB" })
+    out.push_str("\n")
+    if scene > 0 {
+        out.push_str("scene=")
+        out.push_u64(scene)
+        out.push_str("\n")
+    }
+    out.push_str("compression=None quality=0\n")
+    out.push_byte(12)
+    out.push_byte(10)
+    out.push_byte(':')
+    out.push_byte(26)
+    let total = img.w.to_u64() * img.h.to_u64()
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let r = img.pixels[base]
+        let g = img.pixels[base + 1]
+        let b = img.pixels[base + 2]
+        let a = img.pixels[base + 3]
+        if gray {
+            miff_push_sample(mut out, r, depth)
+            if alpha { miff_push_sample(mut out, a, depth) }
+        } else {
+            miff_push_sample(mut out, r, depth)
+            miff_push_sample(mut out, g, depth)
+            miff_push_sample(mut out, b, depth)
+            if alpha { miff_push_sample(mut out, a, depth) }
+        }
+        p += 1
+    }
+}
+
+pub fn encode_miff_depth(img: view image.Image, depth: u32) -> Vec<u8> fails { Error } {
+    if depth != 8 && depth != 16 { fail .UnsupportedFormat }
+    let out = std.bytes.Bytes.with_capacity(256 + img.w.to_u64() * img.h.to_u64() * 4)
+    miff_write_frame(mut out, img, depth, 0)?
+    out.into_vec()
+}
+
+pub fn encode_miff(img: view image.Image) -> Vec<u8> fails { Error } {
+    encode_miff_depth(img, 8)?
+}
+
+priv fn encode_miff_frames(frames: [image.Image]) -> Vec<u8> fails { Error } {
+    if frames.len() == 0 { fail .Malformed }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let i: u64 = 0
+    while i < frames.len() {
+        miff_write_frame(mut out, frames[i], 8, i)?
+        i += 1
+    }
+    out.into_vec()
+}

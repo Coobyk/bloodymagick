@@ -1,0 +1,204 @@
+namespace app
+
+fn png16_test_png(w: u32, h: u32, depth: u8, color: u8, interlace: u8, raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 128)
+    for b in [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] { out.push_byte(b) }
+    let hdr = std.bytes.Bytes.with_capacity(13)
+    hdr.push_u32_be(w)
+    hdr.push_u32_be(h)
+    hdr.push_byte(depth)
+    hdr.push_byte(color)
+    hdr.push_byte(0)
+    hdr.push_byte(0)
+    hdr.push_byte(interlace)
+    let hdr_vec = hdr.into_vec()
+    png_push_chunk(mut out, [73, 72, 68, 82], hdr_vec)
+    let idat = png_zlib_stored(raw)
+    png_push_chunk(mut out, [73, 68, 65, 84], idat)
+    png_push_chunk(mut out, [73, 69, 78, 68], [])
+    out.into_vec()
+}
+
+fn png16_test_filtered(rows: [u8], row_len: u64, height: u64, bpp: u64, kinds: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(rows.len() + height)
+    let y: u64 = 0
+    while y < height {
+        let k = kinds[y].to_u32()
+        out.push_byte(kinds[y])
+        let ro = y * row_len
+        let i: u64 = 0
+        while i < row_len {
+            let left = if i >= bpp { rows[ro + i - bpp] } else { 0 }
+            let up = if y > 0 { rows[ro - row_len + i] } else { 0 }
+            let upleft = if y > 0 && i >= bpp { rows[ro - row_len + i - bpp] } else { 0 }
+            out.push_byte(png_filtered(k, rows[ro + i], left, up, upleft))
+            i += 1
+        }
+        y += 1
+    }
+    out.into_vec()
+}
+
+test "png16 decode round trips encoded rgba" {
+    let samples: Vec<u16> = Vec.filled(4, 0)
+    let dst = samples.slice_mut(0, 4)
+    dst[0] = 0x1234
+    dst[1] = 0x5678
+    dst[2] = 0x9ABC
+    dst[3] = 0xDEF0
+    let img = Image16 { w: 1, h: 1, samples: samples }
+    let png = encode_png16(img)?
+    assert png_is_16bit(png)
+    let back = decode_png16(png)?
+    assert back.w == 1 && back.h == 1
+    assert back.samples.len() == 4
+    assert back.samples[0] == 0x1234
+    assert back.samples[1] == 0x5678
+    assert back.samples[2] == 0x9ABC
+    assert back.samples[3] == 0xDEF0
+}
+
+test "png16 decode round trips encoded opaque rgb" {
+    let samples: Vec<u16> = Vec.filled(16, 0)
+    let dst = samples.slice_mut(0, 16)
+    let i: u64 = 0
+    while i < 16 {
+        dst[i] = (i.to_u16() * 4099 + 7)
+        i += 1
+    }
+    let img = Image16 { w: 2, h: 2, samples: samples }
+    let png = encode_png16(img)?
+    assert png_is_16bit(png)
+    let back = decode_png16(png)?
+    assert back.w == 2 && back.h == 2
+    assert back.samples.len() == 16
+    let k: u64 = 0
+    while k < 16 {
+        assert back.samples[k] == img.samples[k]
+        k += 1
+    }
+}
+
+test "png16 decode accepts 8 bit pngs as non png16" {
+    let img = blank_image(2, 1, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    let png = encode_png_stored(img)?
+    assert !png_is_16bit(png)
+    let png16 = encode_png16(Image16.from_rgba8(img))?
+    assert png_is_16bit(png16)
+}
+
+test "png16 decode gray color type 0" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(0)
+    out.push_byte(0x12)
+    out.push_byte(0x34)
+    out.push_byte(0xAB)
+    out.push_byte(0xCD)
+    let png = png16_test_png(2, 1, 16, 0, 0, out.into_vec())
+    assert png_is_16bit(png)
+    let img = decode_png16(png)?
+    assert img.w == 2 && img.h == 1
+    assert img.samples.len() == 8
+    assert img.samples[0] == 0x1234
+    assert img.samples[1] == 0x1234
+    assert img.samples[2] == 0x1234
+    assert img.samples[3] == 65535
+    assert img.samples[4] == 0xABCD
+    assert img.samples[7] == 65535
+}
+
+test "png16 decode gray alpha color type 4" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(0)
+    out.push_byte(0x11)
+    out.push_byte(0x22)
+    out.push_byte(0x33)
+    out.push_byte(0x44)
+    let png = png16_test_png(1, 1, 16, 4, 0, out.into_vec())
+    assert png_is_16bit(png)
+    let img = decode_png16(png)?
+    assert img.w == 1 && img.h == 1
+    assert img.samples[0] == 0x1122
+    assert img.samples[1] == 0x1122
+    assert img.samples[2] == 0x1122
+    assert img.samples[3] == 0x3344
+}
+
+fn png16_test_gray_rows(w: u64, h: u64) -> Vec<u8> {
+    let row_len = w * 2
+    let rows: Vec<u8> = Vec.filled(row_len * h, 0)
+    let dst = rows.slice_mut(0, rows.len())
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let v = ((y * w + x) * 4001 + 37).to_u16()
+            dst[y * row_len + x * 2] = (v >> 8).to_u8()
+            dst[y * row_len + x * 2 + 1] = (v & 255).to_u8()
+            x += 1
+        }
+        y += 1
+    }
+    rows
+}
+
+fn png16_test_filter_case(kinds: [u8]) -> bool fails { Error } {
+    let w: u64 = 4
+    let h: u64 = 4
+    let row_len = w * 2
+    let rows = png16_test_gray_rows(w, h)
+    let filtered = png16_test_filtered(rows.clone(), row_len, h, 2, kinds)
+    let png = png16_test_png(w.to_u32(), h.to_u32(), 16, 0, 0, filtered)
+    let img = decode_png16(png)?
+    if img.w != 4 || img.h != 4 { return false }
+    let i: u64 = 0
+    while i < w * h {
+        let v = rows[i * 2].to_u16() * 256 + rows[i * 2 + 1].to_u16()
+        if img.samples[i * 4] != v { return false }
+        if img.samples[i * 4 + 1] != v { return false }
+        if img.samples[i * 4 + 2] != v { return false }
+        if img.samples[i * 4 + 3] != 65535 { return false }
+        i += 1
+    }
+    true
+}
+
+test "png16 decode unfilters every filter kind" {
+    let k: u8 = 0
+    while k < 5 {
+        let kinds = [k, k, k, k]
+        assert png16_test_filter_case(kinds)?
+        k += 1
+    }
+    assert png16_test_filter_case([0u8, 1, 2, 3])?
+    assert png16_test_filter_case([1u8, 4, 3, 2])?
+    assert png16_test_filter_case([4u8, 1, 4, 2])?
+}
+
+test "png16 decode rejects adam7 interlace" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(0)
+    out.push_byte(0x11)
+    out.push_byte(0x22)
+    let png = png16_test_png(1, 1, 16, 0, 1, out.into_vec())
+    let r: Result<Image16, Error> = try { .Ok(decode_png16(png)?) } catch { err => .Err(err) }
+    assert r is .Err(.UnsupportedFormat)
+}
+
+test "png16 decode rejects malformed and unsupported input" {
+    let r1: Result<Image16, Error> = try { .Ok(decode_png16(std.bytes.of_str("not a png"))?) } catch { err => .Err(err) }
+    assert r1 is .Err(.Malformed)
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(0)
+    out.push_byte(0x11)
+    out.push_byte(0x22)
+    let depth8 = png16_test_png(1, 1, 8, 0, 0, out.clone().into_vec())
+    let r2: Result<Image16, Error> = try { .Ok(decode_png16(depth8)?) } catch { err => .Err(err) }
+    assert r2 is .Err(.UnsupportedFormat)
+    let palette = png16_test_png(1, 1, 16, 3, 0, out.clone().into_vec())
+    let r3: Result<Image16, Error> = try { .Ok(decode_png16(palette)?) } catch { err => .Err(err) }
+    assert r3 is .Err(.UnsupportedFormat)
+    let truncated = png16_test_png(4, 4, 16, 0, 0, out.into_vec())
+    let r4: Result<Image16, Error> = try { .Ok(decode_png16(truncated)?) } catch { err => .Err(err) }
+    assert r4.is_err()
+}

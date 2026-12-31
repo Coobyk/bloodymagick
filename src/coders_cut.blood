@@ -1,0 +1,277 @@
+namespace app
+
+// Dr. Halo CUT pictures, matching ImageMagick's coders/cut.c: a six-byte
+// little-endian header (width, height, reserved) followed by one
+// run-length-encoded scanline per row.  The decoded byte count of the first
+// row picks the depth (8, 4 or 1 bits per pixel).  Colours come from a
+// companion .PAL file with a 40-byte "AH" header and 16-bit RGB triplets;
+// without one the image decodes to a grey ramp.
+
+const CUT_HEADER_SIZE: u64 = 6
+const CUT_PAL_HEADER_SIZE: u64 = 40
+
+fn cut_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+fn cut_scale_channel(value: u32, maximum: u32) -> u8 {
+    let max = maximum
+    if max == 0 { max = 65535 }
+    let scaled = (value.to_u64() * 255 + max.to_u64() / 2) / max.to_u64()
+    if scaled > 255 { 255 } else { scaled.to_u8() }
+}
+
+// Decode one RLE scanline into `row`, returning (bytes written, next offset).
+// A run byte with the high bit set repeats the following byte; otherwise it
+// introduces that many literal bytes.  A zero run byte ends the scanline.
+fn cut_decode_row(bytes: [u8], at_in: u64, mut row: [u8]) -> (u64, u64) {
+    let at = at_in
+    let capacity = row.len()
+    let written: u64 = 0
+    if at + 2 > bytes.len() { return (0, at) }
+    at += 2
+    let done = false
+    while at < bytes.len() && !done {
+        let run = bytes[at]
+        at += 1
+        let count = (run & 0x7f).to_u64()
+        if count == 0 {
+            done = true
+        } else {
+            let mut_n = count
+            if written + mut_n > capacity { mut_n = capacity - written }
+            if run > 0x80 {
+                if at >= bytes.len() {
+                    at = bytes.len()
+                    done = true
+                } else {
+                    let value = bytes[at]
+                    at += 1
+                    let i: u64 = 0
+                    while i < mut_n {
+                        row[written + i] = value
+                        i += 1
+                    }
+                    written += mut_n
+                }
+            } else {
+                let i: u64 = 0
+                while i < mut_n {
+                    if at + i < bytes.len() { row[written + i] = bytes[at + i] }
+                    i += 1
+                }
+                written += mut_n
+                at += count
+                if at > bytes.len() { at = bytes.len() }
+            }
+        }
+    }
+    (written, at)
+}
+
+pub fn decode_cut(bytes: [u8]) -> image.Image fails { Error } {
+    let empty: Vec<u8> = Vec.with_capacity(0)
+    decode_cut_with_palette(bytes, empty)?
+}
+
+pub fn decode_cut_with_palette(bytes: [u8], palette: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < CUT_HEADER_SIZE { fail .Malformed }
+    let width = cut_u16_le(bytes, 0).to_u64()
+    let height = cut_u16_le(bytes, 2).to_u64()
+    let reserved = cut_u16_le(bytes, 4).to_u64()
+    if width == 0 || height == 0 || reserved != 0 { fail .Malformed }
+
+    // The first scanline's decoded length determines the bit depth.
+    let pos: u64 = CUT_HEADER_SIZE
+    if pos + 3 > bytes.len() { fail .Malformed }
+    let mut_encoded = cut_u16_le(bytes, pos).to_u64()
+    pos += 2
+    let mut_run = bytes[pos]
+    pos += 1
+    let mut_masked = (mut_run & 0x7f).to_u64()
+    let ldblk: u64 = 0
+    let steps: u64 = 0
+    while mut_masked != 0 {
+        if steps > 65536 { fail .Malformed }
+        steps += 1
+        let skip: u64 = 0
+        if mut_run < 0x80 { skip = mut_masked } else { skip = 1 }
+        if mut_encoded < skip + 1 { fail .Malformed }
+        mut_encoded -= skip + 1
+        pos += skip
+        if pos > bytes.len() { fail .Malformed }
+        ldblk += mut_masked
+        if pos >= bytes.len() { fail .Malformed }
+        mut_run = bytes[pos]
+        pos += 1
+        mut_masked = (mut_run & 0x7f).to_u64()
+    }
+    if mut_encoded != 1 { fail .Malformed }
+    let bpp: u64 = 0
+    if ldblk == width { bpp = 8 }
+    else if ldblk * 2 == width { bpp = 4 }
+    else if ldblk * 8 == width { bpp = 1 }
+    else { fail .Malformed }
+
+    // Companion .PAL palette, if it starts with the "AH" signature.
+    let pal_ok = false
+    let pal_colors: u64 = 0
+    let pal_rgb: Vec<u8> = Vec.with_capacity(0)
+    if palette.len() >= CUT_PAL_HEADER_SIZE && palette[0] == 'A' && palette[1] == 'H' {
+        let max_index = cut_u16_le(palette, 12).to_u64()
+        if max_index >= 1 {
+            let mut_colors = max_index + 1
+            if mut_colors > 256 { mut_colors = 256 }
+            let max_red = cut_u16_le(palette, 14).to_u32()
+            let max_green = cut_u16_le(palette, 16).to_u32()
+            let max_blue = cut_u16_le(palette, 18).to_u32()
+            let rgb: Vec<u8> = Vec.filled(mut_colors * 3, 0)
+            let rgb_dst = rgb.slice_mut(0, rgb.len())
+            let at: u64 = CUT_PAL_HEADER_SIZE
+            let i: u64 = 0
+            let ok = true
+            while i < mut_colors && ok {
+                // Skip to the next 512-byte block when a triple straddles it.
+                let rem = at % 512
+                if rem > 512 - 6 { at += 512 - rem }
+                if at + 6 > palette.len() {
+                    ok = false
+                } else {
+                    rgb_dst[i * 3] = cut_scale_channel(cut_u16_le(palette, at).to_u32(), max_red)
+                    rgb_dst[i * 3 + 1] = cut_scale_channel(cut_u16_le(palette, at + 2).to_u32(), max_green)
+                    rgb_dst[i * 3 + 2] = cut_scale_channel(cut_u16_le(palette, at + 4).to_u32(), max_blue)
+                    at += 6
+                    i += 1
+                }
+            }
+            if ok {
+                pal_ok = true
+                pal_colors = mut_colors
+                pal_rgb = rgb
+            }
+        }
+    }
+
+    let out: Vec<u8> = Vec.filled(width * height * 4, 0)
+    let dst = out.slice_mut(0, out.len())
+    let row: Vec<u8> = Vec.filled(ldblk, 0)
+    let row_dst = row.slice_mut(0, ldblk)
+    let at = CUT_HEADER_SIZE
+    let max_index: u64 = 0
+    let y: u64 = 0
+    while y < height {
+        let z: u64 = 0
+        while z < ldblk {
+            row_dst[z] = 0
+            z += 1
+        }
+        let (_, next) = cut_decode_row(bytes, at, mut row_dst)
+        at = next
+        let x: u64 = 0
+        while x < width {
+            let index: u64 = 0
+            if bpp == 8 {
+                index = row_dst[x].to_u64()
+            } else if bpp == 4 {
+                let byte = row_dst[x / 2]
+                if x % 2 == 0 { index = (byte >> 4).to_u64() } else { index = (byte & 0x0f).to_u64() }
+            } else {
+                let byte = row_dst[x / 8]
+                let shift = (7 - (x % 8)).to_u32()
+                index = ((byte.to_u32() >> shift) & 1).to_u64()
+            }
+            let base = (y * width + x) * 4
+            if pal_ok {
+                let pick = if index < pal_colors { index } else { pal_colors - 1 }
+                dst[base] = pal_rgb[pick * 3]
+                dst[base + 1] = pal_rgb[pick * 3 + 1]
+                dst[base + 2] = pal_rgb[pick * 3 + 2]
+            } else {
+                let v: u8 = if index > 255 { 255 } else { index.to_u8() }
+                dst[base] = v
+                dst[base + 1] = v
+                dst[base + 2] = v
+            }
+            dst[base + 3] = 255
+            if index > max_index { max_index = index }
+            x += 1
+        }
+        y += 1
+    }
+
+    // Without a palette ImageMagick promotes a two-level grey ramp to black
+    // and white ("detect monochrome image").
+    if !pal_ok && max_index < 2 {
+        let i: u64 = 0
+        while i < width * height {
+            let base = i * 4
+            if dst[base] == 1 {
+                dst[base] = 255
+                dst[base + 1] = 255
+                dst[base + 2] = 255
+            }
+            i += 1
+        }
+    }
+
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move out }
+}
+
+fn cut_encode_row(bytes: [u8], mut out: std.bytes.Bytes) {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let run: u64 = 1
+        while i + run < n && bytes[i + run] == bytes[i] && run < 127 { run += 1 }
+        if run >= 2 {
+            out.push_byte((0x80 | run).to_u8())
+            out.push_byte(bytes[i])
+            i += run
+        } else {
+            let start = i
+            let len: u64 = 0
+            while i < n && len < 127 {
+                if i + 1 < n && bytes[i] == bytes[i + 1] { break }
+                i += 1
+                len += 1
+            }
+            out.push_byte(len.to_u8())
+            let j = start
+            while j < i {
+                out.push_byte(bytes[j])
+                j += 1
+            }
+        }
+    }
+    out.push_byte(0)
+}
+
+pub fn encode_cut(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    if img.w > 65535 || img.h > 65535 { fail .Unsupported }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let out = std.bytes.Bytes.with_capacity(w * h + 16)
+    out.push_u16_le(w.to_u16())
+    out.push_u16_le(h.to_u16())
+    out.push_u16_le(0)
+    let row: Vec<u8> = Vec.filled(w, 0)
+    let row_dst = row.slice_mut(0, w)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let base = (y * w + x) * 4
+            let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+            row_dst[x] = clamp_channel(luma(c, true))
+            x += 1
+        }
+        let encoded = std.bytes.Bytes.with_capacity(w + 8)
+        cut_encode_row(row_dst, mut encoded)
+        let row_vec = encoded.into_vec()
+        out.push_u16_le(row_vec.len().to_u16())
+        out.push_bytes(row_vec)
+        y += 1
+    }
+    out.into_vec()
+}

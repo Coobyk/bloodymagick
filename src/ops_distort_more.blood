@@ -1,0 +1,235 @@
+namespace app
+
+//
+// Extra `-distort` operators: Polar/DePolar, Barrel, Arc and Resize, following
+// MagickCore/distort.c.
+//
+// Sampling follows ops_distort.blood: every output pixel centre is inverse
+// mapped into the source and sampled with bilinear filtering, and samples that
+// fall outside the source by more than half a pixel (`< -0.5` or
+// `> size - 0.5`) take the virtual-pixel colour `bg`. Samples inside the
+// half-pixel fringe blend with `bg`.
+//
+// Coordinates follow ops_distort.blood too: a pixel centre sits at integer
+// coordinates and the image centre is ((w - 1) / 2, (h - 1) / 2). ImageMagick
+// works in pixel-edge coordinates, where a centre sits at `index + 0.5`, so
+// each map below converts an output pixel centre into an output edge
+// coordinate, applies the upstream inverse map, then converts the source edge
+// coordinate back into a source pixel centre (subtracting 0.5).
+//
+// Output viewport: Polar, DePolar and Barrel keep the input dimensions, like
+// the other operators in ops_distort.blood. Arc keeps ImageMagick's best-fit
+// viewport (it always computes one) so the whole arc is visible, and Resize
+// produces the requested output size.
+//
+
+fn distort_more_dim(value: f64) -> u32 {
+    if !(value > 0.0) { return 1 }
+    if !std.f64.is_finite(value) { return 1 }
+    if value >= 65535.0 { return 65535 }
+    (value + 0.5).to_u32()
+}
+
+fn distort_more_bad(img: view image.Image) -> bool {
+    if img.w == 0 || img.h == 0 { return true }
+    img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4
+}
+
+// ImageMagick's radial polynomial (BarrelDistortion):
+//   Rs = (A*Rd^3 + B*Rd^2 + C*Rd + D) * Rd
+// with Rd the radius normalised so the inscribed circle is 1.0 and B = C = 0,
+// D = 1 - A. `factor` is A: positive magnifies the centre (barrel), negative
+// pinches it (pincushion). A zero factor is the identity.
+pub fn apply_distort_barrel(img: view image.Image, factor: f64, bg: Rgba) -> image.Image {
+    if distort_more_bad(img) { return distort_fill_bg(img, bg) }
+    let a = if std.f64.is_finite(factor) { factor } else { 0.0 }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let cx = (img.w.to_f64() - 1.0) / 2.0
+    let cy = (img.h.to_f64() - 1.0) / 2.0
+    let rscale = 2.0 / std.f64.min(img.w.to_f64(), img.h.to_f64())
+    let cubic = a * rscale * rscale * rscale
+    let d = 1.0 - a
+    let y: u32 = 0
+    while y < img.h {
+        let dy = y.to_f64() - cy
+        let x: u32 = 0
+        while x < img.w {
+            let dx = x.to_f64() - cx
+            let r = std.f64.hypot(dx, dy)
+            let scale = cubic * r * r * r + d
+            set_px(mut dst, x, y, img.w, distort_sample(img, cx + dx * scale, cy + dy * scale, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+// ImageMagick default arguments: Rmin = 0, Rmax = the distance from the centre
+// to the nearest edge, centre at the image centre and angles from -180 to
+// +180 degrees.
+//
+// `invert == false` is `-distort Polar`: the output is cartesian and the source
+// is read as an angle (x) / radius (y) image.
+// `invert == true` is `-distort DePolar`: the output is the angle (x) / radius
+// (y) view and the source is cartesian.
+pub fn apply_distort_polar(img: view image.Image, bg: Rgba, invert: bool) -> image.Image {
+    if distort_more_bad(img) { return distort_fill_bg(img, bg) }
+    let w = img.w.to_f64()
+    let h = img.h.to_f64()
+    let cx = (w - 1.0) / 2.0
+    let cy = (h - 1.0) / 2.0
+    let rmax = std.f64.min(w, h) / 2.0
+    let tau = 2.0 * std.f64.PI
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    if !invert {
+        let angle_scale = w / tau
+        let radius_scale = h / rmax
+        let y: u32 = 0
+        while y < img.h {
+            let dy = y.to_f64() - cy
+            let x: u32 = 0
+            while x < img.w {
+                let dx = x.to_f64() - cx
+                let angle = std.f64.atan2(dx, dy)
+                let cycles = angle - tau * std.f64.round(angle / tau)
+                let radius = std.f64.hypot(dx, dy)
+                let sx = cycles * angle_scale + cx
+                let sy = radius * radius_scale - 0.5
+                set_px(mut dst, x, y, img.w, distort_sample(img, sx, sy, bg))
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        let angle_step = tau / w
+        let radius_step = rmax / h
+        let y: u32 = 0
+        while y < img.h {
+            let radius = (y.to_f64() + 0.5) * radius_step
+            let x: u32 = 0
+            while x < img.w {
+                let angle = (x.to_f64() + 0.5) * angle_step - std.f64.PI
+                let sx = radius * std.f64.sin(angle) + cx
+                let sy = radius * std.f64.cos(angle) + cy
+                set_px(mut dst, x, y, img.w, distort_sample(img, sx, sy, bg))
+                x += 1
+            }
+            y += 1
+        }
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+// ImageMagick's Arc distorts the source side-to-side over `degrees`, around a
+// circle whose origin sits at the top-left corner of the distorted space; the
+// viewport is then best-fit around the arc, exactly like the upstream
+// `ArcDistortion` bounds. The remaining upstream arguments stay at their
+// defaults: no extra rotation, radii derived from the image size.
+//
+// The arc wraps the source horizontally: an angle of 360 degrees wraps the
+// width once. A non-positive or non-finite angle has no meaning upstream
+// (ImageMagick fails), here it yields a background-filled image.
+pub fn apply_distort_arc(img: view image.Image, degrees: f64, bg: Rgba) -> image.Image {
+    if distort_more_bad(img) { return distort_fill_bg(img, bg) }
+    let arc = degrees * std.f64.PI / 180.0
+    if !std.f64.is_finite(arc) || !(arc > 0.000000001) { return distort_fill_bg(img, bg) }
+    let w = img.w.to_f64()
+    let h = img.h.to_f64()
+    let thickness = if img.h > 1 { h - 1.0 } else { 1.0 }
+    let outer = w / arc + thickness / 2.0
+    let center_angle = -std.f64.PI / 2.0
+    let center_x = (w - 1.0) / 2.0
+    let arc_scale = 2.0 * std.f64.PI * w / arc
+    let radial_scale = h / thickness
+    let start = center_angle - arc / 2.0
+    let end = center_angle + arc / 2.0
+    let inner = outer - thickness
+    let min_x = outer * std.f64.cos(start)
+    let max_x = min_x
+    let min_y = outer * std.f64.sin(start)
+    let max_y = min_y
+    let q: u32 = 0
+    while q < 4 {
+        let a = if q < 2 { start } else { end }
+        let re = if q % 2 == 0 { outer } else { inner }
+        let pxv = re * std.f64.cos(a)
+        let pyv = re * std.f64.sin(a)
+        min_x = std.f64.min(min_x, pxv)
+        max_x = std.f64.max(max_x, pxv)
+        min_y = std.f64.min(min_y, pyv)
+        max_y = std.f64.max(max_y, pyv)
+        q += 1
+    }
+    let radius = std.f64.max(outer, inner)
+    let quarter = std.f64.PI / 2.0
+    let full_turn = arc >= 2.0 * std.f64.PI
+    let step_start = if full_turn { 0.0 } else { std.f64.ceil(start / quarter) * quarter }
+    let n: u32 = 0
+    while n < 4 {
+        let a = step_start + n.to_f64() * quarter
+        if !full_turn && a >= end { break }
+        let pxv = radius * std.f64.cos(a)
+        let pyv = radius * std.f64.sin(a)
+        min_x = std.f64.min(min_x, pxv)
+        max_x = std.f64.max(max_x, pxv)
+        min_y = std.f64.min(min_y, pyv)
+        max_y = std.f64.max(max_y, pyv)
+        n += 1
+    }
+    let gx = std.f64.floor(min_x - 0.5)
+    let gy = std.f64.floor(min_y - 0.5)
+    let out_w = distort_more_dim(std.f64.ceil(max_x - gx + 0.5))
+    let out_h = distort_more_dim(std.f64.ceil(max_y - gy + 0.5))
+    let count = out_w.to_u64() * out_h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < out_h {
+        let dy = gy + y.to_f64() + 0.5
+        let x: u32 = 0
+        while x < out_w {
+            let dx = gx + x.to_f64() + 0.5
+            let cls = (std.f64.atan2(dy, dx) - center_angle) / (2.0 * std.f64.PI)
+            let cycles = cls - std.f64.round(cls)
+            let radius_here = std.f64.hypot(dx, dy)
+            let sx = cycles * arc_scale + center_x
+            let sy = (outer - radius_here) * radial_scale - 0.5
+            set_px(mut dst, x, y, out_w, distort_sample(img, sx, sy, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: out_w, h: out_h, pixels: move pixels }
+}
+
+// `-distort Resize WxH`: the affine scale of `DistortResizeImage`. The output
+// is `wx` by `wy` (rounded, at least 1) and each output pixel centre samples
+// the source at `(p + 0.5) * source / target - 0.5`, so an unchanged size is an
+// exact copy.
+pub fn apply_distort_resize(img: view image.Image, wx: f64, wy: f64, bg: Rgba) -> image.Image {
+    let out_w = distort_more_dim(wx)
+    let out_h = distort_more_dim(wy)
+    if distort_more_bad(img) { return blank_image(out_w, out_h, bg) }
+    let count = out_w.to_u64() * out_h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let scale_x = img.w.to_f64() / out_w.to_f64()
+    let scale_y = img.h.to_f64() / out_h.to_f64()
+    let y: u32 = 0
+    while y < out_h {
+        let sy = (y.to_f64() + 0.5) * scale_y - 0.5
+        let x: u32 = 0
+        while x < out_w {
+            let sx = (x.to_f64() + 0.5) * scale_x - 0.5
+            set_px(mut dst, x, y, out_w, distort_sample(img, sx, sy, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: out_w, h: out_h, pixels: move pixels }
+}

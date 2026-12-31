@@ -1,0 +1,59 @@
+namespace app
+
+const HEIF_TEST_PATH: str = "tests/input/sample.avif"
+
+test "heif decodes AVIF sample fixture" {
+    let bytes: Vec<u8> = provide { std.sys.Host } {
+        if std.sys.Fs.exists(HEIF_TEST_PATH) ?? false {
+            std.sys.Fs.read(HEIF_TEST_PATH) ?? Vec.new<u8>()
+        } else {
+            Vec.new<u8>()
+        }
+    }
+    assert bytes.len() > 0
+    let img = provide { LibHeif, std.Unsafe } { decode_heif(bytes)? }
+    assert img.w == 4 && img.h == 3
+    let c0 = px(img, 0, 0)
+    assert c0.r == 255 && c0.g == 0 && c0.b == 0 && c0.a == 255
+    let c1 = px(img, 1, 0)
+    assert c1.r == 0 && c1.g == 255 && c1.b == 0 && c1.a == 255
+    let c2 = px(img, 2, 2)
+    assert c2.r == 255 && c2.g == 128 && c2.b == 64 && c2.a == 255
+}
+
+test "heif encodes and decodes a small image" {
+    provide { std.sys.Host, LibHeif, std.Unsafe } {
+        let img = blank_image(16, 16, Rgba { r: 200, g: 40, b: 20, a: 255 })
+        let encoded = encode_heif(img, 90, false)?
+        assert encoded.len() > 0
+        let back = decode_heif(encoded)?
+        assert back.w == 16 && back.h == 16
+        let c = px(back, 8, 8)
+        assert c.r > 150 && c.g < 90 && c.b < 70 && c.a > 220
+    }
+}
+
+test "heif encodes and decodes an AVIF image" {
+    provide { std.sys.Host, LibHeif, std.Unsafe } {
+        let img = blank_image(16, 16, Rgba { r: 30, g: 180, b: 220, a: 255 })
+        let encoded = encode_heif(img, 90, true)?
+        assert encoded.len() > 0
+        let back = decode_heif(encoded)?
+        assert back.w == 16 && back.h == 16
+        let c = px(back, 8, 8)
+        assert c.r < 90 && c.g > 130 && c.b > 170 && c.a > 220
+    }
+}
+
+test "heif rejects malformed input" {
+    let bad = std.bytes.of_str("this is not a heif file")
+    let r: Result<image.Image, Error> = provide { LibHeif, std.Unsafe } {
+        try { .Ok(decode_heif(bad)?) } catch { err => .Err(err) }
+    }
+    assert r is .Err
+    let empty: Vec<u8> = Vec.new<u8>()
+    let r2: Result<image.Image, Error> = provide { LibHeif, std.Unsafe } {
+        try { .Ok(decode_heif(empty)?) } catch { err => .Err(err) }
+    }
+    assert r2 is .Err
+}

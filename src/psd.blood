@@ -1,0 +1,380 @@
+namespace app
+
+fn psd_layer_extra(mut out: std.bytes.Bytes) {
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_byte(2)
+    out.push_byte('L')
+    out.push_byte('1')
+    out.push_byte(0)
+}
+
+pub fn encode_psd(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let alpha = image_has_alpha(img)
+    let (too_many, colors, indexes) = bmp_palette(img)
+    let indexed = !alpha && !too_many
+    let channels: u32 = if indexed { 1 } else if alpha { 4 } else { 3 }
+    let mode: u16 = if indexed { 2 } else { 3 }
+    let pixel_count = img.w.to_u64() * img.h.to_u64()
+    let mode_data_len: u64 = if indexed { 768 } else { 0 }
+    let layer_record_len: u64 = 16 + 2 + channels.to_u64() * 6 + 12 + 4 + 12
+    let channel_data_each = 2 + pixel_count
+    let layer_info_len = 2 + layer_record_len + channels.to_u64() * channel_data_each
+    let layer_mask_len = 4 + layer_info_len + 4
+    let merged_len = 2 + pixel_count * channels.to_u64()
+    let out = std.bytes.Bytes.with_capacity(26 + 4 + mode_data_len + 4 + 4 + layer_mask_len + merged_len)
+    out.push_str("8BPS")
+    out.push_u16_be(1)
+    out.push_bytes([0u8, 0, 0, 0, 0, 0])
+    out.push_u16_be(channels.to_u16())
+    out.push_u32_be(img.h)
+    out.push_u32_be(img.w)
+    out.push_u16_be(8)
+    out.push_u16_be(mode)
+    out.push_u32_be(mode_data_len.to_u32())
+    if indexed {
+        let i: u64 = 0
+        while i < 256 {
+            if i < colors.len() {
+                out.push_byte(colors[i].r)
+                out.push_byte(colors[i].g)
+                out.push_byte(colors[i].b)
+            } else {
+                out.push_byte(0)
+                out.push_byte(0)
+                out.push_byte(0)
+            }
+            i += 1
+        }
+    }
+    out.push_u32_be(0)
+    out.push_u32_be(layer_mask_len.to_u32())
+    out.push_u32_be(layer_info_len.to_u32())
+    out.push_u16_be(1)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(img.h)
+    out.push_u32_be(img.w)
+    out.push_u16_be(channels.to_u16())
+    if indexed {
+        out.push_u16_be(0)
+        out.push_u32_be(channel_data_each.to_u32())
+    } else {
+        let c: u32 = 0
+        while c < channels {
+            out.push_u16_be(if c == 3 { 0xFFFF } else { c.to_u16() })
+            out.push_u32_be(channel_data_each.to_u32())
+            c += 1
+        }
+    }
+    out.push_str("8BIM")
+    out.push_str("norm")
+    out.push_byte(255)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_be(12)
+    psd_layer_extra(mut out)
+    if indexed {
+        out.push_u16_be(0)
+        for i in 0..indexes.len() { out.push_byte(indexes[i].to_u8()) }
+    } else {
+        let c: u32 = 0
+        while c < channels {
+            out.push_u16_be(0)
+            let p: u64 = 0
+            while p < pixel_count {
+                let src = p * 4 + c.to_u64()
+                if c == 3 { out.push_byte(img.pixels[src]) }
+                else { out.push_byte(img.pixels[src]) }
+                p += 1
+            }
+            c += 1
+        }
+    }
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    if indexed {
+        for i in 0..indexes.len() { out.push_byte(indexes[i].to_u8()) }
+    } else {
+        let c: u32 = 0
+        while c < channels {
+            let p: u64 = 0
+            while p < pixel_count {
+                let src = p * 4 + c.to_u64()
+                out.push_byte(img.pixels[src])
+                p += 1
+            }
+            c += 1
+        }
+    }
+    out.into_vec()
+}
+
+fn psd_u16(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn psd_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+fn psd_unpack_row(bytes: [u8], at_in: u64, needed: u64) -> (Vec<u8>, u64) fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(needed)
+    let at = at_in
+    while out.len() < needed {
+        if at >= bytes.len() { fail .Malformed }
+        let control = bytes[at].to_i32()
+        at += 1
+        if control < 128 {
+            let n = control.to_u64() + 1
+            if at + n > bytes.len() { fail .Malformed }
+            let j: u64 = 0
+            while j < n && out.len() < needed { out.push(bytes[at + j]); j += 1 }
+            at += n
+        } else if control > 128 {
+            let n = (257 - control).to_u64()
+            if at >= bytes.len() { fail .Malformed }
+            let value = bytes[at]
+            at += 1
+            let j: u64 = 0
+            while j < n && out.len() < needed { out.push(value); j += 1 }
+        }
+    }
+    (out, at)
+}
+
+fn psd_i32(bytes: [u8], at: u64) -> i64 {
+    let raw = psd_u32(bytes, at).to_u64()
+    if raw >= 0x80000000 { -(0x100000000 - raw).to_i64() } else { raw.to_i64() }
+}
+
+fn psd_channel_plane(bytes: [u8], at: u64, data_len: u64, w: u64, h: u64) -> (Vec<u8>, u64) fails { Error } {
+    if data_len < 2 || at + data_len > bytes.len() { fail .Malformed }
+    let compression = psd_u16(bytes, at)
+    let start = at + 2
+    let end = at + data_len
+    let count = w * h
+    let out: Vec<u8> = Vec.with_capacity(count)
+    if compression == 0 {
+        if start + count > end { fail .Malformed }
+        let i: u64 = 0
+        while i < count {
+            out.push(bytes[start + i])
+            i += 1
+        }
+    } else if compression == 1 {
+        if start + h * 2 > end { fail .Malformed }
+        let row_at = start
+        let data_at = start + h * 2
+        let r: u64 = 0
+        while r < h {
+            let row_len = psd_u16(bytes, row_at + r * 2).to_u64()
+            if data_at + row_len > end { fail .Malformed }
+            let (row, _next) = psd_unpack_row(bytes[data_at..data_at + row_len], 0, w)?
+            let j: u64 = 0
+            while j < w && out.len() < count {
+                out.push(row[j])
+                j += 1
+            }
+            data_at += row_len
+            r += 1
+        }
+    } else {
+        fail .UnsupportedFormat
+    }
+    if out.len() < count { fail .Malformed }
+    (out, end)
+}
+
+struct PsdLayerRecord {
+    w: u64,
+    h: u64,
+    channels: Vec<u16>,
+    lengths: Vec<u32>,
+}
+
+fn psd_layer_records(bytes: [u8], at: u64, count: u64) -> (Vec<PsdLayerRecord>, u64) fails { Error } {
+    let records: Vec<PsdLayerRecord> = Vec.with_capacity(count)
+    let pos = at
+    let l: u64 = 0
+    while l < count {
+        if pos + 18 > bytes.len() { fail .Malformed }
+        let top = psd_i32(bytes, pos)
+        let left = psd_i32(bytes, pos + 4)
+        let bottom = psd_i32(bytes, pos + 8)
+        let right = psd_i32(bytes, pos + 12)
+        let nch = psd_u16(bytes, pos + 16).to_u64()
+        pos += 18
+        if pos + nch * 6 + 16 > bytes.len() { fail .Malformed }
+        let channels: Vec<u16> = Vec.with_capacity(nch)
+        let lengths: Vec<u32> = Vec.with_capacity(nch)
+        let c: u64 = 0
+        while c < nch {
+            channels.push(psd_u16(bytes, pos))
+            lengths.push(psd_u32(bytes, pos + 2))
+            pos += 6
+            c += 1
+        }
+        let extra_len = psd_u32(bytes, pos + 12).to_u64()
+        pos += 16 + extra_len
+        if pos > bytes.len() { fail .Malformed }
+        let w = if right > left { (right - left).to_u64() } else { 0 }
+        let h = if bottom > top { (bottom - top).to_u64() } else { 0 }
+        records.push(PsdLayerRecord { w: w, h: h, channels: channels, lengths: lengths })
+        l += 1
+    }
+    (records, pos)
+}
+
+fn psd_decode_layers(bytes: [u8], records: Vec<PsdLayerRecord>, data_at: u64, palette_at: u64, mode: u16) -> Vec<image.Image> fails { Error } {
+    let images: Vec<image.Image> = Vec.with_capacity(records.len())
+    let pos = data_at
+    for rec in records {
+        let plane_idx: Vec<u8> = Vec.new()
+        let plane_r: Vec<u8> = Vec.new()
+        let plane_g: Vec<u8> = Vec.new()
+        let plane_b: Vec<u8> = Vec.new()
+        let plane_a: Vec<u8> = Vec.new()
+        let c: u64 = 0
+        while c < rec.channels.len() {
+            let data_len = rec.lengths[c].to_u64()
+            let (plane, next) = psd_channel_plane(bytes, pos, data_len, rec.w, rec.h)?
+            pos = next
+            let id = rec.channels[c]
+            if id == 0xFFFF { plane_a = move plane }
+            else if id == 0 && mode == 2 { plane_idx = move plane }
+            else if id == 0 { plane_r = move plane }
+            else if id == 1 { plane_g = move plane }
+            else if id == 2 { plane_b = move plane }
+            c += 1
+        }
+        if rec.w == 0 || rec.h == 0 { continue }
+        let total = rec.w * rec.h
+        let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+        let dst = pixels.slice_mut(0, pixels.len())
+        let have_alpha = plane_a.len() >= total
+        let i: u64 = 0
+        while i < total {
+            let a = if have_alpha { plane_a[i] } else { 255 }
+            let c: Rgba = if mode == 2 {
+                if plane_idx.len() < total || palette_at + 768 > bytes.len() { fail .Malformed }
+                let idx = plane_idx[i].to_u64()
+                Rgba { r: bytes[palette_at + idx * 3], g: bytes[palette_at + idx * 3 + 1], b: bytes[palette_at + idx * 3 + 2], a: a }
+            } else {
+                if plane_r.len() < total || plane_g.len() < total || plane_b.len() < total { fail .Malformed }
+                Rgba { r: plane_r[i], g: plane_g[i], b: plane_b[i], a: a }
+            }
+            set_px(mut dst, (i % rec.w).to_u32(), (i / rec.w).to_u32(), rec.w.to_u32(), c)
+            i += 1
+        }
+        images.push(image.Image { w: rec.w.to_u32(), h: rec.h.to_u32(), pixels: move pixels })
+    }
+    images
+}
+
+pub fn decode_psd_pages(bytes: [u8]) -> Vec<image.Image> fails { Error } {
+    if bytes.len() < 26 || bytes[0] != '8' || bytes[1] != 'B' || bytes[2] != 'P' || bytes[3] != 'S' { fail .UnsupportedFormat }
+    let h = psd_u32(bytes, 14)
+    let w = psd_u32(bytes, 18)
+    let depth = psd_u16(bytes, 22)
+    let mode = psd_u16(bytes, 24)
+    if w == 0 || h == 0 || depth != 8 || (mode != 2 && mode != 3) { fail .UnsupportedFormat }
+    let mut_pos = 26u64
+    let mode_len = psd_u32(bytes, mut_pos).to_u64()
+    let palette_at = mut_pos + 4
+    mut_pos = palette_at + mode_len
+    if mut_pos + 4 > bytes.len() { fail .Malformed }
+    let res_len = psd_u32(bytes, mut_pos).to_u64()
+    mut_pos += 4 + res_len
+    if mut_pos + 4 > bytes.len() { fail .Malformed }
+    let lm_len = psd_u32(bytes, mut_pos).to_u64()
+    let lm_start = mut_pos + 4
+    if lm_start + lm_len > bytes.len() { fail .Malformed }
+    if lm_len >= 6 {
+        let li_len = psd_u32(bytes, lm_start).to_u64()
+        let li_start = lm_start + 4
+        if li_len >= 2 && li_start + li_len <= bytes.len() {
+            let raw_count = psd_u16(bytes, li_start)
+            let count = if raw_count >= 0x8000 { (0x10000u32 - raw_count.to_u32()).to_u64() } else { raw_count.to_u64() }
+            if count > 0 {
+                let (records, data_at) = psd_layer_records(bytes, li_start + 2, count)?
+                let layers = psd_decode_layers(bytes, records, data_at, palette_at, mode)?
+                if layers.len() > 0 { return layers }
+            }
+        }
+    }
+    let merged = decode_psd(bytes)?
+    let pages: Vec<image.Image> = Vec.with_capacity(1)
+    pages.push(merged)
+    pages
+}
+
+pub fn decode_psd(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 26 || bytes[0] != '8' || bytes[1] != 'B' || bytes[2] != 'P' || bytes[3] != 'S' { fail .UnsupportedFormat }
+    let channels = psd_u16(bytes, 12).to_u64()
+    let h = psd_u32(bytes, 14)
+    let w = psd_u32(bytes, 18)
+    let depth = psd_u16(bytes, 22)
+    let mode = psd_u16(bytes, 24)
+    if w == 0 || h == 0 || depth != 8 || (mode != 2 && mode != 3) { fail .UnsupportedFormat }
+    let mut_pos = 26u64
+    let mode_len = psd_u32(bytes, mut_pos).to_u64()
+    let palette_at = mut_pos + 4
+    mut_pos = palette_at + mode_len
+    if mut_pos + 4 > bytes.len() { fail .Malformed }
+    let res_len = psd_u32(bytes, mut_pos).to_u64()
+    mut_pos += 4 + res_len
+    if mut_pos + 4 > bytes.len() { fail .Malformed }
+    let lm_len = psd_u32(bytes, mut_pos).to_u64()
+    mut_pos += 4 + lm_len
+    if mut_pos + 2 > bytes.len() { fail .Malformed }
+    let compression = psd_u16(bytes, mut_pos)
+    mut_pos += 2
+    let total = w.to_u64() * h.to_u64()
+    let plane_len = total * channels
+    let decoded: Vec<u8> = if compression == 0 {
+        if mut_pos + plane_len > bytes.len() { fail .Malformed }
+        bytes[mut_pos..mut_pos + plane_len].to_vec()
+    } else if compression == 1 {
+        let rows = h.to_u64() * channels
+        if mut_pos + rows * 2 > bytes.len() { fail .Malformed }
+        let data_at = mut_pos + rows * 2
+        let data: Vec<u8> = Vec.with_capacity(plane_len)
+        let r: u64 = 0
+        while r < rows {
+            let (row, next) = psd_unpack_row(bytes, data_at, w.to_u64())?
+            data_at = next
+            let j: u64 = 0
+            while j < w.to_u64() && data.len() < plane_len { data.push(row[j]); j += 1 }
+            r += 1
+        }
+        data
+    } else { fail .UnsupportedFormat }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let i: u64 = 0
+    if mode == 2 {
+        if palette_at + 768 > bytes.len() || decoded.len() < total { fail .Malformed }
+        while i < total {
+            let idx = decoded[i].to_u64()
+            let c = Rgba { r: bytes[palette_at + idx * 3], g: bytes[palette_at + idx * 3 + 1], b: bytes[palette_at + idx * 3 + 2], a: 255 }
+            set_px(mut dst, (i % w.to_u64()).to_u32(), (i / w.to_u64()).to_u32(), w, c)
+            i += 1
+        }
+    } else {
+        if channels < 3 || channels > 4 || decoded.len() < total * channels { fail .Malformed }
+        while i < total {
+            let c = Rgba {
+                r: decoded[i],
+                g: decoded[total + i],
+                b: decoded[total * 2 + i],
+                a: if channels == 4 { decoded[total * 3 + i] } else { 255 },
+            }
+            set_px(mut dst, (i % w.to_u64()).to_u32(), (i / w.to_u64()).to_u32(), w, c)
+            i += 1
+        }
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

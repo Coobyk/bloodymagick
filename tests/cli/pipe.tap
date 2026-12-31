@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/pipe.tap for stdin/stdout pipelines.
+. "$(dirname "$0")/../common.sh"
+tap_plan 2
+
+actual=$(cat "$ROOT/tests/input/rose.pnm" | \
+  "$MAGICK" - -resize 35x23 png:- 2>/dev/null | \
+  "$MAGICK" identify -format '%wx%h' - 2>/dev/null)
+tap_eq "PNG pipeline through standard streams" "35x23" "$actual"
+
+actual=$(cat "$ROOT/tests/input/rose.pnm" | \
+  "$MAGICK" pnm:- -resize 35x23 ppm:- 2>/dev/null | \
+  "$MAGICK" identify -format '%wx%h' - 2>/dev/null)
+tap_eq "prefixed PNM pipeline through standard streams" "35x23" "$actual"
+
+tap_finish

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# SGI RGB and XWD coder round trips.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/c.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.sgi" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.sgi" "$TMP/a-sgi.ppm" >/dev/null 2>&1
+tap_run "SGI round trips" "$MAGICK" compare "$TMP/c.ppm" "$TMP/a-sgi.ppm"
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.xwd" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.xwd" "$TMP/a-xwd.ppm" >/dev/null 2>&1
+tap_run "XWD round trips" "$MAGICK" compare "$TMP/c.ppm" "$TMP/a-xwd.ppm"
+tap_eq "SGI dimensions" "64x64" "$(identify -format '%wx%h' "$TMP/a.sgi" 2>/dev/null)"
+tap_eq "XWD dimensions" "64x64" "$(identify -format '%wx%h' "$TMP/a.xwd" 2>/dev/null)"
+
+tap_finish

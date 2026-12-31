@@ -1,0 +1,183 @@
+namespace app
+
+fn exr_test_push_channel_half(mut out: std.bytes.Bytes, name: str) {
+    out.push_str(name)
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+}
+
+fn exr_test_window(mut out: std.bytes.Bytes, x_max: u32, y_max: u32) {
+    out.push_str("dataWindow")
+    out.push_byte(0)
+    out.push_str("box2i")
+    out.push_byte(0)
+    out.push_u32_le(16)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(x_max)
+    out.push_u32_le(y_max)
+    out.push_str("displayWindow")
+    out.push_byte(0)
+    out.push_str("box2i")
+    out.push_byte(0)
+    out.push_u32_le(16)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(x_max)
+    out.push_u32_le(y_max)
+}
+
+fn exr_test_misc_attrs(mut out: std.bytes.Bytes) {
+    out.push_str("lineOrder")
+    out.push_byte(0)
+    out.push_str("lineOrder")
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_byte(0)
+    out.push_str("pixelAspectRatio")
+    out.push_byte(0)
+    out.push_str("float")
+    out.push_byte(0)
+    out.push_u32_le(4)
+    out.push_u32_le(0x3F800000)
+}
+
+fn exr_test_single_channel_rle() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(0x01312F76)
+    out.push_u32_le(2)
+    out.push_str("channels")
+    out.push_byte(0)
+    out.push_str("chlist")
+    out.push_byte(0)
+    out.push_u32_le(19)
+    exr_test_push_channel_half(mut out, "R")
+    out.push_byte(0)
+    out.push_str("compression")
+    out.push_byte(0)
+    out.push_str("compression")
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_byte(1)
+    exr_test_window(mut out, 0, 0)
+    exr_test_misc_attrs(mut out)
+    out.push_byte(0)
+    let table_pos = out.len()
+    out.push_u64_le(table_pos + 8)
+    out.push_u32_le(0)
+    out.push_u32_le(3)
+    out.push_byte(0xFE)
+    out.push_byte(0x00)
+    out.push_byte(0x3C)
+    out
+}
+
+fn exr_test_single_channel_float() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(0x01312F76)
+    out.push_u32_le(2)
+    out.push_str("channels")
+    out.push_byte(0)
+    out.push_str("chlist")
+    out.push_byte(0)
+    out.push_u32_le(19)
+    out.push_str("R")
+    out.push_byte(0)
+    out.push_u32_le(2)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_byte(0)
+    out.push_str("compression")
+    out.push_byte(0)
+    out.push_str("compression")
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_byte(0)
+    exr_test_window(mut out, 0, 0)
+    exr_test_misc_attrs(mut out)
+    out.push_byte(0)
+    let table_pos = out.len()
+    out.push_u64_le(table_pos + 8)
+    out.push_u32_le(0)
+    out.push_u32_le(4)
+    out.push_u32_le(0x3F000000)
+    out
+}
+
+test "exr rgb round trip" {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 255, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 0, 1, 3, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut dst, 1, 1, 3, Rgba { r: 4, g: 5, b: 6, a: 255 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 7, g: 8, b: 9, a: 255 })
+    let encoded = encode_exr(img)?
+    assert encoded[0] == 0x76 && encoded[1] == 0x2F && encoded[2] == 0x31 && encoded[3] == 0x01
+    assert encoded[4] == 2 && encoded[5] == 0 && encoded[6] == 0 && encoded[7] == 0
+    let decoded = decode_exr(encoded)?
+    assert decoded.w == 3 && decoded.h == 2
+    let c = px(decoded, 1, 0)
+    assert c.r == 200 && c.g == 100 && c.b == 50 && c.a == 255
+    let d = px(decoded, 2, 1)
+    assert d.r == 7 && d.g == 8 && d.b == 9 && d.a == 255
+    let e = px(decoded, 0, 0)
+    assert e.r == 10 && e.g == 20 && e.b == 30
+}
+
+test "exr rgba round trip" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 2, Rgba { r: 100, g: 110, b: 120, a: 64 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 130, g: 140, b: 150, a: 200 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 1, g: 2, b: 3, a: 4 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 5, g: 6, b: 7, a: 8 })
+    let encoded = encode_exr(img)?
+    let decoded = decode_exr(encoded)?
+    assert decoded.w == 2 && decoded.h == 2
+    let c = px(decoded, 0, 0)
+    assert c.r == 100 && c.g == 110 && c.b == 120 && c.a == 64
+    let d = px(decoded, 1, 1)
+    assert d.r == 5 && d.g == 6 && d.b == 7 && d.a == 8
+}
+
+test "exr rle half decode" {
+    let payload = exr_test_single_channel_rle()
+    let decoded = decode_exr(payload.into_vec())?
+    assert decoded.w == 1 && decoded.h == 1
+    let c = px(decoded, 0, 0)
+    assert c.r == 255 && c.g == 0 && c.b == 0 && c.a == 255
+}
+
+test "exr float channel decode" {
+    let payload = exr_test_single_channel_float()
+    let decoded = decode_exr(payload.into_vec())?
+    assert decoded.w == 1 && decoded.h == 1
+    let c = px(decoded, 0, 0)
+    assert c.r == 128 && c.g == 0 && c.b == 0 && c.a == 255
+}
+
+test "exr rejects bad magic" {
+    let payload = exr_test_single_channel_rle()
+    let bytes = payload.into_vec()
+    bytes[0] = 0
+    let r: Result<image.Image, Error> = try { .Ok(decode_exr(bytes)?) } catch { err => .Err(err) }
+    assert r is .Err
+}
+
+test "exr rejects truncated header" {
+    let bytes: [u8] = [0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00]
+    let r: Result<image.Image, Error> = try { .Ok(decode_exr(bytes)?) } catch { err => .Err(err) }
+    assert r is .Err
+}

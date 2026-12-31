@@ -1,0 +1,699 @@
+namespace app
+
+const TTF_TEST_PATH: str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+fn ttf_test_canvas(w: u32, h: u32) -> image.Image {
+    blank_image(w, h, Rgba { r: 255, g: 255, b: 255, a: 255 })
+}
+
+fn ttf_test_ink_bbox(img: view image.Image) -> (u32, u32, u32, u32, u32) {
+    let min_x: u32 = img.w
+    let min_y: u32 = img.h
+    let max_x: u32 = 0
+    let max_y: u32 = 0
+    let count: u32 = 0
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let c = px(img, x, y)
+            if c.r < 128 {
+                count += 1
+                if x < min_x { min_x = x }
+                if x > max_x { max_x = x }
+                if y < min_y { min_y = y }
+                if y > max_y { max_y = y }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    (min_x, min_y, max_x, max_y, count)
+}
+
+fn ttf_test_ink_below(img: view image.Image, first_row: u32) -> u32 {
+    let count: u32 = 0
+    let y = first_row
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            if px(img, x, y).r < 128 { count += 1 }
+            x += 1
+        }
+        y += 1
+    }
+    count
+}
+
+test "ttf loads DejaVuSans and measures text" {
+    let data: Vec<u8> = provide { std.sys.Host } {
+        if std.sys.Fs.exists(TTF_TEST_PATH) ?? false {
+            std.sys.Fs.read(TTF_TEST_PATH) ?? Vec.new<u8>()
+        } else {
+            Vec.new<u8>()
+        }
+    }
+    if data.is_empty() { return }
+    let font = load_ttf(data)?
+    assert font.units_per_em == 2048
+    assert font.glyph_count > 100
+    assert font.ascent > 0
+    assert font.descent < 0
+    let (wa, ha) = measure_ttf_text(font, "A", 16.0)
+    let (wag, hag) = measure_ttf_text(font, "Ag", 16.0)
+    assert wa > 3 && wa < 20
+    assert ha > 8 && ha < 30
+    assert wag > wa
+    assert hag == ha
+    assert measure_ttf_text(font, "", 16.0) == (0, 0)
+    let (w32, h32) = measure_ttf_text(font, "A", 32.0)
+    assert w32 > wa
+    assert h32 > ha
+}
+
+test "ttf renders glyphs above and below the baseline" {
+    let data: Vec<u8> = provide { std.sys.Host } {
+        if std.sys.Fs.exists(TTF_TEST_PATH) ?? false {
+            std.sys.Fs.read(TTF_TEST_PATH) ?? Vec.new<u8>()
+        } else {
+            Vec.new<u8>()
+        }
+    }
+    if data.is_empty() { return }
+    let font = load_ttf(data)?
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let cap = draw_ttf_text(ttf_test_canvas(32, 40), font, "A", 4, 24, 24.0, black)
+    let (min_x, min_y, max_x, max_y, count) = ttf_test_ink_bbox(cap)
+    assert count > 30
+    assert min_x >= 4 && max_x <= 24
+    assert min_y >= 3 && max_y <= 24
+    assert max_x - min_x >= 8
+    assert max_y - min_y >= 10
+    let pair = draw_ttf_text(ttf_test_canvas(48, 44), font, "Ag", 4, 24, 24.0, black)
+    assert ttf_test_ink_below(pair, 25) > 5
+    assert ttf_test_ink_below(pair, 34) == 0
+    let clipped = draw_ttf_text(ttf_test_canvas(8, 8), font, "A", 100, 100, 24.0, black)
+    assert ttf_test_ink_bbox(clipped).4 == 0
+}
+
+test "ttf renders composite glyphs and multiple lines" {
+    let data: Vec<u8> = provide { std.sys.Host } {
+        if std.sys.Fs.exists(TTF_TEST_PATH) ?? false {
+            std.sys.Fs.read(TTF_TEST_PATH) ?? Vec.new<u8>()
+        } else {
+            Vec.new<u8>()
+        }
+    }
+    if data.is_empty() { return }
+    let font = load_ttf(data)?
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let plain = draw_ttf_text(ttf_test_canvas(40, 48), font, "A", 4, 32, 32.0, black)
+    let accented = draw_ttf_text(ttf_test_canvas(40, 48), font, "\u{00C4}", 4, 32, 32.0, black)
+    let plain_box = ttf_test_ink_bbox(plain)
+    let accented_box = ttf_test_ink_bbox(accented)
+    assert accented_box.4 > plain_box.4
+    assert accented_box.1 < plain_box.1
+    let (_, single_h) = measure_ttf_text(font, "A", 16.0)
+    let (_, double_h) = measure_ttf_text(font, "A\nA", 16.0)
+    assert double_h >= single_h * 2 - 2
+    assert double_h <= single_h * 2 + 2
+    let two_lines = draw_ttf_text(ttf_test_canvas(32, 64), font, "A\nA", 4, 24, 16.0, black)
+    assert ttf_test_ink_below(two_lines, 30) > 5
+}
+
+fn ttf_test_u16(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn ttf_test_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn ttf_test_pad(mut out: Vec<u8>) {
+    while out.len() % 4 != 0 { out.push(0) }
+}
+
+fn ttf_test_cff_num(mut out: Vec<u8>, v: i32) {
+    if v >= -107 && v <= 107 {
+        out.push((v + 139).to_u8())
+        return
+    }
+    let raw: u32 = if v < 0 { (v + 65536).to_u32() } else { v.to_u32() }
+    out.push(28)
+    out.push((raw >> 8).to_u8())
+    out.push((raw & 0xFF).to_u8())
+}
+
+fn ttf_test_cff_table() -> Vec<u8> {
+    let cs: Vec<u8> = Vec.new<u8>()
+    ttf_test_cff_num(mut cs, 100)
+    ttf_test_cff_num(mut cs, 100)
+    cs.push(21)
+    ttf_test_cff_num(mut cs, 400)
+    ttf_test_cff_num(mut cs, 0)
+    cs.push(5)
+    ttf_test_cff_num(mut cs, 0)
+    ttf_test_cff_num(mut cs, 300)
+    cs.push(5)
+    ttf_test_cff_num(mut cs, -100)
+    ttf_test_cff_num(mut cs, 200)
+    ttf_test_cff_num(mut cs, -300)
+    ttf_test_cff_num(mut cs, 0)
+    ttf_test_cff_num(mut cs, 0)
+    ttf_test_cff_num(mut cs, -200)
+    cs.push(8)
+    ttf_test_cff_num(mut cs, 0)
+    ttf_test_cff_num(mut cs, -300)
+    cs.push(5)
+    cs.push(14)
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(1)
+    out.push(0)
+    out.push(4)
+    out.push(4)
+    ttf_test_u16(mut out, 1)
+    out.push(1)
+    out.push(1)
+    out.push(5)
+    out.push(0x54)
+    out.push(0x65)
+    out.push(0x73)
+    out.push(0x74)
+    let dict: Vec<u8> = Vec.new<u8>()
+    dict.push(29)
+    ttf_test_u32(mut dict, 39)
+    dict.push(17)
+    dict.push(29)
+    ttf_test_u32(mut dict, 4)
+    dict.push(29)
+    ttf_test_u32(mut dict, 78)
+    dict.push(18)
+    ttf_test_u16(mut out, 1)
+    out.push(1)
+    out.push(1)
+    out.push((dict.len() + 1).to_u8())
+    for b in dict { out.push(b) }
+    ttf_test_u16(mut out, 0)
+    ttf_test_u16(mut out, 0)
+    ttf_test_u16(mut out, 2)
+    out.push(1)
+    out.push(1)
+    out.push(2)
+    out.push((2 + cs.len()).to_u8())
+    out.push(14)
+    for b in cs { out.push(b) }
+    out.push(0x8B)
+    out.push(20)
+    out.push(0x8B)
+    out.push(21)
+    out
+}
+
+fn ttf_test_otto() -> Vec<u8> {
+    let cff = ttf_test_cff_table()
+    let head: Vec<u8> = Vec.filled(54, 0)
+    head[1] = 1
+    head[12] = 0x5F
+    head[13] = 0x0F
+    head[14] = 0x3C
+    head[15] = 0xF5
+    head[18] = 0x03
+    head[19] = 0xE8
+    let maxp: Vec<u8> = Vec.filled(6, 0)
+    maxp[2] = 0x50
+    maxp[5] = 2
+    let hhea: Vec<u8> = Vec.filled(36, 0)
+    hhea[1] = 1
+    hhea[4] = 0x03
+    hhea[5] = 0x20
+    hhea[6] = 0xFF
+    hhea[7] = 0x38
+    hhea[10] = 0x02
+    hhea[11] = 0x58
+    hhea[35] = 2
+    let hmtx: Vec<u8> = Vec.filled(8, 0)
+    hmtx[0] = 0x02
+    hmtx[1] = 0x58
+    hmtx[4] = 0x02
+    hmtx[5] = 0x58
+    let cmap: Vec<u8> = Vec.filled(44, 0)
+    cmap[3] = 1
+    cmap[5] = 3
+    cmap[7] = 1
+    cmap[11] = 12
+    cmap[13] = 4
+    cmap[15] = 32
+    cmap[19] = 4
+    cmap[21] = 4
+    cmap[23] = 1
+    cmap[27] = 0x41
+    cmap[28] = 0xFF
+    cmap[29] = 0xFF
+    cmap[33] = 0x41
+    cmap[34] = 0xFF
+    cmap[35] = 0xFF
+    cmap[36] = 0xFF
+    cmap[37] = 0xC0
+    cmap[39] = 1
+    let out: Vec<u8> = Vec.new<u8>()
+    ttf_test_u32(mut out, 0x4F54544F)
+    ttf_test_u16(mut out, 6)
+    ttf_test_u16(mut out, 0)
+    ttf_test_u16(mut out, 0)
+    ttf_test_u16(mut out, 0)
+    ttf_test_u32(mut out, 0x43464620)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, 108)
+    ttf_test_u32(mut out, cff.len().to_u32())
+    ttf_test_u32(mut out, 0x636D6170)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, 192)
+    ttf_test_u32(mut out, 44)
+    ttf_test_u32(mut out, 0x68656164)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, 236)
+    ttf_test_u32(mut out, 54)
+    ttf_test_u32(mut out, 0x68686561)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, 292)
+    ttf_test_u32(mut out, 36)
+    ttf_test_u32(mut out, 0x686D7478)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, 328)
+    ttf_test_u32(mut out, 8)
+    ttf_test_u32(mut out, 0x6D617870)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, 336)
+    ttf_test_u32(mut out, 6)
+    for b in cff { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in cmap { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in head { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in hhea { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in hmtx { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in maxp { out.push(b) }
+    ttf_test_pad(mut out)
+    out
+}
+
+test "ttf renders a synthetic CFF (OTTO) font" {
+    let data = ttf_test_otto()
+    let font = load_ttf(data)?
+    assert font.units_per_em == 1000
+    assert font.glyph_count == 2
+    assert font.ascent == 800
+    assert font.descent == -200
+    let (wa, ha) = measure_ttf_text(font, "A", 64.0)
+    assert wa > 30 && wa < 45
+    assert ha > 55 && ha < 70
+    let (wag, _) = measure_ttf_text(font, "Ag", 64.0)
+    assert wag > wa
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let img = draw_ttf_text(ttf_test_canvas(64, 80), font, "A", 4, 72, 64.0, black)
+    let (min_x, min_y, max_x, max_y, count) = ttf_test_ink_bbox(img)
+    assert count > 100
+    assert min_x >= 4
+    assert max_x <= 44
+    assert min_y >= 25
+    assert max_y <= 72
+}
+
+fn ttf_test_cid_cff(format3: bool) -> Vec<u8> {
+    let name_index: Vec<u8> = Vec.new<u8>()
+    ttf_test_u16(mut name_index, 1)
+    name_index.push(1)
+    name_index.push(1)
+    name_index.push(5)
+    name_index.push(0x54)
+    name_index.push(0x65)
+    name_index.push(0x73)
+    name_index.push(0x74)
+    let string_index: Vec<u8> = Vec.new<u8>()
+    ttf_test_u16(mut string_index, 2)
+    string_index.push(1)
+    string_index.push(1)
+    string_index.push(6)
+    string_index.push(14)
+    string_index.push(0x41)
+    string_index.push(0x64)
+    string_index.push(0x6F)
+    string_index.push(0x62)
+    string_index.push(0x65)
+    string_index.push(0x49)
+    string_index.push(0x64)
+    string_index.push(0x65)
+    string_index.push(0x6E)
+    string_index.push(0x74)
+    string_index.push(0x69)
+    string_index.push(0x74)
+    string_index.push(0x79)
+    let gsubrs: Vec<u8> = Vec.new<u8>()
+    ttf_test_u16(mut gsubrs, 0)
+    let cs0: Vec<u8> = Vec.new<u8>()
+    cs0.push(14)
+    let cs1: Vec<u8> = Vec.new<u8>()
+    ttf_test_cff_num(mut cs1, -107)
+    cs1.push(10)
+    cs1.push(14)
+    let charstrings: Vec<u8> = Vec.new<u8>()
+    ttf_test_u16(mut charstrings, 2)
+    charstrings.push(1)
+    charstrings.push(1)
+    charstrings.push(2)
+    charstrings.push((2 + cs1.len()).to_u8())
+    for b in cs0 { charstrings.push(b) }
+    for b in cs1 { charstrings.push(b) }
+    let fdselect: Vec<u8> = Vec.new<u8>()
+    if format3 {
+        fdselect.push(3)
+        ttf_test_u16(mut fdselect, 2)
+        ttf_test_u16(mut fdselect, 0)
+        fdselect.push(0)
+        ttf_test_u16(mut fdselect, 1)
+        fdselect.push(1)
+        ttf_test_u16(mut fdselect, 2)
+    } else {
+        fdselect.push(0)
+        fdselect.push(0)
+        fdselect.push(1)
+    }
+    let subr: Vec<u8> = Vec.new<u8>()
+    ttf_test_cff_num(mut subr, 100)
+    ttf_test_cff_num(mut subr, 100)
+    subr.push(21)
+    ttf_test_cff_num(mut subr, 400)
+    ttf_test_cff_num(mut subr, 0)
+    subr.push(5)
+    ttf_test_cff_num(mut subr, 0)
+    ttf_test_cff_num(mut subr, 300)
+    subr.push(5)
+    ttf_test_cff_num(mut subr, -100)
+    ttf_test_cff_num(mut subr, 200)
+    ttf_test_cff_num(mut subr, -300)
+    ttf_test_cff_num(mut subr, 0)
+    ttf_test_cff_num(mut subr, 0)
+    ttf_test_cff_num(mut subr, -200)
+    subr.push(8)
+    ttf_test_cff_num(mut subr, 0)
+    ttf_test_cff_num(mut subr, -300)
+    subr.push(5)
+    subr.push(11)
+    let subrs: Vec<u8> = Vec.new<u8>()
+    ttf_test_u16(mut subrs, 1)
+    subrs.push(1)
+    subrs.push(1)
+    subrs.push((1 + subr.len()).to_u8())
+    for b in subr { subrs.push(b) }
+    let top_len: u64 = 25
+    let fd0_len: u64 = 7
+    let fd1_len: u64 = 25
+    let fdarray_len: u64 = 6 + fd0_len + fd1_len
+    let top_index_len: u64 = 5 + top_len
+    let charstrings_offset = 4 + name_index.len() + top_index_len + string_index.len() + gsubrs.len()
+    let fdselect_offset = charstrings_offset + charstrings.len()
+    let fdarray_offset = fdselect_offset + fdselect.len()
+    let priv0_offset = fdarray_offset + fdarray_len
+    let priv1_offset = priv0_offset + 4
+    let fd0: Vec<u8> = Vec.new<u8>()
+    ttf_test_cff_num(mut fd0, 4)
+    fd0.push(29)
+    ttf_test_u32(mut fd0, priv0_offset.to_u32())
+    fd0.push(18)
+    let fd1: Vec<u8> = Vec.new<u8>()
+    ttf_test_cff_num(mut fd1, 6)
+    fd1.push(29)
+    ttf_test_u32(mut fd1, priv1_offset.to_u32())
+    fd1.push(18)
+    fd1.push(30)
+    fd1.push(0x0A)
+    fd1.push(0x00)
+    fd1.push(0x1F)
+    fd1.push(30)
+    fd1.push(0x0F)
+    fd1.push(30)
+    fd1.push(0x0F)
+    fd1.push(30)
+    fd1.push(0x0A)
+    fd1.push(0x00)
+    fd1.push(0x1F)
+    fd1.push(30)
+    fd1.push(0x0F)
+    fd1.push(30)
+    fd1.push(0x0F)
+    fd1.push(12)
+    fd1.push(7)
+    let fdarray: Vec<u8> = Vec.new<u8>()
+    ttf_test_u16(mut fdarray, 2)
+    fdarray.push(1)
+    fdarray.push(1)
+    fdarray.push((1 + fd0.len()).to_u8())
+    fdarray.push((1 + fd0.len() + fd1.len()).to_u8())
+    for b in fd0 { fdarray.push(b) }
+    for b in fd1 { fdarray.push(b) }
+    let top: Vec<u8> = Vec.new<u8>()
+    ttf_test_cff_num(mut top, 1)
+    ttf_test_cff_num(mut top, 2)
+    ttf_test_cff_num(mut top, 0)
+    top.push(12)
+    top.push(30)
+    top.push(29)
+    ttf_test_u32(mut top, fdarray_offset.to_u32())
+    top.push(12)
+    top.push(36)
+    top.push(29)
+    ttf_test_u32(mut top, fdselect_offset.to_u32())
+    top.push(12)
+    top.push(37)
+    top.push(29)
+    ttf_test_u32(mut top, charstrings_offset.to_u32())
+    top.push(17)
+    let top_index: Vec<u8> = Vec.new<u8>()
+    ttf_test_u16(mut top_index, 1)
+    top_index.push(1)
+    top_index.push(1)
+    top_index.push((top.len() + 1).to_u8())
+    for b in top { top_index.push(b) }
+    let priv0: Vec<u8> = Vec.new<u8>()
+    priv0.push(0x8B)
+    priv0.push(20)
+    priv0.push(0x8B)
+    priv0.push(21)
+    let priv1: Vec<u8> = Vec.new<u8>()
+    priv1.push(0x8B)
+    priv1.push(20)
+    priv1.push(0x8B)
+    priv1.push(21)
+    priv1.push(0x91)
+    priv1.push(19)
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(1)
+    out.push(0)
+    out.push(4)
+    out.push(4)
+    for b in name_index { out.push(b) }
+    for b in top_index { out.push(b) }
+    for b in string_index { out.push(b) }
+    for b in gsubrs { out.push(b) }
+    for b in charstrings { out.push(b) }
+    for b in fdselect { out.push(b) }
+    for b in fdarray { out.push(b) }
+    for b in priv0 { out.push(b) }
+    for b in priv1 { out.push(b) }
+    for b in subrs { out.push(b) }
+    out
+}
+
+fn ttf_test_cid_otto(format3: bool) -> Vec<u8> {
+    let cff = ttf_test_cid_cff(format3)
+    let head: Vec<u8> = Vec.filled(54, 0)
+    head[1] = 1
+    head[12] = 0x5F
+    head[13] = 0x0F
+    head[14] = 0x3C
+    head[15] = 0xF5
+    head[18] = 0x03
+    head[19] = 0xE8
+    let maxp: Vec<u8> = Vec.filled(6, 0)
+    maxp[2] = 0x50
+    maxp[5] = 2
+    let hhea: Vec<u8> = Vec.filled(36, 0)
+    hhea[1] = 1
+    hhea[4] = 0x03
+    hhea[5] = 0x20
+    hhea[6] = 0xFF
+    hhea[7] = 0x38
+    hhea[10] = 0x02
+    hhea[11] = 0x58
+    hhea[35] = 2
+    let hmtx: Vec<u8> = Vec.filled(8, 0)
+    hmtx[0] = 0x02
+    hmtx[1] = 0x58
+    hmtx[4] = 0x02
+    hmtx[5] = 0x58
+    let cmap: Vec<u8> = Vec.filled(44, 0)
+    cmap[3] = 1
+    cmap[5] = 3
+    cmap[7] = 1
+    cmap[11] = 12
+    cmap[13] = 4
+    cmap[15] = 32
+    cmap[19] = 4
+    cmap[21] = 4
+    cmap[23] = 1
+    cmap[27] = 0x41
+    cmap[28] = 0xFF
+    cmap[29] = 0xFF
+    cmap[33] = 0x41
+    cmap[34] = 0xFF
+    cmap[35] = 0xFF
+    cmap[36] = 0xFF
+    cmap[37] = 0xC0
+    cmap[39] = 1
+    let cff_off: u64 = 108
+    let cmap_off: u64 = cff_off + ((cff.len() + 3) / 4) * 4
+    let head_off: u64 = cmap_off + 44
+    let hhea_off: u64 = head_off + 56
+    let hmtx_off: u64 = hhea_off + 36
+    let maxp_off: u64 = hmtx_off + 8
+    let out: Vec<u8> = Vec.new<u8>()
+    ttf_test_u32(mut out, 0x4F54544F)
+    ttf_test_u16(mut out, 6)
+    ttf_test_u16(mut out, 0)
+    ttf_test_u16(mut out, 0)
+    ttf_test_u16(mut out, 0)
+    ttf_test_u32(mut out, 0x43464620)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, cff_off.to_u32())
+    ttf_test_u32(mut out, cff.len().to_u32())
+    ttf_test_u32(mut out, 0x636D6170)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, cmap_off.to_u32())
+    ttf_test_u32(mut out, 44)
+    ttf_test_u32(mut out, 0x68656164)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, head_off.to_u32())
+    ttf_test_u32(mut out, 54)
+    ttf_test_u32(mut out, 0x68686561)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, hhea_off.to_u32())
+    ttf_test_u32(mut out, 36)
+    ttf_test_u32(mut out, 0x686D7478)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, hmtx_off.to_u32())
+    ttf_test_u32(mut out, 8)
+    ttf_test_u32(mut out, 0x6D617870)
+    ttf_test_u32(mut out, 0)
+    ttf_test_u32(mut out, maxp_off.to_u32())
+    ttf_test_u32(mut out, 6)
+    for b in cff { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in cmap { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in head { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in hhea { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in hmtx { out.push(b) }
+    ttf_test_pad(mut out)
+    for b in maxp { out.push(b) }
+    ttf_test_pad(mut out)
+    out
+}
+
+test "ttf loads and renders a CID-keyed CFF font" {
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let data3 = ttf_test_cid_otto(true)
+    let f3 = load_ttf(data3)?
+    assert f3.units_per_em == 1000
+    assert f3.glyph_count == 2
+    let (w, h) = measure_ttf_text(f3, "A", 64.0)
+    assert w > 30 && w < 45
+    assert h > 55 && h < 70
+    let img = draw_ttf_text(ttf_test_canvas(64, 80), f3, "A", 4, 72, 64.0, black)
+    let (min_x, min_y, max_x, max_y, count) = ttf_test_ink_bbox(img)
+    assert count > 100
+    assert min_x >= 4
+    assert max_x <= 44
+    assert min_y >= 25
+    assert max_y <= 72
+    let data0 = ttf_test_cid_otto(false)
+    let f0 = load_ttf(data0)?
+    let (w0, h0) = measure_ttf_text(f0, "A", 64.0)
+    assert w0 == w
+    assert h0 == h
+    let img0 = draw_ttf_text(ttf_test_canvas(64, 80), f0, "A", 4, 72, 64.0, black)
+    assert ttf_test_ink_bbox(img0).4 == count
+}
+
+test "ttf loads and renders a real CFF OTF font" {
+    let data: Vec<u8> = provide { std.sys.Host } {
+        let paths: [str; 4] = [
+            "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf",
+            "/usr/share/fonts/opentype/urw-base35/NimbusRoman-Regular.otf",
+            "/usr/share/fonts/opentype/texgyre/texgyretermes-regular.otf",
+            "/usr/share/fonts/opentype/urw-base35/C059-Roman.otf",
+        ]
+        let found: Vec<u8> = Vec.new<u8>()
+        let i: u64 = 0
+        while i < 4 {
+            if found.is_empty() && (std.sys.Fs.exists(paths[i]) ?? false) {
+                let d = std.sys.Fs.read(paths[i]) ?? Vec.new<u8>()
+                if d.len() >= 4 && d[0] == 0x4F && d[1] == 0x54 && d[2] == 0x54 && d[3] == 0x4F {
+                    found = d
+                }
+            }
+            i += 1
+        }
+        found
+    }
+    if data.is_empty() { return }
+    let font = load_ttf(data)?
+    assert font.units_per_em >= 16
+    assert font.glyph_count > 50
+    assert font.ascent > 0
+    assert font.descent < 0
+    let (wa, ha) = measure_ttf_text(font, "A", 32.0)
+    assert wa > 3 && wa < 60
+    assert ha > 8 && ha < 80
+    let (wag, _) = measure_ttf_text(font, "Ag", 32.0)
+    assert wag > wa
+    let black = Rgba { r: 0, g: 0, b: 0, a: 255 }
+    let img = draw_ttf_text(ttf_test_canvas(160, 64), font, "Ag@B", 4, 48, 32.0, black)
+    let (_, _, max_x, max_y, count) = ttf_test_ink_bbox(img)
+    assert count > 40
+    assert max_x > 4
+    assert max_y > 10
+}
+
+test "ttf rejects malformed and CFF data" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    let r1: Result<TtfFont, Error> = try { .Ok(load_ttf(empty)?) } catch { err => .Err(err) }
+    assert r1.is_err()
+    let garbage = std.bytes.of_str("this is definitely not a font file")
+    let r2: Result<TtfFont, Error> = try { .Ok(load_ttf(garbage)?) } catch { err => .Err(err) }
+    assert r2.is_err()
+    let truncated: Vec<u8> = Vec.filled(12, 0u8)
+    truncated[0] = 0
+    truncated[1] = 1
+    truncated[2] = 0
+    truncated[3] = 0
+    truncated[5] = 5
+    let r3: Result<TtfFont, Error> = try { .Ok(load_ttf(truncated)?) } catch { err => .Err(err) }
+    assert r3.is_err()
+    let otto: Vec<u8> = Vec.filled(16, 0u8)
+    otto[0] = 0x4F
+    otto[1] = 0x54
+    otto[2] = 0x54
+    otto[3] = 0x4F
+    otto[5] = 1
+    let r4: Result<TtfFont, Error> = try { .Ok(load_ttf(otto)?) } catch { err => .Err(err) }
+    assert r4.is_err()
+}

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/mogrify.tap for in-place transformations.
+. "$(dirname "$0")/../common.sh"
+tap_plan 2
+
+"$MAGICK" -size 4x4 xc:red "$TMP/inplace.ppm" >/dev/null 2>&1
+"$MAGICK" mogrify -resize 50% "$TMP/inplace.ppm" >/dev/null 2>&1
+tap_eq "mogrify resizes in place" "2x2" \
+  "$(identify -format '%wx%h' "$TMP/inplace.ppm" 2>/dev/null)"
+
+"$MAGICK" -size 2x2 xc:white "$TMP/negate.ppm" >/dev/null 2>&1
+"$MAGICK" mogrify -negate "$TMP/negate.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/negate.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "mogrify negates in place" "0 0 0" "$pixel"
+
+tap_finish

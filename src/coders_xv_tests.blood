@@ -1,0 +1,63 @@
+namespace app
+
+test "xv rgb332 decode with comments" {
+    let file = std.bytes.of_str("P7 332\n# hello\n2 2\n")
+    file.push(0x00)
+    file.push(0xFF)
+    file.push(0x6C)
+    file.push(0x1B)
+    let img = decode_xv(file)?
+    assert img.w == 2 && img.h == 2
+    let a = px(img, 0, 0)
+    assert a.r == 0 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 255 && b.g == 255 && b.b == 255
+    // 0x6C = r 3, g 3, b 0
+    let c = px(img, 0, 1)
+    assert c.r == 109 && c.g == 109 && c.b == 0
+    // 0x1B = r 0, g 6, b 3
+    let d = px(img, 1, 1)
+    assert d.r == 0 && d.g == 218 && d.b == 255
+}
+
+test "xv encode decode round trip" {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 3, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 0, 1, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    set_px(mut dst, 1, 1, 3, Rgba { r: 109, g: 109, b: 0, a: 255 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 0, g: 218, b: 255, a: 255 })
+    let encoded = encode_xv(img)?
+    assert is_xv_thumbnail(encoded)
+    let back = decode_xv(encoded)?
+    assert back.w == 3 && back.h == 2
+    let red = px(back, 0, 0)
+    assert red.r == 255 && red.g == 0 && red.b == 0
+    let green = px(back, 1, 0)
+    assert green.r == 0 && green.g == 255 && green.b == 0
+    let blue = px(back, 2, 0)
+    assert blue.r == 0 && blue.g == 0 && blue.b == 255
+    let white = px(back, 0, 1)
+    assert white.r == 255 && white.g == 255 && white.b == 255
+    let mid = px(back, 1, 1)
+    assert mid.r == 109 && mid.g == 109 && mid.b == 0
+    let cyan = px(back, 2, 1)
+    assert cyan.r == 0 && cyan.g == 218 && cyan.b == 255
+}
+
+test "xv rejects other headers and short data" {
+    let notmagic = std.bytes.of_str("P6 332\n1 1\n")
+    let notmagic_outcome: Result<image.Image, Error> = try { .Ok(decode_xv(notmagic)?) } catch { err => .Err(err) }
+    assert notmagic_outcome is .Err(.Malformed)
+
+    let short = std.bytes.of_str("P7 332\n2 2\n")
+    short.push(0)
+    let short_outcome: Result<image.Image, Error> = try { .Ok(decode_xv(short)?) } catch { err => .Err(err) }
+    assert short_outcome is .Err(.Malformed)
+
+    let no_dims = std.bytes.of_str("P7 332\n# only a comment\n")
+    let no_dims_outcome: Result<image.Image, Error> = try { .Ok(decode_xv(no_dims)?) } catch { err => .Err(err) }
+    assert no_dims_outcome is .Err(.Malformed)
+}

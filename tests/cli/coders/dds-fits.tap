@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# DDS and FITS coder round trips.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/c.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.dds" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.dds" "$TMP/a-dds.ppm" >/dev/null 2>&1
+tap_run "DDS round trips" "$MAGICK" compare "$TMP/c.ppm" "$TMP/a-dds.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.fits" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.fits" "$TMP/a-fits.ppm" >/dev/null 2>&1
+tap_run "FITS round trips" "$MAGICK" compare "$TMP/c.ppm" "$TMP/a-fits.ppm"
+
+tap_eq "DDS dimensions" "64x64" "$(identify -format '%wx%h' "$TMP/a.dds" 2>/dev/null)"
+tap_eq "FITS dimensions" "64x64" "$(identify -format '%wx%h' "$TMP/a.fits" 2>/dev/null)"
+
+tap_finish

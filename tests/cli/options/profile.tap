@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# -profile / -intent ICC color management coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+PROFILE=$(find /usr/share/color/icc -type f \( -iname '*srgb*.icc' -o -iname '*srgb*.icm' \) 2>/dev/null | head -n 1)
+
+if [ -n "$PROFILE" ]; then
+  "$MAGICK" -size 4x3 xc:red "$TMP/in.png" >/dev/null 2>&1
+
+  if "$MAGICK" "$TMP/in.png" -profile "$PROFILE" "$TMP/out.png" >/dev/null 2>&1; then
+    tap_ok "single -profile converts from built-in sRGB"
+  else
+    tap_fail "single -profile converts from built-in sRGB" "profile: $PROFILE"
+  fi
+
+  tap_eq "single -profile keeps dimensions" "4x3" \
+    "$(identify -format '%wx%h' "$TMP/out.png" 2>/dev/null)"
+
+  if "$MAGICK" "$TMP/in.png" -profile "$PROFILE" -profile "$PROFILE" \
+      -intent relative "$TMP/out2.png" >/dev/null 2>&1; then
+    tap_ok "paired -profile and -intent convert source to destination"
+  else
+    tap_fail "paired -profile and -intent convert source to destination" "profile: $PROFILE"
+  fi
+else
+  tap_ok "single -profile converts from built-in sRGB (no system ICC profile, skipped)"
+  tap_ok "single -profile keeps dimensions (no system ICC profile, skipped)"
+  tap_ok "paired -profile and -intent convert source to destination (no system ICC profile, skipped)"
+fi
+
+tap_finish

@@ -1,0 +1,222 @@
+namespace app
+
+const DPX_HEADER_SIZE: u64 = 2048
+
+const DPX_DESC_LUMA: u8 = 6
+const DPX_DESC_RGB: u8 = 50
+const DPX_DESC_RGBA: u8 = 51
+
+fn dpx_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn dpx_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn dpx_scale10(code: u32) -> u8 {
+    ((code * 255 + 511) / 1023).to_u8()
+}
+
+fn dpx_scale8(value: u8) -> u32 {
+    (value.to_u32() * 1023 + 127) / 255
+}
+
+fn dpx_push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(0)
+        i += 1
+    }
+}
+
+/// Decode an uncompressed SME 268M DPX image.
+///
+/// Supported rasters: 10-bit packed RGB/RGBA (three 10-bit samples per
+/// big-endian 32-bit word, left justified) and 8-bit RGB/RGBA/Luma with
+/// 32-bit aligned rows, big-endian headers.
+pub fn decode_dpx(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 768 { fail .Malformed }
+    if bytes[0] != 0x53 || bytes[1] != 0x44 || bytes[2] != 0x50 || bytes[3] != 0x58 {
+        fail .UnsupportedFormat
+    }
+    let image_offset = dpx_u32_be(bytes, 4).to_u64()
+    let orientation = dpx_u16_be(bytes, 768)
+    if orientation > 7 { fail .Malformed }
+    let elements = dpx_u16_be(bytes, 770)
+    if elements < 1 || elements > 8 { fail .Malformed }
+    let w = dpx_u32_be(bytes, 772)
+    let h = dpx_u32_be(bytes, 776)
+    if w == 0 || h == 0 { fail .Malformed }
+    if w > 100_000 || h > 100_000 { fail .PixelLimit }
+    let total = w.to_u64() * h.to_u64()
+    if total > 268_435_456 { fail .PixelLimit }
+    let descriptor = bytes[800]
+    let bit_size = bytes[803]
+    let packing = dpx_u16_be(bytes, 804)
+    let encoding = dpx_u16_be(bytes, 806)
+    let element_offset = dpx_u32_be(bytes, 808).to_u64()
+    if encoding != 0 { fail .UnsupportedFormat }
+    if bit_size != 10 && bit_size != 8 { fail .UnsupportedFormat }
+    if bit_size == 10 {
+        if packing > 2 { fail .UnsupportedFormat }
+    } else if packing != 0 {
+        fail .UnsupportedFormat
+    }
+    let spp: u64 = 3
+    if descriptor == DPX_DESC_LUMA {
+        spp = 1
+    } else if descriptor == DPX_DESC_RGB {
+        spp = 3
+    } else if descriptor == DPX_DESC_RGBA {
+        spp = 4
+    } else {
+        fail .UnsupportedFormat
+    }
+    let data_at: u64 = if element_offset >= 768 && element_offset < bytes.len() {
+        element_offset
+    } else if image_offset >= 768 && image_offset < bytes.len() {
+        image_offset
+    } else {
+        fail .Malformed
+    }
+    let row_words = (spp * w.to_u64() + 2) / 3
+    let row_bytes: u64 = if bit_size == 10 {
+        row_words * 4
+    } else {
+        4 * ((spp * w.to_u64() + 3) / 4)
+    }
+    let raster_len = row_bytes * h.to_u64()
+    if data_at + raster_len > bytes.len() { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let y: u64 = 0
+    while y < h.to_u64() {
+        let row_at = data_at + y * row_bytes
+        let x: u64 = 0
+        while x < w.to_u64() {
+            let base = (y * w.to_u64() + x) * 4
+            if spp == 1 {
+                let sample = x
+                let value: u8 = if bit_size == 10 {
+                    let word_at = row_at + (sample / 3) * 4
+                    let word = dpx_u32_be(bytes, word_at)
+                    let shift = 22 - (sample % 3).to_u32() * 10
+                    dpx_scale10((word >> shift) & 0x3ff)
+                } else {
+                    bytes[row_at + sample]
+                }
+                dst[base] = value
+                dst[base + 1] = value
+                dst[base + 2] = value
+                dst[base + 3] = 255
+            } else {
+                let c: u64 = 0
+                while c < spp {
+                    let sample = x * spp + c
+                    let value: u8 = if bit_size == 10 {
+                        let word_at = row_at + (sample / 3) * 4
+                        let word = dpx_u32_be(bytes, word_at)
+                        let shift = 22 - (sample % 3).to_u32() * 10
+                        dpx_scale10((word >> shift) & 0x3ff)
+                    } else {
+                        bytes[row_at + sample]
+                    }
+                    dst[base + c] = value
+                    c += 1
+                }
+                if spp == 3 {
+                    dst[base + 3] = 255
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+/// Encode a minimal uncompressed 10-bit RGB (or RGBA when the image carries
+/// alpha) DPX with a standard 2048-byte big-endian header.
+pub fn encode_dpx(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let alpha = image_has_alpha(img)
+    let spp: u64 = if alpha { 4 } else { 3 }
+    let row_words = (spp * w + 2) / 3
+    let raster_len = row_words * 4 * h
+    let total_size = DPX_HEADER_SIZE + raster_len
+    let out = std.bytes.Bytes.with_capacity(total_size)
+    out.push_str("SDPX")
+    out.push_u32_be(DPX_HEADER_SIZE.to_u32())
+    out.push_str("V2.0")
+    dpx_push_zeros(mut out, 4)
+    out.push_u32_be(total_size.to_u32())
+    out.push_u32_be(0)
+    out.push_u32_be(1664)
+    out.push_u32_be(384)
+    out.push_u32_be(0)
+    dpx_push_zeros(mut out, 100)
+    dpx_push_zeros(mut out, 24)
+    dpx_push_zeros(mut out, 100)
+    dpx_push_zeros(mut out, 200)
+    dpx_push_zeros(mut out, 200)
+    out.push_u32_be(0xFFFF_FFFF)
+    dpx_push_zeros(mut out, 104)
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_byte(if alpha { DPX_DESC_RGBA } else { DPX_DESC_RGB })
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(10)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u32_be(DPX_HEADER_SIZE.to_u32())
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    dpx_push_zeros(mut out, 32)
+    let e: u64 = 1
+    while e < 8 {
+        dpx_push_zeros(mut out, 72)
+        e += 1
+    }
+    dpx_push_zeros(mut out, 52)
+    dpx_push_zeros(mut out, 256 + 384)
+    let y: u64 = 0
+    while y < h {
+        let word: u32 = 0
+        let in_word: u64 = 0
+        let x: u64 = 0
+        while x < w {
+            let base = (y * w + x) * 4
+            let c: u64 = 0
+            while c < spp {
+                let code = dpx_scale8(img.pixels[base + c])
+                let shift = 22 - (in_word * 10).to_u32()
+                word = word | (code << shift)
+                in_word += 1
+                if in_word == 3 {
+                    out.push_u32_be(word)
+                    word = 0
+                    in_word = 0
+                }
+                c += 1
+            }
+            x += 1
+        }
+        if in_word != 0 { out.push_u32_be(word) }
+        y += 1
+    }
+    out.into_vec()
+}

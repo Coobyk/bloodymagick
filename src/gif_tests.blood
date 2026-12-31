@@ -1,0 +1,242 @@
+namespace app
+
+priv fn gif_test_pattern() -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(4 * 3 * 4)
+    for y in 0..3u32 {
+        for x in 0..4u32 {
+            let c = if (x + y) % 3u32 == 0u32 {
+                Rgba { r: 255, g: 0, b: 0, a: 255 }
+            } else if (x + y) % 3u32 == 1u32 {
+                Rgba { r: 0, g: 255, b: 0, a: 255 }
+            } else {
+                Rgba { r: 0, g: 0, b: 255, a: 255 }
+            }
+            pixels.push(c.r)
+            pixels.push(c.g)
+            pixels.push(c.b)
+            pixels.push(c.a)
+        }
+    }
+    image.Image { w: 4, h: 3, pixels: pixels }
+}
+
+priv fn gif_test_rows() -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(5 * 5 * 4)
+    for y in 0..5u32 {
+        for _ in 0..5u32 {
+            pixels.push((y * 40).to_u8())
+            pixels.push((255 - y * 40).to_u8())
+            pixels.push((y * 17).to_u8())
+            pixels.push(255)
+        }
+    }
+    image.Image { w: 5, h: 5, pixels: pixels }
+}
+
+priv fn gif_test_bytes(values: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(values.len())
+    for b in values { out.push(b) }
+    out
+}
+
+test "gif lzw round trip" {
+    let data: Vec<u8> = Vec.with_capacity(512)
+    for i in 0..512u32 {
+        data.push(((i * 5 + 1) % 4u32).to_u8())
+    }
+    let packed = gif_lzw_pack(data, 2)
+    let decoded = gif_lzw_decode(packed, 2, 512)?
+    assert decoded.len() == 512
+    assert std.bytes.eq(decoded, data)
+}
+
+test "gif lzw round trip with dictionary reset" {
+    let data: Vec<u8> = Vec.with_capacity(20000)
+    let state: u64 = 0x1234_5678
+    for _ in 0..20000u64 {
+        state = (state * 1_103_515_245 + 12_345) & 0xffff_ffff
+        data.push(((state >> 16) & 255).to_u8())
+    }
+    let packed = gif_lzw_pack(data, 8)
+    let decoded = gif_lzw_decode(packed, 8, 20000)?
+    assert decoded.len() == 20000
+    assert std.bytes.eq(decoded, data)
+}
+
+test "gif single frame round trip" {
+    let frames: Vec<GifFrame> = Vec.new()
+    frames.push(GifFrame { image: gif_test_pattern(), delay_cs: 0, disposal: 0 })
+    let bytes = encode_gif(frames, false)?
+    let decoded = decode_gif(bytes)?
+    assert decoded.len() == 1
+    let count: u64 = 0
+    for f in decoded {
+        assert f.image.w == 4 && f.image.h == 3
+        let c0 = px(f.image, 0, 0)
+        let c1 = px(f.image, 1, 0)
+        let c2 = px(f.image, 2, 0)
+        assert c0.r == 255 && c0.g == 0
+        assert c1.g == 255 && c1.r == 0
+        assert c2.b == 255 && c2.r == 0
+        count += 1
+    }
+    assert count == 1
+}
+
+test "gif two frame round trip" {
+    let frames: Vec<GifFrame> = Vec.new()
+    frames.push(GifFrame { image: blank_image(4, 4, Rgba { r: 255, g: 0, b: 0, a: 255 }), delay_cs: 10, disposal: 1 })
+    frames.push(GifFrame { image: blank_image(4, 4, Rgba { r: 0, g: 0, b: 255, a: 255 }), delay_cs: 25, disposal: 0 })
+    let bytes = encode_gif(frames, false)?
+    let decoded = decode_gif(bytes)?
+    assert decoded.len() == 2
+    let i: u64 = 0
+    for f in decoded {
+        assert f.image.w == 4 && f.image.h == 4
+        if i == 0 {
+            assert f.delay_cs == 10 && f.disposal == 1
+            let c = px(f.image, 0, 0)
+            assert c.r == 255 && c.g == 0 && c.b == 0 && c.a == 255
+        } else {
+            assert f.delay_cs == 25 && f.disposal == 0
+            let c = px(f.image, 0, 0)
+            assert c.r == 0 && c.g == 0 && c.b == 255 && c.a == 255
+        }
+        i += 1
+    }
+}
+
+test "gif transparency round trip" {
+    let pixels: Vec<u8> = Vec.with_capacity(4 * 4 * 4)
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            if x < 2 {
+                pixels.push(10)
+                pixels.push(20)
+                pixels.push(30)
+                pixels.push(0)
+            } else {
+                pixels.push(200)
+                pixels.push(100)
+                pixels.push(50)
+                pixels.push(255)
+            }
+        }
+    }
+    let frames: Vec<GifFrame> = Vec.new()
+    frames.push(GifFrame { image: image.Image { w: 4, h: 4, pixels: pixels }, delay_cs: 5, disposal: 0 })
+    let bytes = encode_gif(frames, true)?
+    let decoded = decode_gif(bytes)?
+    assert decoded.len() == 1
+    let seen: u64 = 0
+    for f in decoded {
+        assert px(f.image, 0, 0).a == 0
+        assert px(f.image, 1, 3).a == 0
+        let c = px(f.image, 3, 3)
+        assert c.a == 255 && c.r == 200 && c.g == 100 && c.b == 50
+        seen += 1
+    }
+    assert seen == 1
+}
+
+test "gif interlace row order" {
+    assert gif_interlaced_row(0, 8) == 0
+    assert gif_interlaced_row(1, 8) == 4
+    assert gif_interlaced_row(2, 8) == 2
+    assert gif_interlaced_row(3, 8) == 6
+    assert gif_interlaced_row(4, 8) == 1
+    assert gif_interlaced_row(5, 8) == 3
+    assert gif_interlaced_row(6, 8) == 5
+    assert gif_interlaced_row(7, 8) == 7
+}
+
+test "gif interlace decode round trip" {
+    let frames: Vec<GifFrame> = Vec.new()
+    frames.push(GifFrame { image: gif_test_rows(), delay_cs: 0, disposal: 0 })
+    let bytes = encode_gif_with(frames, false, true)?
+    let decoded = decode_gif(bytes)?
+    assert decoded.len() == 1
+    for f in decoded {
+        assert f.image.w == 5 && f.image.h == 5
+        let c = px(f.image, 0, 4)
+        assert c.r == 160 && c.g == 95 && c.b == 68 && c.a == 255
+        let d = px(f.image, 4, 1)
+        assert d.r == 40 && d.g == 215 && d.b == 17 && d.a == 255
+    }
+}
+
+test "gif quantizes images with more than 256 colors" {
+    let pixels: Vec<u8> = Vec.with_capacity(32 * 32 * 4)
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            pixels.push((x * 8).to_u8())
+            pixels.push((y * 8).to_u8())
+            pixels.push(((x + y) * 4).to_u8())
+            pixels.push(255)
+        }
+    }
+    let frames: Vec<GifFrame> = Vec.new()
+    frames.push(GifFrame { image: image.Image { w: 32, h: 32, pixels: pixels }, delay_cs: 0, disposal: 0 })
+    let bytes = encode_gif(frames, false)?
+    let decoded = decode_gif(bytes)?
+    assert decoded.len() == 1
+    for f in decoded {
+        assert f.image.w == 32 && f.image.h == 32
+        assert px(f.image, 0, 0).a == 255
+        assert px(f.image, 31, 31).a == 255
+    }
+}
+
+test "gif single pixel matches ImageMagick layout" {
+    let frames: Vec<GifFrame> = Vec.new()
+    frames.push(GifFrame { image: blank_image(1, 1, Rgba { r: 255, g: 0, b: 0, a: 255 }), delay_cs: 0, disposal: 0 })
+    let got = encode_gif(frames, false)?
+    let want: [u8; 43] = [
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x01, 0x00, 0x01, 0x00,
+        0xf0, 0x00, 0x00,
+        0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x21, 0xf9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x02,
+        0x02, 0x44, 0x01, 0x00,
+        0x3b,
+    ]
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "gif output decodes with the image package" {
+    let frames: Vec<GifFrame> = Vec.new()
+    frames.push(GifFrame { image: gif_test_pattern(), delay_cs: 0, disposal: 0 })
+    let bytes = encode_gif(frames, false)?
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert decoded.w == 4 && decoded.h == 3
+    let c = px(decoded, 1, 0)
+    assert c.g == 255 && c.r == 0 && c.a == 255
+}
+
+test "image package gif encodes decode with our decoder" {
+    let bytes = image.gif_encode(gif_test_pattern())?
+    let decoded = decode_gif(bytes)?
+    assert decoded.len() == 1
+    for f in decoded {
+        let c = px(f.image, 2, 0)
+        assert c.b == 255 && c.r == 0 && c.a == 255
+    }
+}
+
+test "gif rejects malformed streams" {
+    let short = gif_test_bytes([71u8, 73, 70, 56, 57, 97])
+    let r1: Result<Vec<GifFrame>, Error> = try { .Ok(decode_gif(short)?) } catch { err => .Err(err) }
+    assert r1.is_err()
+    let bad_sig = gif_test_bytes([71u8, 73, 70, 57, 48, 97, 0, 0, 0, 0, 0, 0, 0])
+    let r2: Result<Vec<GifFrame>, Error> = try { .Ok(decode_gif(bad_sig)?) } catch { err => .Err(err) }
+    assert r2.is_err()
+    let zero_size = gif_test_bytes([71u8, 73, 70, 56, 57, 97, 0, 0, 0, 0, 0, 0, 0])
+    let r3: Result<Vec<GifFrame>, Error> = try { .Ok(decode_gif(zero_size)?) } catch { err => .Err(err) }
+    assert r3.is_err()
+    let truncated_palette = gif_test_bytes([71u8, 73, 70, 56, 57, 97, 2, 0, 2, 0, 0x80, 0, 0, 1, 2])
+    let r4: Result<Vec<GifFrame>, Error> = try { .Ok(decode_gif(truncated_palette)?) } catch { err => .Err(err) }
+    assert r4.is_err()
+}

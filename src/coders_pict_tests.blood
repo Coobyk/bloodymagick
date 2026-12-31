@@ -1,0 +1,160 @@
+namespace app
+
+fn pict_test_header(mut out: std.bytes.Bytes, w: u16, h: u16) {
+    let i: u64 = 0
+    while i < 512 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(h)
+    out.push_u16_be(w)
+    out.push_byte(0x00)
+    out.push_byte(0x11)
+    out.push_byte(0x02)
+    out.push_byte(0xff)
+}
+
+fn pict_test_bitmap_1bit() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(600)
+    pict_test_header(mut out, 2, 2)
+    out.push_u16_be(0x0090)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_byte(0x80)
+    out.push_byte(0x40)
+    out.push_u16_be(0x00ff)
+    out
+}
+
+fn pict_test_indexed() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(700)
+    pict_test_header(mut out, 2, 2)
+    out.push_u16_be(0x0098)
+    out.push_u16_be(0x8002)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0x00480000)
+    out.push_u32_be(0x00480000)
+    out.push_u16_be(3)
+    out.push_u16_be(8)
+    out.push_u16_be(1)
+    out.push_u16_be(8)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_u16_be(0xFF00)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0xFF00)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0xFF00)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(2)
+    out.push_u16_be(2)
+    out.push_u16_be(0)
+    out.push_byte(0)
+    out.push_byte(1)
+    out.push_byte(2)
+    out.push_byte(0)
+    out.push_u16_be(0x00ff)
+    out
+}
+
+test "pict rgb round trip" {
+    let img = blank_image(4, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 4, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 1, 0, 4, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut dst, 2, 0, 4, Rgba { r: 255, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 0, 1, 4, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut dst, 1, 1, 4, Rgba { r: 4, g: 5, b: 6, a: 255 })
+    set_px(mut dst, 2, 1, 4, Rgba { r: 7, g: 8, b: 9, a: 255 })
+    set_px(mut dst, 3, 1, 4, Rgba { r: 250, g: 240, b: 230, a: 255 })
+    let encoded = encode_pict(img)?
+    assert encoded[522] == 0x00 && encoded[523] == 0x11 && encoded[524] == 0x02 && encoded[525] == 0xff
+    let decoded = decode_pict(encoded)?
+    assert decoded.w == 4 && decoded.h == 2
+    let c = px(decoded, 1, 0)
+    assert c.r == 200 && c.g == 100 && c.b == 50 && c.a == 255
+    let d = px(decoded, 3, 1)
+    assert d.r == 250 && d.g == 240 && d.b == 230 && d.a == 255
+    let e = px(decoded, 2, 0)
+    assert e.r == 255 && e.g == 0 && e.b == 255
+}
+
+test "pict one pixel round trip" {
+    let img = blank_image(1, 1, Rgba { r: 33, g: 66, b: 99, a: 255 })
+    let decoded = decode_pict(encode_pict(img)?)?
+    assert decoded.w == 1 && decoded.h == 1
+    let c = px(decoded, 0, 0)
+    assert c.r == 33 && c.g == 66 && c.b == 99 && c.a == 255
+}
+
+test "pict bitmap 1bit decode" {
+    let payload = pict_test_bitmap_1bit()
+    let decoded = decode_pict(payload.into_vec())?
+    assert decoded.w == 2 && decoded.h == 2
+    let c = px(decoded, 0, 0)
+    assert c.r == 0 && c.g == 0 && c.b == 0 && c.a == 255
+    let d = px(decoded, 1, 0)
+    assert d.r == 255 && d.g == 255 && d.b == 255 && d.a == 255
+    let e = px(decoded, 0, 1)
+    assert e.r == 255 && e.g == 255 && e.b == 255
+    let f = px(decoded, 1, 1)
+    assert f.r == 0 && f.g == 0 && f.b == 0
+}
+
+test "pict indexed decode" {
+    let payload = pict_test_indexed()
+    let decoded = decode_pict(payload.into_vec())?
+    assert decoded.w == 2 && decoded.h == 2
+    let c = px(decoded, 0, 0)
+    assert c.r == 255 && c.g == 0 && c.b == 0 && c.a == 255
+    let d = px(decoded, 1, 0)
+    assert d.r == 0 && d.g == 255 && d.b == 0
+    let e = px(decoded, 0, 1)
+    assert e.r == 0 && e.g == 0 && e.b == 255
+    let f = px(decoded, 1, 1)
+    assert f.r == 255 && f.g == 0 && f.b == 0
+}
+
+test "pict rejects truncated" {
+    let bytes: [u8] = [0, 0, 0, 0]
+    let r: Result<image.Image, Error> = try { .Ok(decode_pict(bytes)?) } catch { err => .Err(err) }
+    assert r is .Err
+}

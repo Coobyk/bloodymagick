@@ -1,0 +1,522 @@
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum MorphOp {
+    Erode,
+    Dilate,
+    Open,
+    Close,
+    EdgeOut,
+    EdgeIn,
+    Smooth,
+    Gradient,
+    TopHat,
+    BottomHat,
+    Thinning,
+    Thicken,
+    Convolve,
+    Correlate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum KernelShape {
+    Square,
+    Disk,
+    Diamond,
+    Plus,
+    Cross,
+    Ring,
+    Octagon,
+}
+
+pub fn parse_morph_op(name: str) -> Option<MorphOp> {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "erode" { return Option.Some(MorphOp.Erode) }
+    if lower == "dilate" { return Option.Some(MorphOp.Dilate) }
+    if lower == "open" { return Option.Some(MorphOp.Open) }
+    if lower == "close" { return Option.Some(MorphOp.Close) }
+    if lower == "edgeout" || lower == "edge-out" || lower == "edge_out" { return Option.Some(MorphOp.EdgeOut) }
+    if lower == "edgein" || lower == "edge-in" || lower == "edge_in" { return Option.Some(MorphOp.EdgeIn) }
+    if lower == "smooth" { return Option.Some(MorphOp.Smooth) }
+    if lower == "gradient" { return Option.Some(MorphOp.Gradient) }
+    if lower == "tophat" || lower == "top-hat" || lower == "top_hat" { return Option.Some(MorphOp.TopHat) }
+    if lower == "bottomhat" || lower == "bottom-hat" || lower == "bottom_hat" { return Option.Some(MorphOp.BottomHat) }
+    if lower == "thinning" || lower == "thin" { return Option.Some(MorphOp.Thinning) }
+    if lower == "thicken" { return Option.Some(MorphOp.Thicken) }
+    if lower == "convolve" { return Option.Some(MorphOp.Convolve) }
+    if lower == "correlate" { return Option.Some(MorphOp.Correlate) }
+    Option.None
+}
+
+pub fn parse_kernel_shape(name: str) -> Option<KernelShape> {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "square" { return Option.Some(KernelShape.Square) }
+    if lower == "disk" { return Option.Some(KernelShape.Disk) }
+    if lower == "diamond" { return Option.Some(KernelShape.Diamond) }
+    if lower == "plus" { return Option.Some(KernelShape.Plus) }
+    if lower == "cross" { return Option.Some(KernelShape.Cross) }
+    if lower == "ring" { return Option.Some(KernelShape.Ring) }
+    if lower == "octagon" { return Option.Some(KernelShape.Octagon) }
+    Option.None
+}
+
+fn morph_clamp_index(value: i64, limit: u32) -> u32 {
+    if value < 0 { return 0 }
+    let max = limit.to_i64() - 1
+    if value > max { return max.to_u32() }
+    value.to_u32()
+}
+
+fn morph_kernel_contains(shape: KernelShape, dx: i64, dy: i64, radius: i64) -> bool {
+    let ax = if dx < 0 { -dx } else { dx }
+    let ay = if dy < 0 { -dy } else { dy }
+    let outer = if ax > ay { ax } else { ay }
+    match shape {
+        .Square => ax <= radius && ay <= radius,
+        .Disk => dx * dx + dy * dy <= radius * radius,
+        .Diamond => ax + ay <= radius,
+        .Plus => ax <= radius && ay <= radius && (ax == 0 || ay == 0),
+        .Cross => ax == ay && ax <= radius,
+        .Ring => outer <= radius && !(ax < radius && ay < radius),
+        .Octagon => ax <= radius && ay <= radius && (ax + ay) * 2 <= radius * 3,
+    }
+}
+
+fn morph_primitive(img: view image.Image, dilate: bool, shape: KernelShape, radius: u32) -> image.Image {
+    let r = radius.to_i64()
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let ch: u64 = 0
+            while ch < 4 {
+                let best: u8 = if dilate { 0 } else { 255 }
+                let dy: i64 = -r
+                while dy <= r {
+                    let dx: i64 = -r
+                    while dx <= r {
+                        if morph_kernel_contains(shape, dx, dy, r) {
+                            let sx = morph_clamp_index(x.to_i64() + dx, w)
+                            let sy = morph_clamp_index(y.to_i64() + dy, h)
+                            let v = img.pixels[(sy.to_u64() * w.to_u64() + sx.to_u64()) * 4 + ch]
+                            if dilate {
+                                if v > best { best = v }
+                            } else {
+                                if v < best { best = v }
+                            }
+                        }
+                        dx += 1
+                    }
+                    dy += 1
+                }
+                dst[base + ch] = best
+                ch += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn morph_iterate(img: view image.Image, dilate: bool, shape: KernelShape, radius: u32, iterations: u32) -> image.Image {
+    let cur = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    let k: u32 = 0
+    while k < iterations {
+        cur = morph_primitive(cur, dilate, shape, radius)
+        k += 1
+    }
+    cur
+}
+
+priv fn morph_sub(a: view image.Image, b: view image.Image) -> image.Image {
+    let count = a.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = if a.pixels[i] > b.pixels[i] { a.pixels[i] - b.pixels[i] } else { 0 }
+        i += 1
+    }
+    image.Image { w: a.w, h: a.h, pixels: move pixels }
+}
+
+fn morph_clone(img: view image.Image) -> image.Image {
+    image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+}
+
+fn morph_sample_fg(img: view image.Image, x: i64, y: i64, ch: u64) -> bool {
+    if x < 0 || y < 0 || x >= img.w.to_i64() || y >= img.h.to_i64() { return false }
+    img.pixels[(y.to_u64() * img.w.to_u64() + x.to_u64()) * 4 + ch] > 127
+}
+
+fn morph_thin_step(img: view image.Image, thicken: bool) -> image.Image {
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let ch: u64 = 0
+            while ch < 4 {
+                let value = img.pixels[base + ch]
+                let center_fg = value > 127
+                let flip = false
+                let want_center = !thicken
+                if center_fg == want_center {
+                    let xi = x.to_i64()
+                    let yi = y.to_i64()
+                    let dir: i64 = 0
+                    while dir < 4 && !flip {
+                        let ox: i64 = if dir == 1 { 1 } else if dir == 3 { -1 } else { 0 }
+                        let oy: i64 = if dir == 0 { -1 } else if dir == 2 { 1 } else { 0 }
+                        let tx: i64 = if dir == 0 || dir == 2 { 1 } else { 0 }
+                        let ty: i64 = if dir == 1 || dir == 3 { 1 } else { 0 }
+                        let ok = true
+                        let k: i64 = -1
+                        while k <= 1 {
+                            if morph_sample_fg(img, xi + ox + tx * k, yi + oy + ty * k, ch) != thicken {
+                                ok = false
+                            }
+                            if morph_sample_fg(img, xi - ox + tx * k, yi - oy + ty * k, ch) == thicken {
+                                ok = false
+                            }
+                            k += 1
+                        }
+                        if ok { flip = true }
+                        dir += 1
+                    }
+                }
+                if flip {
+                    dst[base + ch] = if thicken { 255 } else { 0 }
+                } else {
+                    dst[base + ch] = value
+                }
+                ch += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn morph_kernel_weight(kernel: [f64], kw: u32, kh: u32, ki: u32, kj: u32, convolve: bool) -> f64 {
+    if convolve {
+        return kernel[(kh - 1 - kj).to_u64() * kw.to_u64() + (kw - 1 - ki).to_u64()]
+    }
+    kernel[kj.to_u64() * kw.to_u64() + ki.to_u64()]
+}
+
+pub fn apply_morphology_kernel_op(img: view image.Image, op: MorphOp, kernel: [f64], kw: u32, kh: u32, bias: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if kw == 0 || kh == 0 { fail .Malformed }
+    if kernel.len() != kw.to_u64() * kh.to_u64() { fail .Malformed }
+    let convolve: bool = if op is .Convolve {
+        true
+    } else if op is .Correlate {
+        false
+    } else {
+        fail .Malformed
+    }
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let ax = (kw / 2).to_i64()
+    let ay = (kh / 2).to_i64()
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let ch: u64 = 0
+            while ch < 4 {
+                let acc: f64 = bias
+                let kj: u32 = 0
+                while kj < kh {
+                    let ki: u32 = 0
+                    while ki < kw {
+                        let weight = morph_kernel_weight(kernel, kw, kh, ki, kj, convolve)
+                        let sx = morph_clamp_index(x.to_i64() + ki.to_i64() - ax, w)
+                        let sy = morph_clamp_index(y.to_i64() + kj.to_i64() - ay, h)
+                        let v = img.pixels[(sy.to_u64() * w.to_u64() + sx.to_u64()) * 4 + ch].to_f64()
+                        acc += weight * v
+                        ki += 1
+                    }
+                    kj += 1
+                }
+                let clamped = std.f64.clamp(acc, 0.0, 255.0)
+                let rounded = if clamped >= 0.0 { clamped + 0.5 } else { clamped - 0.5 }
+                dst[base + ch] = rounded.to_u8()
+                ch += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+priv fn apply_morphology_kernel(img: view image.Image, kernel: [f64], kw: u32, kh: u32, bias: f64) -> image.Image fails { Error } {
+    apply_morphology_kernel_op(img, MorphOp.Correlate, kernel, kw, kh, bias)?
+}
+
+fn morph_default_kernel() -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(9)
+    let i: u32 = 0
+    while i < 9 {
+        out.push(1.0 / 9.0)
+        i += 1
+    }
+    out
+}
+
+pub fn apply_morphology(img: view image.Image, op: MorphOp, shape: KernelShape, radius: u32, iterations: u32) -> image.Image fails { Error } {
+    validate_image(img)?
+    if iterations == 0 {
+        return morph_clone(img)
+    }
+    match op {
+        .Thinning => {
+            let cur = morph_clone(img)
+            let k: u32 = 0
+            while k < iterations {
+                cur = morph_thin_step(cur, false)
+                k += 1
+            }
+            cur
+        }
+        .Thicken => {
+            let cur = morph_clone(img)
+            let k: u32 = 0
+            while k < iterations {
+                cur = morph_thin_step(cur, true)
+                k += 1
+            }
+            cur
+        }
+        .Convolve => {
+            let kernel = morph_default_kernel()
+            let kslice = kernel.slice(0, kernel.len())
+            apply_morphology_kernel_op(img, MorphOp.Convolve, kslice, 3, 3, 0.0)?
+        }
+        .Correlate => {
+            let kernel = morph_default_kernel()
+            let kslice = kernel.slice(0, kernel.len())
+            apply_morphology_kernel_op(img, MorphOp.Correlate, kslice, 3, 3, 0.0)?
+        }
+        _ => {
+            if radius == 0 {
+                return morph_clone(img)
+            }
+            match op {
+                .Erode => morph_iterate(img, false, shape, radius, iterations),
+                .Dilate => morph_iterate(img, true, shape, radius, iterations),
+                .Open => {
+                    let eroded = morph_iterate(img, false, shape, radius, iterations)
+                    morph_iterate(eroded, true, shape, radius, iterations)
+                }
+                .Close => {
+                    let dilated = morph_iterate(img, true, shape, radius, iterations)
+                    morph_iterate(dilated, false, shape, radius, iterations)
+                }
+                .EdgeOut => {
+                    let dilated = morph_iterate(img, true, shape, radius, iterations)
+                    morph_sub(dilated, img)
+                }
+                .EdgeIn => {
+                    let eroded = morph_iterate(img, false, shape, radius, iterations)
+                    morph_sub(img, eroded)
+                }
+                .Smooth => {
+                    let opened = morph_iterate(
+                        morph_iterate(img, false, shape, radius, iterations),
+                        true,
+                        shape,
+                        radius,
+                        iterations,
+                    )
+                    morph_iterate(
+                        morph_iterate(opened, true, shape, radius, iterations),
+                        false,
+                        shape,
+                        radius,
+                        iterations,
+                    )
+                }
+                .Gradient => {
+                    let dilated = morph_iterate(img, true, shape, radius, iterations)
+                    let eroded = morph_iterate(img, false, shape, radius, iterations)
+                    morph_sub(dilated, eroded)
+                }
+                .TopHat => {
+                    let opened = morph_iterate(
+                        morph_iterate(img, false, shape, radius, iterations),
+                        true,
+                        shape,
+                        radius,
+                        iterations,
+                    )
+                    morph_sub(img, opened)
+                }
+                .BottomHat => {
+                    let closed = morph_iterate(
+                        morph_iterate(img, true, shape, radius, iterations),
+                        false,
+                        shape,
+                        radius,
+                        iterations,
+                    )
+                    morph_sub(closed, img)
+                }
+                _ => fail .Malformed,
+            }
+        }
+    }
+}
+
+priv fn apply_erode(img: view image.Image, shape: KernelShape, radius: u32, iterations: u32) -> image.Image fails { Error } {
+    apply_morphology(img, MorphOp.Erode, shape, radius, iterations)?
+}
+
+priv fn apply_dilate(img: view image.Image, shape: KernelShape, radius: u32, iterations: u32) -> image.Image fails { Error } {
+    apply_morphology(img, MorphOp.Dilate, shape, radius, iterations)?
+}
+
+priv fn apply_open(img: view image.Image, shape: KernelShape, radius: u32, iterations: u32) -> image.Image fails { Error } {
+    apply_morphology(img, MorphOp.Open, shape, radius, iterations)?
+}
+
+priv fn apply_close(img: view image.Image, shape: KernelShape, radius: u32, iterations: u32) -> image.Image fails { Error } {
+    apply_morphology(img, MorphOp.Close, shape, radius, iterations)?
+}
+
+pub struct Component {
+    pub label: u32,
+    pub area: u64,
+    pub min_x: u32,
+    pub min_y: u32,
+    pub max_x: u32,
+    pub max_y: u32,
+    pub centroid_x: f64,
+    pub centroid_y: f64,
+    pub mean_r: f64,
+    pub mean_g: f64,
+    pub mean_b: f64,
+    pub mean_a: f64,
+}
+
+pub struct ComponentMap {
+    pub labels: Vec<u32>,
+    pub components: Vec<Component>,
+}
+
+pub fn connected_components(img: view image.Image, connectivity: u8, fuzz: f64) -> ComponentMap fails { Error } {
+    validate_image(img)?
+    if connectivity != 4 && connectivity != 8 { fail .Malformed }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let total = w * h
+    let labels: Vec<u32> = Vec.filled(total, 0)
+    let marked = labels.slice_mut(0, total)
+    let components: Vec<Component> = Vec.new()
+    let next_label: u32 = 0
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let idx = y.to_u64() * w + x.to_u64()
+            if marked[idx] == 0 {
+                next_label += 1
+                let seed = px(img, x, y)
+                marked[idx] = next_label
+                let queue: Vec<u64> = Vec.with_capacity(16)
+                queue.push(idx)
+                let head: u64 = 0
+                let area: u64 = 0
+                let sum_x: u64 = 0
+                let sum_y: u64 = 0
+                let sum_r: u64 = 0
+                let sum_g: u64 = 0
+                let sum_b: u64 = 0
+                let sum_a: u64 = 0
+                let min_x: u32 = x
+                let min_y: u32 = y
+                let max_x: u32 = x
+                let max_y: u32 = y
+                while head < queue.len() {
+                    let cur = queue[head]
+                    head += 1
+                    let cx = (cur % w).to_u32()
+                    let cy = (cur / w).to_u32()
+                    let c = px(img, cx, cy)
+                    area += 1
+                    sum_x += cx.to_u64()
+                    sum_y += cy.to_u64()
+                    sum_r += c.r.to_u64()
+                    sum_g += c.g.to_u64()
+                    sum_b += c.b.to_u64()
+                    sum_a += c.a.to_u64()
+                    if cx < min_x { min_x = cx }
+                    if cx > max_x { max_x = cx }
+                    if cy < min_y { min_y = cy }
+                    if cy > max_y { max_y = cy }
+                    let dy: i64 = -1
+                    while dy <= 1 {
+                        let dx: i64 = -1
+                        while dx <= 1 {
+                            let skip = dx == 0 && dy == 0
+                            let diagonal = dx != 0 && dy != 0
+                            if !skip && (connectivity == 8 || !diagonal) {
+                                let nx = cx.to_i64() + dx
+                                let ny = cy.to_i64() + dy
+                                if nx >= 0 && nx < w.to_i64() && ny >= 0 && ny < h.to_i64() {
+                                    let nidx = ny.to_u64() * w + nx.to_u64()
+                                    if marked[nidx] == 0 {
+                                        let np = px(img, nx.to_u32(), ny.to_u32())
+                                        if within_fuzz(seed, np, fuzz) {
+                                            marked[nidx] = next_label
+                                            queue.push(nidx)
+                                        }
+                                    }
+                                }
+                            }
+                            dx += 1
+                        }
+                        dy += 1
+                    }
+                }
+                let denom = area.to_f64()
+                components.push(Component {
+                    label: next_label,
+                    area: area,
+                    min_x: min_x,
+                    min_y: min_y,
+                    max_x: max_x,
+                    max_y: max_y,
+                    centroid_x: sum_x.to_f64() / denom,
+                    centroid_y: sum_y.to_f64() / denom,
+                    mean_r: sum_r.to_f64() / denom,
+                    mean_g: sum_g.to_f64() / denom,
+                    mean_b: sum_b.to_f64() / denom,
+                    mean_a: sum_a.to_f64() / denom,
+                })
+            }
+            x += 1
+        }
+        y += 1
+    }
+    ComponentMap { labels: move labels, components: move components }
+}

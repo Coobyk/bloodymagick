@@ -1,0 +1,288 @@
+namespace app
+
+priv const WEBP_TEST_LOSSLESS_HEX: str = "524946468400000057454250565038580a00000002000000030000030000414e494d06000000ffffffff0200414e4d4628000000000000000000030000030000f40100025650384c0f0000002f03c000000710fd8ffe0722a2ff0100414e4d4628000000000000000000030000030000f40100005650384c0f0000002f03c000000710d1fffe0722a2ff0100"
+
+priv const WEBP_TEST_LOSSY_HEX: str = "52494646c000000057454250565038580a00000002000000030000030000414e494d06000000ffffffff0200414e4d4648000000000000000000030000030000f40100025650382030000000d001009d012a0400040002003425a00274ba01f80003b000fef0c40bff20b96175c8d7ff203fe407fc80fff8f2000000414e4d4644000000000000000000030000030000f4010000565038202c0000009401009d012a0400040000003425a00274ba00039800fef9936fff901fff901fff901fff203fe2177b203000"
+
+priv const WEBP_TEST_ALPHA_HEX: str = "52494646ce00000057454250565038580a00000012000000030000030000414e494d06000000ffffffff0000414e4d4656000000000000000000010000010000e8030003414c5048050000000080808080005650382030000000d001009d012a0200020002003425a00274ba01f80003b000fef0c40bff20b96175c8d7ff203fe407fc80fff8f2000000414e4d4644000000010000010000010000010000e8030000565038202c0000009401009d012a0200020000003425a00274ba00039800fef9936fff901fff901fff901fff203fe2177b203000"
+
+priv fn webp_hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    c - 'A' + 10
+}
+
+priv fn webp_hex_bytes(hex: str) -> Vec<u8> {
+    let text = std.bytes.of_str(hex)
+    let out: Vec<u8> = Vec.with_capacity(text.len() / 2)
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        let hi = webp_hex_digit(text[i])
+        let lo = webp_hex_digit(text[i + 1])
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn webp_test_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+    out.push_str(tag)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    if payload.len() & 1 != 0 { out.push_byte(0) }
+}
+
+priv fn webp_test_animation(canvas_w: u32, canvas_h: u32, loop_count: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("RIFF")
+    out.push_u32_le(0)
+    out.push_str("WEBP")
+    let vp8x: [u8; 10] = [
+        0x02, 0x00, 0x00, 0x00,
+        ((canvas_w - 1) & 255).to_u8(),
+        (((canvas_w - 1) >> 8) & 255).to_u8(),
+        (((canvas_w - 1) >> 16) & 255).to_u8(),
+        ((canvas_h - 1) & 255).to_u8(),
+        (((canvas_h - 1) >> 8) & 255).to_u8(),
+        (((canvas_h - 1) >> 16) & 255).to_u8(),
+    ]
+    webp_test_chunk(mut out, "VP8X", vp8x)
+    let anim: [u8; 6] = [0, 0, 0, 0, (loop_count & 255).to_u8(), (loop_count >> 8).to_u8()]
+    webp_test_chunk(mut out, "ANIM", anim)
+    out
+}
+
+priv fn webp_test_add_frame(
+    mut out: std.bytes.Bytes,
+    encoded: [u8],
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    duration: u32,
+    dispose: u8,
+    blend: bool,
+) {
+    let vp8l = encoded[12..encoded.len()]
+    let payload_len = 16 + vp8l.len()
+    out.push_str("ANMF")
+    out.push_u32_le(payload_len.to_u32())
+    out.push_byte(((x / 2) & 255).to_u8())
+    out.push_byte((((x / 2) >> 8) & 255).to_u8())
+    out.push_byte((((x / 2) >> 16) & 255).to_u8())
+    out.push_byte(((y / 2) & 255).to_u8())
+    out.push_byte((((y / 2) >> 8) & 255).to_u8())
+    out.push_byte((((y / 2) >> 16) & 255).to_u8())
+    out.push_byte(((w - 1) & 255).to_u8())
+    out.push_byte((((w - 1) >> 8) & 255).to_u8())
+    out.push_byte((((w - 1) >> 16) & 255).to_u8())
+    out.push_byte(((h - 1) & 255).to_u8())
+    out.push_byte((((h - 1) >> 8) & 255).to_u8())
+    out.push_byte((((h - 1) >> 16) & 255).to_u8())
+    out.push_byte((duration & 255).to_u8())
+    out.push_byte(((duration >> 8) & 255).to_u8())
+    out.push_byte(((duration >> 16) & 255).to_u8())
+    out.push_byte((if dispose != 0 { 1u8 } else { 0u8 }) | (if blend { 0u8 } else { 2u8 }))
+    out.push_bytes(vp8l)
+    if payload_len & 1 != 0 { out.push_byte(0) }
+}
+
+test "webp animation decodes an ImageMagick lossless fixture" {
+    let data = webp_hex_bytes(WEBP_TEST_LOSSLESS_HEX)
+    assert data.len() == 140
+    assert is_animated_webp(data)
+    let anim = decode_webp_animation(data)?
+    assert anim.width == 4 && anim.height == 4
+    assert anim.loop_count == 2
+    assert anim.frames.len() == 2
+    let i: u64 = 0
+    for f in anim.frames {
+        assert f.image.w == 4 && f.image.h == 4
+        assert f.delay_ms == 500
+        assert f.disposal == 0
+        let c = px(f.image, 0, 0)
+        if i == 0 {
+            assert c.r == 255 && c.g == 0 && c.b == 0 && c.a == 255
+        } else {
+            assert c.r == 0 && c.g == 0 && c.b == 255 && c.a == 255
+        }
+        i += 1
+    }
+}
+
+test "webp animation decodes an ImageMagick lossy fixture" {
+    let data = webp_hex_bytes(WEBP_TEST_LOSSY_HEX)
+    assert data.len() == 200
+    assert is_animated_webp(data)
+    let frames = decode_webp_animation(data)?.frames
+    assert frames.len() == 2
+    let i: u64 = 0
+    for f in frames {
+        assert f.image.w == 4 && f.image.h == 4
+        assert f.delay_ms == 500
+        let c = px(f.image, 0, 0)
+        assert c.a == 255
+        if i == 0 {
+            assert c.r > 200 && c.g < 60 && c.b < 60
+        } else {
+            assert c.b > 200 && c.r < 60 && c.g < 60
+        }
+        i += 1
+    }
+}
+
+test "webp animation decodes a lossy fixture with ALPH chunks" {
+    let data = webp_hex_bytes(WEBP_TEST_ALPHA_HEX)
+    assert data.len() == 214
+    assert is_animated_webp(data)
+    let anim = decode_webp_animation(data)?
+    assert anim.width == 4 && anim.height == 4
+    assert anim.loop_count == 0
+    assert anim.frames.len() == 2
+    let f0 = anim.frames[0]
+    assert f0.delay_ms == 1000 && f0.disposal == 1
+    let red = px(f0.image, 0, 0)
+    assert red.r > 200 && red.g < 60 && red.b < 60
+    assert red.a >= 120 && red.a <= 135
+    let f1 = anim.frames[1]
+    assert f1.delay_ms == 1000 && f1.disposal == 0
+    let cleared = px(f1.image, 0, 0)
+    assert cleared.a == 0
+    let blue = px(f1.image, 2, 2)
+    assert blue.b > 200 && blue.r < 60 && blue.g < 60 && blue.a == 255
+}
+
+test "webp animation composites offsets, blending, and disposal" {
+    let out = webp_test_animation(4, 4, 0)
+    let red = image.webp_encode(blank_image(2, 2, Rgba { r: 255, g: 0, b: 0, a: 255 }))?
+    let green = image.webp_encode(blank_image(2, 2, Rgba { r: 0, g: 255, b: 0, a: 128 }))?
+    let blue = image.webp_encode(blank_image(2, 2, Rgba { r: 0, g: 0, b: 255, a: 128 }))?
+    webp_test_add_frame(mut out, red, 0, 0, 2, 2, 100, 1, false)
+    webp_test_add_frame(mut out, green, 2, 0, 2, 2, 200, 0, false)
+    webp_test_add_frame(mut out, blue, 2, 0, 2, 2, 300, 0, true)
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    let data = out.into_vec()
+    assert is_animated_webp(data)
+    let anim = decode_webp_animation(data)?
+    assert anim.width == 4 && anim.height == 4
+    assert anim.frames.len() == 3
+    let f0 = anim.frames[0]
+    assert f0.delay_ms == 100 && f0.disposal == 1
+    let p0 = px(f0.image, 0, 0)
+    assert p0.r == 255 && p0.g == 0 && p0.b == 0 && p0.a == 255
+    let hole = px(f0.image, 3, 3)
+    assert hole.a == 0
+    let f1 = anim.frames[1]
+    assert f1.delay_ms == 200 && f1.disposal == 0
+    let disposed = px(f1.image, 0, 0)
+    assert disposed.a == 0
+    let overwritten = px(f1.image, 2, 0)
+    assert overwritten.r == 0 && overwritten.g == 255 && overwritten.b == 0 && overwritten.a == 128
+    let f2 = anim.frames[2]
+    assert f2.delay_ms == 300
+    let blended = px(f2.image, 2, 0)
+    assert blended.r == 0 && blended.g == 84 && blended.b == 169 && blended.a == 192
+    let outside = px(f2.image, 3, 3)
+    assert outside.a == 0
+}
+
+test "webp animation disposal clears the previous frame rectangle" {
+    let out = webp_test_animation(4, 4, 0)
+    let red = image.webp_encode(blank_image(2, 2, Rgba { r: 255, g: 0, b: 0, a: 255 }))?
+    let blue = image.webp_encode(blank_image(1, 1, Rgba { r: 0, g: 0, b: 255, a: 255 }))?
+    webp_test_add_frame(mut out, red, 0, 0, 2, 2, 100, 1, false)
+    webp_test_add_frame(mut out, blue, 0, 0, 1, 1, 100, 0, false)
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    let data = out.into_vec()
+    let frames = decode_webp_animation(data)?.frames
+    assert frames.len() == 2
+    let f1 = frames[1]
+    let kept = px(f1.image, 0, 0)
+    assert kept.b == 255 && kept.a == 255
+    let cleared = px(f1.image, 1, 1)
+    assert cleared.r == 0 && cleared.g == 0 && cleared.b == 0 && cleared.a == 0
+}
+
+test "webp animation detects still images and rejects malformed data" {
+    let still = image.webp_encode(blank_image(2, 2, Rgba { r: 10, g: 20, b: 30, a: 255 }))?
+    assert !is_animated_webp(still)
+    let r1: Result<WebpAnimation, Error> = try { .Ok(decode_webp_animation(still)?) } catch { err => .Err(err) }
+    assert r1 is .Err(.Malformed)
+    let full = webp_hex_bytes(WEBP_TEST_LOSSLESS_HEX)
+    let truncated: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64u64 { truncated.push(full[i]) }
+    assert !is_animated_webp(truncated)
+    let r2: Result<WebpAnimation, Error> = try { .Ok(decode_webp_animation(truncated)?) } catch { err => .Err(err) }
+    assert r2 is .Err(.Malformed)
+    let empty: Vec<u8> = Vec.new()
+    let r3: Result<WebpAnimation, Error> = try { .Ok(decode_webp_animation(empty)?) } catch { err => .Err(err) }
+    assert r3 is .Err(.Malformed)
+}
+
+test "webp animation encoder round trips opaque frames" {
+    let frames: Vec<WebpFrame> = Vec.new()
+    frames.push(WebpFrame {
+        image: blank_image(4, 4, Rgba { r: 255, g: 0, b: 0, a: 255 })
+        delay_ms: 100
+        disposal: 0
+    })
+    frames.push(WebpFrame {
+        image: blank_image(4, 4, Rgba { r: 0, g: 0, b: 255, a: 255 })
+        delay_ms: 250
+        disposal: 0
+    })
+    let data = encode_webp_animation(frames, 4, 4, 3)?
+    assert is_animated_webp(data)
+    let anim = decode_webp_animation(data)?
+    assert anim.width == 4 && anim.height == 4
+    assert anim.loop_count == 3
+    assert anim.frames.len() == 2
+    let f0 = anim.frames[0]
+    assert f0.delay_ms == 100 && f0.disposal == 0
+    let red = px(f0.image, 0, 0)
+    assert red.r == 255 && red.g == 0 && red.b == 0 && red.a == 255
+    let f1 = anim.frames[1]
+    assert f1.delay_ms == 250 && f1.disposal == 0
+    let blue = px(f1.image, 0, 0)
+    assert blue.r == 0 && blue.g == 0 && blue.b == 255 && blue.a == 255
+}
+
+test "webp animation encoder preserves alpha frames" {
+    let image0 = blank_image(3, 2, Rgba { r: 10, g: 20, b: 30, a: 128 })
+    let image1 = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let frames: Vec<WebpFrame> = Vec.new()
+    frames.push(WebpFrame { image: image0, delay_ms: 50, disposal: 0 })
+    frames.push(WebpFrame { image: image1, delay_ms: 50, disposal: 0 })
+    let data = encode_webp_animation(frames, 3, 2, 0)?
+    assert data[20] & 0x10 != 0
+    let anim = decode_webp_animation(data)?
+    assert anim.width == 3 && anim.height == 2
+    assert anim.loop_count == 0
+    assert anim.frames.len() == 2
+    let p0 = px(anim.frames[0].image, 2, 1)
+    assert p0.r == 10 && p0.g == 20 && p0.b == 30 && p0.a == 128
+    let p1 = px(anim.frames[1].image, 2, 1)
+    assert p1.a == 0
+}
+
+test "webp animation encoder rejects empty frames and oversized frames" {
+    let empty: Vec<WebpFrame> = Vec.new()
+    let r1: Result<Vec<u8>, Error> = try { .Ok(encode_webp_animation(empty, 4, 4, 0)?) } catch { err => .Err(err) }
+    assert r1 is .Err(.Malformed)
+    let frames: Vec<WebpFrame> = Vec.new()
+    frames.push(WebpFrame {
+        image: blank_image(5, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+        delay_ms: 100
+        disposal: 0
+    })
+    let r2: Result<Vec<u8>, Error> = try { .Ok(encode_webp_animation(frames, 4, 4, 0)?) } catch { err => .Err(err) }
+    assert r2 is .Err(.Malformed)
+    let zero_frames: Vec<WebpFrame> = Vec.new()
+    zero_frames.push(WebpFrame {
+        image: blank_image(1, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+        delay_ms: 100
+        disposal: 0
+    })
+    let r3: Result<Vec<u8>, Error> = try { .Ok(encode_webp_animation(zero_frames, 0, 4, 0)?) } catch { err => .Err(err) }
+    assert r3 is .Err(.PixelLimit)
+}

@@ -1,0 +1,349 @@
+namespace app
+
+//
+// Wave, swirl, implode, shade and shear effects, following
+// MagickCore/visual-effects.c (WaveImage, SwirlImage, ImplodeImage) and
+// MagickCore/shear.c (ShearImage), plus MagickCore/effect.c (ShadeImage).
+//
+// Sampling uses the same convention as ops_distort.blood: pixel-centre
+// coordinates with bilinear interpolation, and samples outside the source by
+// more than half a pixel take the virtual-pixel colour `bg` (with a half-pixel
+// fringe blending into `bg`).
+//
+// Viewports:
+//   wave    - height grows to ceil(h + 2*|amplitude|), width unchanged,
+//             matching ImageMagick's WaveImage.
+//   swirl   - input dimensions preserved.
+//   implode - input dimensions preserved.
+//   shade   - input dimensions preserved; output is greyscale (RGB set to the
+//             shaded intensity) with the source alpha copied, matching the
+//             `-shade` CLI operator.
+//   shear   - output dimensions are the bounding box of the sheared image,
+//             matching ImageMagick's ShearImage:
+//             out_w = floor(w + |tan(x)|*h + 0.5)
+//             out_h = floor(h + |tan(y)|*out_w + 0.5)
+//
+// `phase` in apply_wave is in degrees and is added to the sine argument.
+//
+
+fn effects_lerp(a: u8, b: u8, t: f64) -> f64 {
+    a.to_f64() + (b.to_f64() - a.to_f64()) * t
+}
+
+fn effects_sample(img: view image.Image, fx: f64, fy: f64, bg: Rgba) -> Rgba {
+    if !(fx >= -0.5) || !(fy >= -0.5) || fx > img.w.to_f64() - 0.5 || fy > img.h.to_f64() - 0.5 {
+        return bg
+    }
+    let x0f = std.f64.floor(fx)
+    let y0f = std.f64.floor(fy)
+    let x0 = x0f.to_i64()
+    let y0 = y0f.to_i64()
+    let x1 = x0 + 1
+    let y1 = y0 + 1
+    let tx = fx - x0f
+    let ty = fy - y0f
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    let c00 = if x0 < 0 || y0 < 0 || x0 >= w || y0 >= h { bg } else { px(img, x0.to_u32(), y0.to_u32()) }
+    let c10 = if x1 < 0 || y0 < 0 || x1 >= w || y0 >= h { bg } else { px(img, x1.to_u32(), y0.to_u32()) }
+    let c01 = if x0 < 0 || y1 < 0 || x0 >= w || y1 >= h { bg } else { px(img, x0.to_u32(), y1.to_u32()) }
+    let c11 = if x1 < 0 || y1 < 0 || x1 >= w || y1 >= h { bg } else { px(img, x1.to_u32(), y1.to_u32()) }
+    let r_top = effects_lerp(c00.r, c10.r, tx)
+    let g_top = effects_lerp(c00.g, c10.g, tx)
+    let b_top = effects_lerp(c00.b, c10.b, tx)
+    let a_top = effects_lerp(c00.a, c10.a, tx)
+    let r_bot = effects_lerp(c01.r, c11.r, tx)
+    let g_bot = effects_lerp(c01.g, c11.g, tx)
+    let b_bot = effects_lerp(c01.b, c11.b, tx)
+    let a_bot = effects_lerp(c01.a, c11.a, tx)
+    Rgba {
+        r: clamp_channel(r_top + (r_bot - r_top) * ty),
+        g: clamp_channel(g_top + (g_bot - g_top) * ty),
+        b: clamp_channel(b_top + (b_bot - b_top) * ty),
+        a: clamp_channel(a_top + (a_bot - a_top) * ty),
+    }
+}
+
+fn effects_fill_bg(w: u32, h: u32, bg: Rgba) -> image.Image {
+    let count = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let at: u64 = 0
+    while at < count {
+        dst[at] = bg.r
+        dst[at + 1] = bg.g
+        dst[at + 2] = bg.b
+        dst[at + 3] = bg.a
+        at += 4
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn effects_valid(img: view image.Image) -> bool {
+    img.w != 0 && img.h != 0 && img.pixels.len() == img.w.to_u64() * img.h.to_u64() * 4
+}
+
+fn effects_warp_scale_x(w: u32, h: u32) -> f64 {
+    if w < h { h.to_f64() / w.to_f64() } else { 1.0 }
+}
+
+fn effects_warp_scale_y(w: u32, h: u32) -> f64 {
+    if w > h { w.to_f64() / h.to_f64() } else { 1.0 }
+}
+
+fn effects_tan_degrees(degrees: f64) -> f64 {
+    let rad = degrees * std.f64.PI / 180.0
+    std.f64.sin(rad) / std.f64.cos(rad)
+}
+
+pub fn apply_wave(img: view image.Image, amplitude: f64, wavelength: f64, phase: f64, bg: Rgba) -> image.Image {
+    if !effects_valid(img) {
+        return effects_fill_bg(img.w, img.h, bg)
+    }
+    if !std.f64.is_finite(amplitude) || !std.f64.is_finite(wavelength) || !std.f64.is_finite(phase) || !(wavelength > 0.0) {
+        return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    }
+    let amp_abs = std.f64.abs(amplitude)
+    let out_h_f = std.f64.ceil(img.h.to_f64() + 2.0 * amp_abs - 0.000000000001)
+    if !(out_h_f >= 1.0) || out_h_f > 4_294_967_295.0 {
+        return effects_fill_bg(img.w, img.h, bg)
+    }
+    let out_h = out_h_f.to_u32()
+    let count = img.w.to_u64() * out_h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let phase_rad = phase * std.f64.PI / 180.0
+    let y: u32 = 0
+    while y < out_h {
+        let yf = y.to_f64()
+        let x: u32 = 0
+        while x < img.w {
+            let theta = 2.0 * std.f64.PI * x.to_f64() / wavelength + phase_rad
+            let sy = yf - (amp_abs + amplitude * std.f64.sin(theta))
+            set_px(mut dst, x, y, img.w, effects_sample(img, x.to_f64(), sy, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: out_h, pixels: move pixels }
+}
+
+pub fn apply_swirl(img: view image.Image, degrees: f64, bg: Rgba) -> image.Image {
+    if !effects_valid(img) {
+        return effects_fill_bg(img.w, img.h, bg)
+    }
+    if !std.f64.is_finite(degrees) || degrees == 0.0 {
+        return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let cx = (img.w.to_f64() - 1.0) / 2.0
+    let cy = (img.h.to_f64() - 1.0) / 2.0
+    let radius = 0.5 * std.f64.max(img.w.to_f64(), img.h.to_f64())
+    let scale_x = effects_warp_scale_x(img.w, img.h)
+    let scale_y = effects_warp_scale_y(img.w, img.h)
+    let amount = degrees * std.f64.PI / 180.0
+    let radius_sq = radius * radius
+    let y: u32 = 0
+    while y < img.h {
+        let delta_y = scale_y * (y.to_f64() - cy)
+        let x: u32 = 0
+        while x < img.w {
+            let delta_x = scale_x * (x.to_f64() - cx)
+            let distance_sq = delta_x * delta_x + delta_y * delta_y
+            if distance_sq >= radius_sq || !(radius > 0.0) {
+                set_px(mut dst, x, y, img.w, px(img, x, y))
+            } else {
+                let distance = std.f64.sqrt(distance_sq)
+                let factor = std.f64.max(1.0 - distance / radius, 0.0)
+                let angle = amount * factor * factor
+                let sine = std.f64.sin(angle)
+                let cosine = std.f64.cos(angle)
+                let swirl_x = cosine * delta_x - sine * delta_y
+                let swirl_y = sine * delta_x + cosine * delta_y
+                let sx = swirl_x / scale_x + cx
+                let sy = swirl_y / scale_y + cy
+                set_px(mut dst, x, y, img.w, effects_sample(img, sx, sy, bg))
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_implode(img: view image.Image, amount: f64, bg: Rgba) -> image.Image {
+    if !effects_valid(img) {
+        return effects_fill_bg(img.w, img.h, bg)
+    }
+    if !std.f64.is_finite(amount) || amount == 0.0 {
+        return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let cx = (img.w.to_f64() - 1.0) / 2.0
+    let cy = (img.h.to_f64() - 1.0) / 2.0
+    let radius = 0.5 * std.f64.max(img.w.to_f64(), img.h.to_f64())
+    let scale_x = effects_warp_scale_x(img.w, img.h)
+    let scale_y = effects_warp_scale_y(img.w, img.h)
+    let radius_sq = radius * radius
+    let y: u32 = 0
+    while y < img.h {
+        let delta_y = scale_y * (y.to_f64() - cy)
+        let x: u32 = 0
+        while x < img.w {
+            let delta_x = scale_x * (x.to_f64() - cx)
+            let distance_sq = delta_x * delta_x + delta_y * delta_y
+            if distance_sq >= radius_sq || !(radius > 0.0) {
+                set_px(mut dst, x, y, img.w, px(img, x, y))
+            } else {
+                let distance = std.f64.sqrt(distance_sq)
+                let factor = if distance > 0.0 {
+                    let theta = 0.5 * std.f64.PI * distance / radius
+                    std.f64.pow(std.f64.sin(theta), -amount)
+                } else {
+                    1.0
+                }
+                if !std.f64.is_finite(factor) {
+                    set_px(mut dst, x, y, img.w, px(img, x, y))
+                } else {
+                    let sx = factor * delta_x / scale_x + cx
+                    let sy = factor * delta_y / scale_y + cy
+                    set_px(mut dst, x, y, img.w, effects_sample(img, sx, sy, bg))
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn effects_intensity(img: view image.Image, x: i64, y: i64, bg: Rgba) -> f64 {
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return luma(bg, true)
+    }
+    luma(px(img, x.to_u32(), y.to_u32()), true)
+}
+
+pub fn apply_shade(img: view image.Image, azimuth: f64, elevation: f64, bg: Rgba) -> image.Image {
+    if !effects_valid(img) {
+        return effects_fill_bg(img.w, img.h, bg)
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let az = azimuth * std.f64.PI / 180.0
+    let el = elevation * std.f64.PI / 180.0
+    let quantum_range = 255.0
+    let light_x = quantum_range * std.f64.cos(az) * std.f64.cos(el)
+    let light_y = quantum_range * std.f64.sin(az) * std.f64.cos(el)
+    let light_z = quantum_range * std.f64.sin(el)
+    let normal_z = 2.0 * quantum_range
+    let eps = 0.000000000001
+    let y: u32 = 0
+    while y < img.h {
+        let yi = y.to_i64()
+        let x: u32 = 0
+        while x < img.w {
+            let xi = x.to_i64()
+            let pre_l = effects_intensity(img, xi - 1, yi - 1, bg)
+            let pre_c = effects_intensity(img, xi, yi - 1, bg)
+            let pre_r = effects_intensity(img, xi + 1, yi - 1, bg)
+            let mid_l = effects_intensity(img, xi - 1, yi, bg)
+            let mid_r = effects_intensity(img, xi + 1, yi, bg)
+            let post_l = effects_intensity(img, xi - 1, yi + 1, bg)
+            let post_c = effects_intensity(img, xi, yi + 1, bg)
+            let post_r = effects_intensity(img, xi + 1, yi + 1, bg)
+            let normal_x = pre_l + mid_l + post_l - pre_r - mid_r - post_r
+            let normal_y = post_l + post_c + post_r - pre_l - pre_c - pre_r
+            let shade = if std.f64.abs(normal_x) <= eps && std.f64.abs(normal_y) <= eps {
+                std.f64.max(light_z, 0.0)
+            } else {
+                let distance = normal_x * light_x + normal_y * light_y + normal_z * light_z
+                if distance > eps {
+                    let normal_distance = normal_x * normal_x + normal_y * normal_y + normal_z * normal_z
+                    if normal_distance > eps * eps {
+                        distance / std.f64.sqrt(normal_distance)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            }
+            let v = clamp_channel(shade)
+            let center = px(img, x, y)
+            set_px(mut dst, x, y, img.w, Rgba { r: v, g: v, b: v, a: center.a })
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn effects_shear_remainder(degrees: f64) -> f64 {
+    degrees - std.f64.floor(degrees / 90.0) * 90.0
+}
+
+fn effects_check_shear_angle(degrees: f64) -> () fails { Error } {
+    if !std.f64.is_finite(degrees) { fail .BadGeometry }
+    if degrees != 0.0 && std.f64.abs(effects_shear_remainder(degrees)) <= 1.0e-12 {
+        fail .BadGeometry
+    }
+}
+
+pub fn apply_shear(img: view image.Image, x_deg: f64, y_deg: f64, bg: Rgba) -> image.Image fails { Error } {
+    validate_image(img)?
+    effects_check_shear_angle(x_deg)?
+    effects_check_shear_angle(y_deg)?
+    let shear_x = -effects_tan_degrees(x_deg)
+    let shear_y = effects_tan_degrees(y_deg)
+    if !std.f64.is_finite(shear_x) || !std.f64.is_finite(shear_y) { fail .BadGeometry }
+    if shear_x == 0.0 && shear_y == 0.0 {
+        return image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    }
+    let w_f = img.w.to_f64()
+    let h_f = img.h.to_f64()
+    let out_w_f = std.f64.floor(w_f + std.f64.abs(shear_x) * h_f + 0.5)
+    let out_h_f = std.f64.floor(h_f + std.f64.abs(shear_y) * (w_f + std.f64.abs(shear_x) * h_f) + 0.5)
+    if !(out_w_f >= 1.0) || !(out_h_f >= 1.0) || out_w_f > 4_294_967_295.0 || out_h_f > 4_294_967_295.0 {
+        fail .BadGeometry
+    }
+    let out_w = out_w_f.to_u32()
+    let out_h = out_h_f.to_u32()
+    let count = out_w.to_u64() * out_h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let cx = (w_f - 1.0) / 2.0
+    let cy = (h_f - 1.0) / 2.0
+    let ocx = (out_w.to_f64() - 1.0) / 2.0
+    let ocy = (out_h.to_f64() - 1.0) / 2.0
+    let y: u32 = 0
+    while y < out_h {
+        let dy = y.to_f64() - ocy
+        let x: u32 = 0
+        while x < out_w {
+            let dx = x.to_f64() - ocx
+            let y1 = dy - shear_y * dx
+            let sx0 = dx - shear_x * y1
+            let sy0 = y1
+            set_px(mut dst, x, y, out_w, effects_sample(img, sx0 + cx, sy0 + cy, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: out_w, h: out_h, pixels: move pixels }
+}
+
+priv fn apply_skew_x(img: view image.Image, degrees: f64, bg: Rgba) -> image.Image fails { Error } {
+    apply_shear(img, degrees, 0.0, bg)?
+}
+
+priv fn apply_skew_y(img: view image.Image, degrees: f64, bg: Rgba) -> image.Image fails { Error } {
+    apply_shear(img, 0.0, degrees, bg)?
+}

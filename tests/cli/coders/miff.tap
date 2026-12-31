@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# MIFF coder coverage for the ported MIFF reader/writer.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.miff" >/dev/null 2>&1
+tap_run "MIFF encodes" test -s "$TMP/checker.miff"
+tap_eq "MIFF dimensions round trip" "64x64" "$(identify -format '%wx%h' "$TMP/checker.miff" 2>/dev/null)"
+
+"$MAGICK" "$TMP/checker.miff" "$TMP/checker-out.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.ppm" >/dev/null 2>&1
+tap_run "MIFF decodes" test -s "$TMP/checker-out.ppm"
+tap_run "MIFF pixel round trip" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/checker-out.ppm"
+
+tap_finish

@@ -1,0 +1,265 @@
+namespace app
+
+//
+// `-distort SRT`, `-distort Affine` and a four-control-point `Perspective`
+// subset, following MagickCore/distort.c.
+//
+// Output viewport: every distortion keeps the input dimensions. Each output
+// pixel centre is inverse-mapped into the source and sampled with bilinear
+// filtering. Samples that fall outside the source by more than half a pixel
+// (`< -0.5` or `> size - 0.5`) take the virtual-pixel colour `bg`; samples
+// inside the half-pixel fringe blend with `bg`.
+//
+// Coordinates are pixel-centre coordinates: pixel (0, 0) is at (0, 0) and the
+// image centre is ((w - 1) / 2, (h - 1) / 2). Positive rotation angles turn
+// clockwise in image space (y grows downward), matching `apply_rotate` in
+// ops_geometry.blood.
+//
+// SRT forward map: scale by `scale` about the image centre, rotate clockwise
+// by `degrees`, then translate the centre by (tx, ty). The inverse map used
+// for sampling is:
+// dx = x - cx - tx
+// dy = y - cy - ty
+// sx = cx + (cos(dx) + sin(dy)) / scale
+// sy = cy + (-sin(dx) + cos(dy)) / scale
+// ImageMagick's ScaleRotateTranslateDistortion coefficients reduce to the
+// same expressions once its half-pixel output offset is cancelled.
+//
+// Affine forward map: `x' = a*x + b*y + c`, `y' = d*x + e*y + f` (this is the
+// usual 2x3 matrix order; ImageMagick's `AffineProjection` arguments are
+// ordered sx, rx, ry, sy, tx, ty, which corresponds to a = sx, b = ry,
+// c = tx, d = rx, e = sy, f = ty).
+//
+// Perspective takes four source and four destination control points
+// (x0,y0,x1,y1,x2,y2,x3,y3 each, at least four points are supported) and
+// solves the 3x3 homography that maps the source points onto the destination
+// points; the inverse homography is used for sampling.
+//
+
+fn distort_lerp(a: u8, b: u8, t: f64) -> f64 {
+    a.to_f64() + (b.to_f64() - a.to_f64()) * t
+}
+
+fn distort_sample(img: view image.Image, fx: f64, fy: f64, bg: Rgba) -> Rgba {
+    if !(fx >= -0.5) || !(fy >= -0.5) || fx > img.w.to_f64() - 0.5 || fy > img.h.to_f64() - 0.5 {
+        return bg
+    }
+    let x0f = std.f64.floor(fx)
+    let y0f = std.f64.floor(fy)
+    let x0 = x0f.to_i64()
+    let y0 = y0f.to_i64()
+    let x1 = x0 + 1
+    let y1 = y0 + 1
+    let tx = fx - x0f
+    let ty = fy - y0f
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    let c00 = if x0 < 0 || y0 < 0 || x0 >= w || y0 >= h { bg } else { px(img, x0.to_u32(), y0.to_u32()) }
+    let c10 = if x1 < 0 || y0 < 0 || x1 >= w || y0 >= h { bg } else { px(img, x1.to_u32(), y0.to_u32()) }
+    let c01 = if x0 < 0 || y1 < 0 || x0 >= w || y1 >= h { bg } else { px(img, x0.to_u32(), y1.to_u32()) }
+    let c11 = if x1 < 0 || y1 < 0 || x1 >= w || y1 >= h { bg } else { px(img, x1.to_u32(), y1.to_u32()) }
+    let r_top = distort_lerp(c00.r, c10.r, tx)
+    let g_top = distort_lerp(c00.g, c10.g, tx)
+    let b_top = distort_lerp(c00.b, c10.b, tx)
+    let a_top = distort_lerp(c00.a, c10.a, tx)
+    let r_bot = distort_lerp(c01.r, c11.r, tx)
+    let g_bot = distort_lerp(c01.g, c11.g, tx)
+    let b_bot = distort_lerp(c01.b, c11.b, tx)
+    let a_bot = distort_lerp(c01.a, c11.a, tx)
+    Rgba {
+        r: clamp_channel(r_top + (r_bot - r_top) * ty),
+        g: clamp_channel(g_top + (g_bot - g_top) * ty),
+        b: clamp_channel(b_top + (b_bot - b_top) * ty),
+        a: clamp_channel(a_top + (a_bot - a_top) * ty),
+    }
+}
+
+fn distort_fill_bg(img: view image.Image, bg: Rgba) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let at: u64 = 0
+    while at < count {
+        dst[at] = bg.r
+        dst[at + 1] = bg.g
+        dst[at + 2] = bg.b
+        dst[at + 3] = bg.a
+        at += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_distort_srt(img: view image.Image, scale: f64, degrees: f64, tx: f64, ty: f64, bg: Rgba) -> image.Image {
+    if img.w == 0 || img.h == 0 || img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 {
+        return distort_fill_bg(img, bg)
+    }
+    if !(std.f64.abs(scale) > 0.000000000001) || !std.f64.is_finite(scale) {
+        return distort_fill_bg(img, bg)
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let cx = (img.w.to_f64() - 1.0) / 2.0
+    let cy = (img.h.to_f64() - 1.0) / 2.0
+    let rad = degrees * std.f64.PI / 180.0
+    let cosine = std.f64.cos(rad)
+    let sine = std.f64.sin(rad)
+    let inv_scale = 1.0 / scale
+    let y: u32 = 0
+    while y < img.h {
+        let dy = y.to_f64() - cy - ty
+        let x: u32 = 0
+        while x < img.w {
+            let dx = x.to_f64() - cx - tx
+            let sx = cx + (cosine * dx + sine * dy) * inv_scale
+            let sy = cy + (-sine * dx + cosine * dy) * inv_scale
+            set_px(mut dst, x, y, img.w, distort_sample(img, sx, sy, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_distort_affine(img: view image.Image, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, bg: Rgba) -> image.Image fails { Error } {
+    validate_image(img)?
+    let det = a * e - b * d
+    if !std.f64.is_finite(det) || std.f64.abs(det) <= 0.000000000001 { fail .BadGeometry }
+    let ia = e / det
+    let ib = -b / det
+    let ic = (b * f - e * c) / det
+    let id = -d / det
+    let ie = a / det
+    let iff = (d * c - a * f) / det
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < img.h {
+        let yy = y.to_f64()
+        let x: u32 = 0
+        while x < img.w {
+            let xx = x.to_f64()
+            let sx = ia * xx + ib * yy + ic
+            let sy = id * xx + ie * yy + iff
+            set_px(mut dst, x, y, img.w, distort_sample(img, sx, sy, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn distort_solve_linear(mut a: Vec<f64>, mut rhs: Vec<f64>, n: u64) -> Option<Vec<f64>> {
+    let col: u64 = 0
+    while col < n {
+        let best = std.f64.abs(a[col * n + col])
+        let row: u64 = col + 1
+        let found = best > 0.000000000001
+        while row < n {
+            let v = std.f64.abs(a[row * n + col])
+            if v > best {
+                let k: u64 = 0
+                while k < n {
+                    let tmp = a[col * n + k]
+                    a[col * n + k] = a[row * n + k]
+                    a[row * n + k] = tmp
+                    k += 1
+                }
+                let tmp_rhs = rhs[col]
+                rhs[col] = rhs[row]
+                rhs[row] = tmp_rhs
+                found = true
+                break
+            }
+            row += 1
+        }
+        if !found { return Option.None }
+        let div = a[col * n + col]
+        let k: u64 = 0
+        while k < n {
+            a[col * n + k] = a[col * n + k] / div
+            k += 1
+        }
+        rhs[col] = rhs[col] / div
+        let r: u64 = 0
+        while r < n {
+            if r != col {
+                let factor = a[r * n + col]
+                if factor != 0.0 {
+                    let kk: u64 = 0
+                    while kk < n {
+                        a[r * n + kk] = a[r * n + kk] - factor * a[col * n + kk]
+                        kk += 1
+                    }
+                    rhs[r] = rhs[r] - factor * rhs[col]
+                }
+            }
+            r += 1
+        }
+        col += 1
+    }
+    Option.Some(rhs.clone())
+}
+
+fn distort_solve_homography(from: [f64], to: [f64]) -> Option<Vec<f64>> {
+    if from.len() < 8 || to.len() < 8 || from.len() != to.len() { return Option.None }
+    let n = 8
+    let a: Vec<f64> = Vec.filled(64, 0.0)
+    let rhs: Vec<f64> = Vec.filled(8, 0.0)
+    // 4 control points -> 8 equations; extra points are ignored (exact 4x4 solve).
+    let p: u64 = 0
+    while p < 4 {
+        let x = from[p * 2]
+        let y = from[p * 2 + 1]
+        let u = to[p * 2]
+        let v = to[p * 2 + 1]
+        let base = p * 16
+        a[base] = x
+        a[base + 1] = y
+        a[base + 2] = 1.0
+        a[base + 6] = -x * u
+        a[base + 7] = -y * u
+        rhs[p * 2] = u
+        let base_b = base + 8
+        a[base_b + 3] = x
+        a[base_b + 4] = y
+        a[base_b + 5] = 1.0
+        a[base_b + 6] = -x * v
+        a[base_b + 7] = -y * v
+        rhs[p * 2 + 1] = v
+        p += 1
+    }
+    distort_solve_linear(mut a, mut rhs, n)
+}
+
+fn distort_homography_eval(coeffs: [f64], x: f64, y: f64) -> (f64, f64) {
+    let den = coeffs[6] * x + coeffs[7] * y + 1.0
+    if std.f64.abs(den) <= 0.000000000001 { return (0.0, 0.0) }
+    let u = (coeffs[0] * x + coeffs[1] * y + coeffs[2]) / den
+    let v = (coeffs[3] * x + coeffs[4] * y + coeffs[5]) / den
+    (u, v)
+}
+
+pub fn apply_distort_perspective(img: view image.Image, src: [f64], dst: [f64], bg: Rgba) -> image.Image fails { Error } {
+    validate_image(img)?
+    if src.len() < 8 || dst.len() < 8 || src.len() != dst.len() { fail .BadGeometry }
+    // Solve the inverse map (destination -> source) so sampling needs no
+    // separate inversion step.
+    let inverse = distort_solve_homography(dst, src) ?? fail .BadGeometry
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let out = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < img.h {
+        let yy = y.to_f64()
+        let x: u32 = 0
+        while x < img.w {
+            let (sx, sy) = distort_homography_eval(inverse, x.to_f64(), yy)
+            set_px(mut out, x, y, img.w, distort_sample(img, sx, sy, bg))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

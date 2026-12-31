@@ -1,0 +1,794 @@
+namespace app
+
+@derive(Copy)
+enum FxFunc {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Sqrt,
+    Abs,
+    Floor,
+    Ceil,
+    Round,
+    Min,
+    Max,
+    Pow,
+    Log,
+    Ln,
+    Exp,
+}
+
+@derive(Copy)
+pub enum FxOp {
+    Num(f64),
+    U,
+    V,
+    I,
+    J,
+    W,
+    H,
+    N,
+    UR,
+    UG,
+    UB,
+    UA,
+    Px,
+    PxR,
+    PxG,
+    PxB,
+    PxA,
+    Neg,
+    Not,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    And,
+    Or,
+    Select,
+    Call(FxFunc),
+}
+
+@derive(Copy)
+enum FxTok {
+    Num(f64),
+    Func(FxFunc),
+    U,
+    V,
+    I,
+    J,
+    W,
+    H,
+    N,
+    UR,
+    UG,
+    UB,
+    UA,
+    P,
+    R,
+    G,
+    B,
+    A,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Comma,
+    Question,
+    Colon,
+    Dot,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    EqEq,
+    NotEq,
+    AndAnd,
+    OrOr,
+    Bang,
+    End,
+}
+
+pub struct CompiledFx {
+    pub rpn: Vec<FxOp>,
+    pub uses_alpha: bool,
+}
+
+fn fx_is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn fx_is_alpha(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn fx_is_space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn fx_func_from_name(name: str) -> Option<FxFunc> {
+    if name == "sin" { return Option.Some(FxFunc.Sin) }
+    if name == "cos" { return Option.Some(FxFunc.Cos) }
+    if name == "tan" { return Option.Some(FxFunc.Tan) }
+    if name == "asin" { return Option.Some(FxFunc.Asin) }
+    if name == "acos" { return Option.Some(FxFunc.Acos) }
+    if name == "atan" { return Option.Some(FxFunc.Atan) }
+    if name == "atan2" { return Option.Some(FxFunc.Atan2) }
+    if name == "sqrt" { return Option.Some(FxFunc.Sqrt) }
+    if name == "abs" { return Option.Some(FxFunc.Abs) }
+    if name == "floor" { return Option.Some(FxFunc.Floor) }
+    if name == "ceil" { return Option.Some(FxFunc.Ceil) }
+    if name == "round" { return Option.Some(FxFunc.Round) }
+    if name == "min" { return Option.Some(FxFunc.Min) }
+    if name == "max" { return Option.Some(FxFunc.Max) }
+    if name == "pow" { return Option.Some(FxFunc.Pow) }
+    if name == "log" { return Option.Some(FxFunc.Log) }
+    if name == "ln" { return Option.Some(FxFunc.Ln) }
+    if name == "exp" { return Option.Some(FxFunc.Exp) }
+    Option.None
+}
+
+fn fx_func_arity(f: FxFunc) -> u32 {
+    match f {
+        .Atan2 | .Min | .Max | .Pow => 2,
+        _ => 1,
+    }
+}
+
+fn tokenize_fx(expr: str) -> Vec<FxTok> fails { Error } {
+    let tokens: Vec<FxTok> = Vec.new()
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        let c = expr.byte(i)
+        if fx_is_space(c) {
+            i += 1
+            continue
+        }
+        if fx_is_digit(c) || (c == 46 && i + 1 < n && fx_is_digit(expr.byte(i + 1))) {
+            let start = i
+            let seen_dot = c == 46
+            i += 1
+            while i < n {
+                let d = expr.byte(i)
+                if fx_is_digit(d) {
+                    i += 1
+                } else if d == 46 && !seen_dot {
+                    seen_dot = true
+                    i += 1
+                } else if (d == 101 || d == 69) && i + 1 < n {
+                    let j = i + 1
+                    if j < n && (expr.byte(j) == 43 || expr.byte(j) == 45) { j += 1 }
+                    if j < n && fx_is_digit(expr.byte(j)) {
+                        i = j + 1
+                        while i < n && fx_is_digit(expr.byte(i)) { i += 1 }
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+            let value = std.num.parse_f64(expr[start..i]) ?? fail .Malformed
+            tokens.push(FxTok.Num(value))
+            continue
+        }
+        if fx_is_alpha(c) {
+            let start = i
+            i += 1
+            while i < n && (fx_is_alpha(expr.byte(i)) || fx_is_digit(expr.byte(i))) {
+                i += 1
+            }
+            let ident = expr[start..i].clone()
+            let name = std.text.ascii_lower_str(ident).clone()
+            if name == "u" {
+                if i + 1 < n && expr.byte(i) == 46 {
+                    let ch = expr.byte(i + 1)
+                    if ch == 114 {
+                        tokens.push(FxTok.UR)
+                        i += 2
+                        continue
+                    }
+                    if ch == 103 {
+                        tokens.push(FxTok.UG)
+                        i += 2
+                        continue
+                    }
+                    if ch == 98 {
+                        tokens.push(FxTok.UB)
+                        i += 2
+                        continue
+                    }
+                    if ch == 97 {
+                        tokens.push(FxTok.UA)
+                        i += 2
+                        continue
+                    }
+                }
+                tokens.push(FxTok.U)
+                continue
+            }
+            if name == "v" { tokens.push(FxTok.V); continue }
+            if name == "i" { tokens.push(FxTok.I); continue }
+            if name == "j" { tokens.push(FxTok.J); continue }
+            if name == "w" { tokens.push(FxTok.W); continue }
+            if name == "h" { tokens.push(FxTok.H); continue }
+            if name == "n" { tokens.push(FxTok.N); continue }
+            if name == "p" { tokens.push(FxTok.P); continue }
+            if name == "r" { tokens.push(FxTok.R); continue }
+            if name == "g" { tokens.push(FxTok.G); continue }
+            if name == "b" { tokens.push(FxTok.B); continue }
+            if name == "a" { tokens.push(FxTok.A); continue }
+            if fx_func_from_name(name) is .Some(f) {
+                tokens.push(FxTok.Func(f))
+                continue
+            }
+            fail .Malformed
+        }
+        if c == 40 { tokens.push(FxTok.LParen); i += 1; continue }
+        if c == 41 { tokens.push(FxTok.RParen); i += 1; continue }
+        if c == 123 { tokens.push(FxTok.LBrace); i += 1; continue }
+        if c == 125 { tokens.push(FxTok.RBrace); i += 1; continue }
+        if c == 44 { tokens.push(FxTok.Comma); i += 1; continue }
+        if c == 63 { tokens.push(FxTok.Question); i += 1; continue }
+        if c == 58 { tokens.push(FxTok.Colon); i += 1; continue }
+        if c == 46 { tokens.push(FxTok.Dot); i += 1; continue }
+        if c == 43 { tokens.push(FxTok.Plus); i += 1; continue }
+        if c == 45 { tokens.push(FxTok.Minus); i += 1; continue }
+        if c == 42 { tokens.push(FxTok.Star); i += 1; continue }
+        if c == 47 { tokens.push(FxTok.Slash); i += 1; continue }
+        if c == 37 { tokens.push(FxTok.Percent); i += 1; continue }
+        if c == 94 { tokens.push(FxTok.Caret); i += 1; continue }
+        if c == 60 {
+            if i + 1 < n && expr.byte(i + 1) == 61 {
+                tokens.push(FxTok.Le)
+                i += 2
+            } else {
+                tokens.push(FxTok.Lt)
+                i += 1
+            }
+            continue
+        }
+        if c == 62 {
+            if i + 1 < n && expr.byte(i + 1) == 61 {
+                tokens.push(FxTok.Ge)
+                i += 2
+            } else {
+                tokens.push(FxTok.Gt)
+                i += 1
+            }
+            continue
+        }
+        if c == 61 {
+            if i + 1 < n && expr.byte(i + 1) == 61 {
+                tokens.push(FxTok.EqEq)
+                i += 2
+                continue
+            }
+            fail .Malformed
+        }
+        if c == 33 {
+            if i + 1 < n && expr.byte(i + 1) == 61 {
+                tokens.push(FxTok.NotEq)
+                i += 2
+            } else {
+                tokens.push(FxTok.Bang)
+                i += 1
+            }
+            continue
+        }
+        if c == 38 {
+            if i + 1 < n && expr.byte(i + 1) == 38 {
+                tokens.push(FxTok.AndAnd)
+                i += 2
+                continue
+            }
+            fail .Malformed
+        }
+        if c == 124 {
+            if i + 1 < n && expr.byte(i + 1) == 124 {
+                tokens.push(FxTok.OrOr)
+                i += 2
+                continue
+            }
+            fail .Malformed
+        }
+        fail .Malformed
+    }
+    tokens.push(FxTok.End)
+    tokens
+}
+
+struct FxParser {
+    toks: Vec<FxTok>,
+    pos: u64,
+    out: Vec<FxOp>,
+    uses_alpha: bool,
+}
+
+fn FxParser.peek(p: FxParser) -> FxTok {
+    if p.pos >= p.toks.len() { return FxTok.End }
+    p.toks[p.pos]
+}
+
+fn FxParser.bump(mut p: FxParser) -> FxTok {
+    let t = p.peek()
+    p.pos += 1
+    t
+}
+
+fn FxParser.parse_ternary(mut p: FxParser) -> () fails { Error } {
+    p.parse_or()?
+    if p.peek() is .Question {
+        p.bump()
+        p.parse_ternary()?
+        if p.peek() is .Colon {
+            p.bump()
+        } else {
+            fail .Malformed
+        }
+        p.parse_ternary()?
+        p.out.push(FxOp.Select)
+    }
+}
+
+fn FxParser.parse_or(mut p: FxParser) -> () fails { Error } {
+    p.parse_and()?
+    while p.peek() is .OrOr {
+        p.bump()
+        p.parse_and()?
+        p.out.push(FxOp.Or)
+    }
+}
+
+fn FxParser.parse_and(mut p: FxParser) -> () fails { Error } {
+    p.parse_equality()?
+    while p.peek() is .AndAnd {
+        p.bump()
+        p.parse_equality()?
+        p.out.push(FxOp.And)
+    }
+}
+
+fn FxParser.parse_equality(mut p: FxParser) -> () fails { Error } {
+    p.parse_relational()?
+    loop {
+        let tok = p.peek()
+        if tok is .EqEq {
+            p.bump()
+            p.parse_relational()?
+            p.out.push(FxOp.Eq)
+        } else if tok is .NotEq {
+            p.bump()
+            p.parse_relational()?
+            p.out.push(FxOp.Ne)
+        } else {
+            break
+        }
+    }
+}
+
+fn FxParser.parse_relational(mut p: FxParser) -> () fails { Error } {
+    p.parse_additive()?
+    loop {
+        let tok = p.peek()
+        if tok is .Lt {
+            p.bump()
+            p.parse_additive()?
+            p.out.push(FxOp.Lt)
+        } else if tok is .Le {
+            p.bump()
+            p.parse_additive()?
+            p.out.push(FxOp.Le)
+        } else if tok is .Gt {
+            p.bump()
+            p.parse_additive()?
+            p.out.push(FxOp.Gt)
+        } else if tok is .Ge {
+            p.bump()
+            p.parse_additive()?
+            p.out.push(FxOp.Ge)
+        } else {
+            break
+        }
+    }
+}
+
+fn FxParser.parse_additive(mut p: FxParser) -> () fails { Error } {
+    p.parse_multiplicative()?
+    loop {
+        let tok = p.peek()
+        if tok is .Plus {
+            p.bump()
+            p.parse_multiplicative()?
+            p.out.push(FxOp.Add)
+        } else if tok is .Minus {
+            p.bump()
+            p.parse_multiplicative()?
+            p.out.push(FxOp.Sub)
+        } else {
+            break
+        }
+    }
+}
+
+fn FxParser.parse_multiplicative(mut p: FxParser) -> () fails { Error } {
+    p.parse_unary()?
+    loop {
+        let tok = p.peek()
+        if tok is .Star {
+            p.bump()
+            p.parse_unary()?
+            p.out.push(FxOp.Mul)
+        } else if tok is .Slash {
+            p.bump()
+            p.parse_unary()?
+            p.out.push(FxOp.Div)
+        } else if tok is .Percent {
+            p.bump()
+            p.parse_unary()?
+            p.out.push(FxOp.Mod)
+        } else {
+            break
+        }
+    }
+}
+
+fn FxParser.parse_unary(mut p: FxParser) -> () fails { Error } {
+    let tok = p.peek()
+    if tok is .Minus {
+        p.bump()
+        p.parse_unary()?
+        p.out.push(FxOp.Neg)
+    } else if tok is .Plus {
+        p.bump()
+        p.parse_unary()?
+    } else if tok is .Bang {
+        p.bump()
+        p.parse_unary()?
+        p.out.push(FxOp.Not)
+    } else {
+        p.parse_power()?
+    }
+}
+
+fn FxParser.parse_power(mut p: FxParser) -> () fails { Error } {
+    p.parse_primary()?
+    if p.peek() is .Caret {
+        p.bump()
+        p.parse_unary()?
+        p.out.push(FxOp.Pow)
+    }
+}
+
+fn FxParser.parse_primary(mut p: FxParser) -> () fails { Error } {
+    let tok = p.bump()
+    match tok {
+        .Num(v) => p.out.push(FxOp.Num(v)),
+        .U => p.out.push(FxOp.U),
+        .V => p.out.push(FxOp.V),
+        .I => p.out.push(FxOp.I),
+        .J => p.out.push(FxOp.J),
+        .W => p.out.push(FxOp.W),
+        .H => p.out.push(FxOp.H),
+        .N => p.out.push(FxOp.N),
+        .UR => p.out.push(FxOp.UR),
+        .UG => p.out.push(FxOp.UG),
+        .UB => p.out.push(FxOp.UB),
+        .UA => {
+            p.uses_alpha = true
+            p.out.push(FxOp.UA)
+        }
+        .Func(f) => {
+            if !(p.peek() is .LParen) { fail .Malformed }
+            p.bump()
+            let arity = fx_func_arity(f)
+            let arg: u32 = 0
+            while arg < arity {
+                p.parse_ternary()?
+                arg += 1
+                if arg < arity {
+                    if !(p.peek() is .Comma) { fail .Malformed }
+                    p.bump()
+                }
+            }
+            if !(p.peek() is .RParen) { fail .Malformed }
+            p.bump()
+            p.out.push(FxOp.Call(f))
+        }
+        .LParen => {
+            p.parse_ternary()?
+            if !(p.peek() is .RParen) { fail .Malformed }
+            let _ = p.bump()
+        }
+        .P => {
+            if !(p.peek() is .LBrace) { fail .Malformed }
+            p.bump()
+            p.parse_ternary()?
+            if !(p.peek() is .Comma) { fail .Malformed }
+            p.bump()
+            p.parse_ternary()?
+            if !(p.peek() is .RBrace) { fail .Malformed }
+            p.bump()
+            if p.peek() is .Dot {
+                p.bump()
+                let suffix = p.bump()
+                match suffix {
+                    .R => p.out.push(FxOp.PxR),
+                    .G => p.out.push(FxOp.PxG),
+                    .B => p.out.push(FxOp.PxB),
+                    .A => {
+                        p.uses_alpha = true
+                        p.out.push(FxOp.PxA)
+                    }
+                    _ => fail .Malformed,
+                }
+            } else {
+                p.out.push(FxOp.Px)
+            }
+        }
+        _ => fail .Malformed,
+    }
+}
+
+pub fn compile_fx(expression: str) -> CompiledFx fails { Error } {
+    let toks = tokenize_fx(expression)?
+    let p = FxParser { toks: move toks, pos: 0, out: Vec.new(), uses_alpha: false }
+    p.parse_ternary()?
+    if !(p.peek() is .End) { fail .Malformed }
+    CompiledFx { rpn: move p.out, uses_alpha: p.uses_alpha }
+}
+
+fn fx_sample_channel(img: view image.Image, fx: f64, fy: f64, channel: u64) -> f64 {
+    if !std.f64.is_finite(fx) || !std.f64.is_finite(fy) { return 0.0 }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let max_x = w.to_f64() - 1.0
+    let max_y = h.to_f64() - 1.0
+    let cx = std.f64.clamp(fx, 0.0, max_x)
+    let cy = std.f64.clamp(fy, 0.0, max_y)
+    let x0 = std.f64.floor(cx)
+    let y0 = std.f64.floor(cy)
+    let x1 = std.f64.min(x0 + 1.0, max_x)
+    let y1 = std.f64.min(y0 + 1.0, max_y)
+    let wx = cx - x0
+    let wy = cy - y0
+    let ix0 = x0.to_u64()
+    let ix1 = x1.to_u64()
+    let iy0 = y0.to_u64()
+    let iy1 = y1.to_u64()
+    let c00 = img.pixels[(iy0 * w + ix0) * 4 + channel].to_f64() / 255.0
+    let c10 = img.pixels[(iy0 * w + ix1) * 4 + channel].to_f64() / 255.0
+    let c01 = img.pixels[(iy1 * w + ix0) * 4 + channel].to_f64() / 255.0
+    let c11 = img.pixels[(iy1 * w + ix1) * 4 + channel].to_f64() / 255.0
+    let top = c00 + (c10 - c00) * wx
+    let bottom = c01 + (c11 - c01) * wx
+    top + (bottom - top) * wy
+}
+
+fn fx_truncate(value: f64) -> f64 {
+    if value >= 0.0 { return std.f64.floor(value) }
+    std.f64.ceil(value)
+}
+
+fn fx_modulo(a: f64, b: f64) -> f64 {
+    if b == 0.0 { return 0.0 }
+    a - fx_truncate(a / b) * b
+}
+
+fn fx_apply_func(f: FxFunc, a: f64, b: f64) -> f64 {
+    match f {
+        .Sin => std.f64.sin(a),
+        .Cos => std.f64.cos(a),
+        .Tan => std.f64.tan(a),
+        .Asin => std.f64.asin(a),
+        .Acos => std.f64.acos(a),
+        .Atan => std.f64.atan(a),
+        .Atan2 => std.f64.atan2(a, b),
+        .Sqrt => std.f64.sqrt(a),
+        .Abs => std.f64.abs(a),
+        .Floor => std.f64.floor(a),
+        .Ceil => std.f64.ceil(a),
+        .Round => std.f64.floor(a + 0.5),
+        .Min => std.f64.min(a, b),
+        .Max => std.f64.max(a, b),
+        .Pow => std.f64.pow(a, b),
+        .Log => std.f64.ln(a) / std.f64.ln(10.0),
+        .Ln => std.f64.ln(a),
+        .Exp => std.f64.exp(a),
+    }
+}
+
+fn fx_eval(rpn: [FxOp], img: view image.Image, x: u32, y: u32, channel: u64) -> f64 {
+    let stack: Vec<f64> = Vec.with_capacity(16)
+    let xe = x.to_u64()
+    let ye = y.to_u64()
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let base = (ye * w + xe) * 4
+    let cur = img.pixels[base + channel].to_f64() / 255.0
+    let idx: u64 = 0
+    while idx < rpn.len() {
+        match rpn[idx] {
+            .Num(v) => stack.push(v),
+            .U => stack.push(cur),
+            .V => stack.push(cur),
+            .I => stack.push(x.to_f64()),
+            .J => stack.push(y.to_f64()),
+            .W => stack.push(w.to_f64()),
+            .H => stack.push(h.to_f64()),
+            .N => stack.push(1.0),
+            .UR => stack.push(img.pixels[base].to_f64() / 255.0),
+            .UG => stack.push(img.pixels[base + 1].to_f64() / 255.0),
+            .UB => stack.push(img.pixels[base + 2].to_f64() / 255.0),
+            .UA => stack.push(img.pixels[base + 3].to_f64() / 255.0),
+            .Px => {
+                let py = stack.pop() ?? 0.0
+                let pxx = stack.pop() ?? 0.0
+                stack.push(fx_sample_channel(img, pxx, py, channel))
+            }
+            .PxR => {
+                let py = stack.pop() ?? 0.0
+                let pxx = stack.pop() ?? 0.0
+                stack.push(fx_sample_channel(img, pxx, py, 0))
+            }
+            .PxG => {
+                let py = stack.pop() ?? 0.0
+                let pxx = stack.pop() ?? 0.0
+                stack.push(fx_sample_channel(img, pxx, py, 1))
+            }
+            .PxB => {
+                let py = stack.pop() ?? 0.0
+                let pxx = stack.pop() ?? 0.0
+                stack.push(fx_sample_channel(img, pxx, py, 2))
+            }
+            .PxA => {
+                let py = stack.pop() ?? 0.0
+                let pxx = stack.pop() ?? 0.0
+                stack.push(fx_sample_channel(img, pxx, py, 3))
+            }
+            .Neg => {
+                let a = stack.pop() ?? 0.0
+                stack.push(-a)
+            }
+            .Not => {
+                let a = stack.pop() ?? 0.0
+                stack.push(if a == 0.0 { 1.0 } else { 0.0 })
+            }
+            .Add => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(a + b)
+            }
+            .Sub => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(a - b)
+            }
+            .Mul => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(a * b)
+            }
+            .Div => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                if std.f64.abs(b) < 0.000000000001 {
+                    stack.push(0.0)
+                } else {
+                    stack.push(a / b)
+                }
+            }
+            .Mod => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(fx_modulo(a, b))
+            }
+            .Pow => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(std.f64.pow(a, b))
+            }
+            .Lt => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if a < b { 1.0 } else { 0.0 })
+            }
+            .Le => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if a <= b { 1.0 } else { 0.0 })
+            }
+            .Gt => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if a > b { 1.0 } else { 0.0 })
+            }
+            .Ge => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if a >= b { 1.0 } else { 0.0 })
+            }
+            .Eq => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if std.f64.abs(a - b) < 0.000000000001 { 1.0 } else { 0.0 })
+            }
+            .Ne => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if std.f64.abs(a - b) >= 0.000000000001 { 1.0 } else { 0.0 })
+            }
+            .And => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if a > 0.0 && b > 0.0 { 1.0 } else { 0.0 })
+            }
+            .Or => {
+                let b = stack.pop() ?? 0.0
+                let a = stack.pop() ?? 0.0
+                stack.push(if a > 0.0 || b > 0.0 { 1.0 } else { 0.0 })
+            }
+            .Select => {
+                let c = stack.pop() ?? 0.0
+                let b = stack.pop() ?? 0.0
+                let cond = stack.pop() ?? 0.0
+                stack.push(if cond != 0.0 { b } else { c })
+            }
+            .Call(f) => {
+                let arity = fx_func_arity(f)
+                let b = if arity == 2 { stack.pop() ?? 0.0 } else { 0.0 }
+                let a = stack.pop() ?? 0.0
+                stack.push(fx_apply_func(f, a, b))
+            }
+        }
+        idx += 1
+    }
+    stack.pop() ?? 0.0
+}
+
+pub fn apply_fx(img: view image.Image, expression: str) -> image.Image fails { Error } {
+    validate_image(img)?
+    let compiled = compile_fx(expression)?
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let w = img.w.to_u64()
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let base = (y.to_u64() * w + x.to_u64()) * 4
+            let ch: u64 = 0
+            while ch < 4 {
+                if ch == 3 && !compiled.uses_alpha {
+                    dst[base + 3] = img.pixels[base + 3]
+                } else {
+                    let v = fx_eval(compiled.rpn, img, x, y, ch)
+                    dst[base + ch] = clamp_channel(v * 255.0)
+                }
+                ch += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# HEIC and AVIF encoding through libheif.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/checker.png" -quality 90 "$TMP/checker.avif" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker.avif" "$TMP/checker-avif.ppm" >/dev/null 2>&1
+tap_eq "AVIF encodes and round trips" "64x64" "$(identify -format '%wx%h' "$TMP/checker-avif.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -quality 90 "$TMP/checker.heic" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker.heic" "$TMP/checker-heic.ppm" >/dev/null 2>&1
+tap_eq "HEIC encodes and round trips" "64x64" "$(identify -format '%wx%h' "$TMP/checker-heic.ppm" 2>/dev/null)"
+
+tap_finish

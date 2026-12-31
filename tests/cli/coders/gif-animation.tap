@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Multi-frame GIF decode/encode coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$FIXTURES/anim.gif" "$TMP/frame-%d.ppm" >/dev/null 2>&1
+tap_run "animated GIF decodes frame 0" test -f "$TMP/frame-0.ppm"
+tap_run "animated GIF decodes frame 1" test -f "$TMP/frame-1.ppm"
+
+"$MAGICK" "$FIXTURES/anim.gif" "$TMP/animated.gif" >/dev/null 2>&1
+tap_run "animated GIF re-encodes" test -s "$TMP/animated.gif"
+"$MAGICK" "$TMP/animated.gif" "$TMP/back-%d.ppm" >/dev/null 2>&1
+tap_run "animated GIF round trips both frames" test -f "$TMP/back-1.ppm"
+
+tap_finish

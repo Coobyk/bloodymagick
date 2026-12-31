@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# EXR and PICT coder round trips.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.exr" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.exr" "$TMP/a-exr.ppm" >/dev/null 2>&1
+tap_eq "EXR dimensions" "64x64" "$(identify -format '%wx%h' "$TMP/a-exr.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/a.pict" >/dev/null 2>&1
+"$MAGICK" "$TMP/a.pict" "$TMP/a-pict.ppm" >/dev/null 2>&1
+tap_eq "PICT dimensions" "64x64" "$(identify -format '%wx%h' "$TMP/a-pict.ppm" 2>/dev/null)"
+
+tap_run "EXR round trips pixels" "$MAGICK" compare "$FIXTURES/checker.png" "$TMP/a-exr.ppm"
+
+tap_finish

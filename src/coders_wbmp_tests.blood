@@ -1,0 +1,89 @@
+namespace app
+
+test "wbmp decode one byte rows" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u16_be(0)
+    out.push_byte(3)
+    out.push_byte(2)
+    out.push_byte(0xA0)
+    out.push_byte(0x40)
+    let img = decode_wbmp(out.into_vec())?
+    assert img.w == 3 && img.h == 2
+    assert px(img, 0, 0).r == 255 && px(img, 0, 0).a == 255
+    assert px(img, 1, 0).r == 0
+    assert px(img, 2, 0).r == 255
+    assert px(img, 0, 1).r == 0
+    assert px(img, 1, 1).r == 255
+    assert px(img, 2, 1).r == 0
+}
+
+test "wbmp decode multibyte dimensions" {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u16_be(0)
+    out.push_byte(0x81)
+    out.push_byte(0x48)
+    out.push_byte(0x01)
+    out.push_byte(0x80)
+    let i: u64 = 0
+    while i < 23 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_byte(0x01)
+    let img = decode_wbmp(out.into_vec())?
+    assert img.w == 200 && img.h == 1
+    assert px(img, 0, 0).r == 255
+    assert px(img, 1, 0).r == 0
+    assert px(img, 199, 0).r == 255
+}
+
+test "wbmp encode and decode round trip" {
+    let img = blank_image(10, 3, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 10, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    set_px(mut dst, 9, 0, 10, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    set_px(mut dst, 5, 1, 10, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let enc = encode_wbmp(img)?
+    assert enc[0] == 0 && enc[1] == 0 && enc[2] == 10 && enc[3] == 3
+    assert enc.len() == 4 + 2 * 3
+    assert enc[4] == 0x80 && enc[5] == 0x40
+    let back = decode_wbmp(enc)?
+    assert back.w == 10 && back.h == 3
+    assert px(back, 0, 0).r == 255 && px(back, 9, 0).r == 255
+    assert px(back, 1, 0).r == 0
+    assert px(back, 5, 1).r == 255 && px(back, 6, 1).r == 0
+    assert px(back, 0, 2).r == 0
+}
+
+test "wbmp encode wide multibyte width" {
+    let img = blank_image(200, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 199, 0, 200, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let enc = encode_wbmp(img)?
+    assert enc[0] == 0 && enc[1] == 0
+    assert enc[2] == 0x81 && enc[3] == 0x48 && enc[4] == 0x01
+    assert enc.len() == 5 + 25
+    let back = decode_wbmp(enc)?
+    assert back.w == 200 && back.h == 1
+    assert px(back, 199, 0).r == 255
+    assert px(back, 0, 0).r == 0
+}
+
+test "wbmp rejects bad type and truncated payload" {
+    let bad = std.bytes.Bytes.with_capacity(8)
+    bad.push_byte(0x00)
+    bad.push_byte(0x01)
+    bad.push_byte(0x01)
+    bad.push_byte(0x01)
+    bad.push_byte(0xFF)
+    let type_outcome: Result<image.Image, Error> = try { .Ok(decode_wbmp(bad.into_vec())?) } catch { err => .Err(err) }
+    assert type_outcome is .Err(.Unsupported)
+    let short = std.bytes.Bytes.with_capacity(8)
+    short.push_byte(0x00)
+    short.push_byte(0x00)
+    short.push_byte(0x08)
+    short.push_byte(0x08)
+    short.push_byte(0xFF)
+    let short_outcome: Result<image.Image, Error> = try { .Ok(decode_wbmp(short.into_vec())?) } catch { err => .Err(err) }
+    assert short_outcome is .Err(.Malformed)
+}

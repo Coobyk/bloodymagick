@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Animated WebP decode coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$ROOT/tests/input/anim.webp" "$TMP/frame-%d.ppm" >/dev/null 2>&1
+tap_run "animated WebP decodes frame 0" test -f "$TMP/frame-0.ppm"
+tap_run "animated WebP decodes frame 1" test -f "$TMP/frame-1.ppm"
+tap_eq "animated WebP canvas geometry" "8x8" \
+  "$(identify -format '%wx%h' "$TMP/frame-0.ppm" 2>/dev/null)"
+
+"$MAGICK" "$ROOT/tests/input/anim.webp" "$TMP/anim-out.webp" >/dev/null 2>&1
+"$MAGICK" "$TMP/anim-out.webp" "$TMP/back-%d.ppm" >/dev/null 2>&1
+tap_run "animated WebP encodes and re-decodes" test -f "$TMP/back-1.ppm"
+
+tap_finish

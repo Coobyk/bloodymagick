@@ -1,0 +1,79 @@
+namespace app
+
+fn cin_test_close(a: view image.Image, b: view image.Image, tol: u8) -> bool {
+    if a.w != b.w || a.h != b.h { return false }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        let d = if a.pixels[i] > b.pixels[i] { a.pixels[i] - b.pixels[i] } else { b.pixels[i] - a.pixels[i] }
+        if d > tol { return false }
+        i += 1
+    }
+    true
+}
+
+test "cineon encode header and round trip" {
+    let img = blank_image(4, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 4, Rgba { r: 16, g: 32, b: 64, a: 255 })
+    set_px(mut dst, 1, 0, 4, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    set_px(mut dst, 2, 0, 4, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    set_px(mut dst, 0, 1, 4, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 1, 4, Rgba { r: 51, g: 102, b: 153, a: 255 })
+    set_px(mut dst, 2, 1, 4, Rgba { r: 204, g: 153, b: 102, a: 255 })
+    set_px(mut dst, 3, 1, 4, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let encoded = encode_cin(img)?
+    assert encoded.len() == 1024 + 4 * 2 * 4
+    assert encoded[0] == 0x80 && encoded[1] == 0x2a && encoded[2] == 0x5f && encoded[3] == 0xd7
+    assert encoded[4] == 0 && encoded[5] == 0 && encoded[6] == 4 && encoded[7] == 0
+    assert encoded[8] == 0 && encoded[9] == 3
+    assert encoded[15] == 4
+    assert encoded[19] == 2
+    assert encoded[20] == 10 && encoded[21] == 5
+    let decoded = decode_cin(encoded)?
+    assert decoded.w == 4 && decoded.h == 2
+    assert cin_test_close(decoded, img, 4)
+}
+
+test "cineon grayscale decode" {
+    let out = std.bytes.Bytes.with_capacity(1024 + 8)
+    out.push_byte(0x80)
+    out.push_byte(0x2a)
+    out.push_byte(0x5f)
+    out.push_byte(0xd7)
+    out.push_u32_be(1024)
+    out.push_byte(0) // orientation
+    out.push_byte(1) // one channel
+    out.push_u16_be(0)
+    out.push_u32_be(2) // width
+    out.push_u32_be(1) // height
+    out.push_byte(10)
+    out.push_byte(5)
+    out.push_u16_be(0)
+    let p: u64 = 0
+    while p < 1000 {
+        out.push_byte(0)
+        p += 1
+    }
+    // Two 10-bit samples 685 and 95 packed into one 32-bit word.
+    let word: u32 = (685 << 22) | (95 << 12)
+    out.push_byte(((word >> 24) & 255).to_u8())
+    out.push_byte(((word >> 16) & 255).to_u8())
+    out.push_byte(((word >> 8) & 255).to_u8())
+    out.push_byte((word & 255).to_u8())
+    let decoded = decode_cin(out.into_vec())?
+    assert decoded.w == 2 && decoded.h == 1
+    let a = px(decoded, 0, 0)
+    assert a.r == 255 && a.g == 255 && a.b == 255 && a.a == 255
+    let b = px(decoded, 1, 0)
+    assert b.r == 0 && b.g == 0 && b.b == 0 && b.a == 255
+}
+
+test "cineon rejects malformed input" {
+    let short: Vec<u8> = Vec.filled(32, 0)
+    let r: Result<image.Image, Error> = try { .Ok(decode_cin(short)?) } catch { err => .Err(err) }
+    assert r is .Err(.Malformed)
+    let zeros: Vec<u8> = Vec.filled(1024, 0)
+    let r2: Result<image.Image, Error> = try { .Ok(decode_cin(zeros)?) } catch { err => .Err(err) }
+    assert r2 is .Err(.UnsupportedFormat)
+}

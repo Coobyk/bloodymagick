@@ -1,0 +1,20 @@
+namespace app
+
+// Pure-Blood JPEG XL support via the vendored `jxl` package (pkg/jxl).
+
+pub fn decode_jxl(bytes: [u8]) -> image.Image needs { std.tasks.Tasks } fails { Error } {
+    let picture = jxl.decode(bytes, 64_000_000) catch { _ => fail .Malformed }
+    if picture.width == 0 || picture.height == 0 { fail .Malformed }
+    let pixels = picture.rgba
+    if pixels.len() != picture.width.to_u64() * picture.height.to_u64() * 4 { fail .Malformed }
+    image.Image { w: picture.width, h: picture.height, pixels: move pixels }
+}
+
+pub fn encode_jxl(img: view image.Image, quality: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let qq: u32 = if quality == 0 { 92 } else if quality > 100 { 100 } else { quality }
+    let distance: f32 = if qq >= 100 { 0.0 } else { (100 - qq).to_f32() / 10.0 }
+    let icc: Vec<u8> = Vec.new()
+    let out = jxl.encode(img.pixels, img.w, img.h, distance, icc) catch { _ => fail .Malformed }
+    if out.len() == 0 { fail .Malformed }
+    out
+}

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/options/alpha.tap for supported alpha modes.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/checker.png" -alpha opaque -alpha extract "$TMP/white.ppm" >/dev/null 2>&1
+"$MAGICK" -size 64x64 xc:white "$TMP/expect-white.ppm" >/dev/null 2>&1
+tap_run "alpha opaque extracts white" "$MAGICK" compare "$TMP/expect-white.ppm" "$TMP/white.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" -alpha transparent -alpha extract "$TMP/black.ppm" >/dev/null 2>&1
+"$MAGICK" -size 64x64 xc:black "$TMP/expect-black.ppm" >/dev/null 2>&1
+tap_run "alpha transparent extracts black" "$MAGICK" compare "$TMP/expect-black.ppm" "$TMP/black.ppm"
+
+alpha_byte=$("$MAGICK" "$FIXTURES/checker.png" -transparent blue -alpha extract -depth 8 gray:- 2>/dev/null | \
+  od -An -v -tu1 -j 2048 -N 1 | tr -d ' ')
+tap_eq "transparent blue clears blue-pixel alpha" "0" "$alpha_byte"
+
+tap_finish

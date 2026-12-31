@@ -1,0 +1,422 @@
+namespace app
+
+const EXR_MAGIC: u32 = 0x01312F76
+const EXR_FLAG_TILED: u32 = 0x200
+const EXR_FLAG_DEEP: u32 = 0x800
+const EXR_FLAG_MULTIPART: u32 = 0x1000
+const EXR_PIXEL_UINT: u32 = 0
+const EXR_PIXEL_HALF: u32 = 1
+const EXR_PIXEL_FLOAT: u32 = 2
+
+fn exr_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+fn exr_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+fn exr_u64_le(bytes: [u8], at: u64) -> u64 {
+    exr_u32_le(bytes, at).to_u64() | (exr_u32_le(bytes, at + 4).to_u64() << 32)
+}
+
+fn exr_i32_le(bytes: [u8], at: u64) -> i64 {
+    let v = exr_u32_le(bytes, at).to_u64()
+    if v >= 0x8000_0000 { v.to_i64() - 4294967296 } else { v.to_i64() }
+}
+
+fn exr_cstr_end(bytes: [u8], start: u64, limit: u64) -> u64 fails { Error } {
+    let p = start
+    while p < limit {
+        if bytes[p] == 0 { return p }
+        p += 1
+    }
+    fail .Malformed
+}
+
+fn exr_name_is(bytes: [u8], start: u64, end: u64, name: str) -> bool {
+    if end < start || end - start != name.len() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if bytes[start + i] != name.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn exr_sample_size(pixel_type: u32) -> u64 {
+    if pixel_type == EXR_PIXEL_HALF { 2 } else { 4 }
+}
+
+fn exr_f32_bits_to_f64(bits: u32) -> f64 {
+    let sign: f64 = if (bits >> 31) != 0 { -1.0 } else { 1.0 }
+    let exp = (bits >> 23) & 0xFF
+    let frac = bits & 0x7F_FFFF
+    if exp == 255 {
+        if frac == 0 {
+            if sign < 0.0 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return 0.0
+    }
+    if exp == 0 {
+        return sign * (frac.to_f64() / 8388608.0) * std.f64.exp2(-126.0)
+    }
+    sign * (1.0 + frac.to_f64() / 8388608.0) * std.f64.exp2((exp.to_i64() - 127).to_f64())
+}
+
+fn exr_float_to_byte(v: f64) -> u8 {
+    if !(v > 0.0) { return 0 }
+    if v >= 1.0 { return 255 }
+    (v * 255.0 + 0.5).to_u8()
+}
+
+fn exr_sample_byte(bytes: [u8], at: u64, pixel_type: u32) -> u8 {
+    if pixel_type == EXR_PIXEL_HALF {
+        let h = std.f16.from_bits(exr_u16_le(bytes, at))
+        return exr_float_to_byte(std.f16.to_f64(h))
+    }
+    if pixel_type == EXR_PIXEL_FLOAT {
+        return exr_float_to_byte(exr_f32_bits_to_f64(exr_u32_le(bytes, at)))
+    }
+    exr_float_to_byte(exr_u32_le(bytes, at).to_f64() / 4294967295.0)
+}
+
+fn exr_rle_decode(bytes: [u8], start: u64, size: u64, expected: u64) -> Vec<u8> fails { Error } {
+    let end = start + size
+    if end > bytes.len() { fail .Malformed }
+    let raw: Vec<u8> = Vec.with_capacity(expected)
+    let p = start
+    while p < end && raw.len() < expected {
+        let v = bytes[p].to_u64()
+        p += 1
+        if v >= 128 {
+            let count = 256 - v
+            if p + count > end || raw.len() + count > expected { fail .Malformed }
+            let i: u64 = 0
+            while i < count {
+                raw.push(bytes[p + i])
+                i += 1
+            }
+            p += count
+        } else {
+            let count = v + 1
+            if p >= end || raw.len() + count > expected { fail .Malformed }
+            let byte = bytes[p]
+            p += 1
+            let i: u64 = 0
+            while i < count {
+                raw.push(byte)
+                i += 1
+            }
+        }
+    }
+    if raw.len() != expected { fail .Malformed }
+    if expected == 0 { return raw }
+    let scratch = raw.slice_mut(0, expected)
+    let i: u64 = 1
+    let prev: i64 = scratch[0].to_i64()
+    while i < expected {
+        let value = (scratch[i].to_i64() + prev) & 0xFF
+        scratch[i] = value.to_u8()
+        prev = value
+        i += 1
+    }
+    let half = (expected + 1) / 2
+    let out: Vec<u8> = Vec.with_capacity(expected)
+    let j: u64 = 0
+    while j < expected {
+        if (j & 1) == 0 {
+            out.push(scratch[j / 2])
+        } else {
+            out.push(scratch[half + (j - 1) / 2])
+        }
+        j += 1
+    }
+    out
+}
+
+fn exr_decode_row(packed: [u8], width: u64, roles: [u8], types: [u32], mut planes: [u8]) {
+    let p: u64 = 0
+    let ci: u64 = 0
+    while ci < roles.len() {
+        let pixel_type = types[ci]
+        let sample_size = exr_sample_size(pixel_type)
+        let role = roles[ci]
+        let x: u64 = 0
+        while x < width {
+            let v = exr_sample_byte(packed, p, pixel_type)
+            if role == 5 {
+                planes[x] = v
+                planes[width + x] = v
+                planes[width * 2 + x] = v
+            } else if role < 4 {
+                planes[role.to_u64() * width + x] = v
+            }
+            p += sample_size
+            x += 1
+        }
+        ci += 1
+    }
+}
+
+pub fn decode_exr(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 16 { fail .Malformed }
+    if exr_u32_le(bytes, 0) != EXR_MAGIC { fail .UnsupportedFormat }
+    let version_field = exr_u32_le(bytes, 4)
+    if (version_field & 0xFF) != 2 { fail .UnsupportedFormat }
+    if (version_field & (EXR_FLAG_TILED | EXR_FLAG_DEEP | EXR_FLAG_MULTIPART)) != 0 {
+        fail .UnsupportedFormat
+    }
+    let pos: u64 = 8
+    let channels: Vec<u8> = Vec.new()
+    let types: Vec<u32> = Vec.new()
+    let compression: u8 = 0
+    let x_min: i64 = 0
+    let y_min: i64 = 0
+    let x_max: i64 = 0
+    let y_max: i64 = 0
+    while pos < bytes.len() {
+        if bytes[pos] == 0 {
+            pos += 1
+            break
+        }
+        let name_start = pos
+        let name_end = exr_cstr_end(bytes, pos, bytes.len())?
+        pos = name_end + 1
+        let type_end = exr_cstr_end(bytes, pos, bytes.len())?
+        pos = type_end + 1
+        if pos + 4 > bytes.len() { fail .Malformed }
+        let size = exr_u32_le(bytes, pos).to_u64()
+        pos += 4
+        if pos + size > bytes.len() { fail .Malformed }
+        let val = pos
+        if exr_name_is(bytes, name_start, name_end, "channels") {
+            channels.clear()
+            types.clear()
+            let p = val
+            let val_end = val + size
+            while p < val_end && bytes[p] != 0 {
+                let cstart = p
+                let cend = exr_cstr_end(bytes, p, val_end)?
+                p = cend + 1
+                if p + 16 > val_end { fail .Malformed }
+                let pixel_type = exr_u32_le(bytes, p)
+                p += 16
+                let role: u8 = if exr_name_is(bytes, cstart, cend, "R") {
+                    0
+                } else if exr_name_is(bytes, cstart, cend, "G") {
+                    1
+                } else if exr_name_is(bytes, cstart, cend, "B") {
+                    2
+                } else if exr_name_is(bytes, cstart, cend, "A") {
+                    3
+                } else if exr_name_is(bytes, cstart, cend, "Y") {
+                    5
+                } else {
+                    4
+                }
+                channels.push(role)
+                types.push(pixel_type)
+            }
+        } else if exr_name_is(bytes, name_start, name_end, "compression") {
+            if size >= 1 { compression = bytes[val] }
+        } else if exr_name_is(bytes, name_start, name_end, "dataWindow") {
+            if size >= 16 {
+                x_min = exr_i32_le(bytes, val)
+                y_min = exr_i32_le(bytes, val + 4)
+                x_max = exr_i32_le(bytes, val + 8)
+                y_max = exr_i32_le(bytes, val + 12)
+            }
+        }
+        pos += size
+    }
+    if channels.len() == 0 { fail .Malformed }
+    if compression != 0 && compression != 1 { fail .UnsupportedFormat }
+    if x_max < x_min || y_max < y_min { fail .Malformed }
+    let width = (x_max - x_min + 1).to_u64()
+    let height = (y_max - y_min + 1).to_u64()
+    if width == 0 || height == 0 { fail .Malformed }
+    let table_pos = pos
+    if table_pos + height * 8 > bytes.len() { fail .Malformed }
+    let total = width * height * 4
+    let pixels: Vec<u8> = Vec.filled(total, 0)
+    let dst = pixels.slice_mut(0, total)
+    let planes: Vec<u8> = Vec.filled(width * 4, 0)
+    let row_planes = planes.slice_mut(0, width * 4)
+    let i: u64 = 0
+    while i < height {
+        let off = exr_u64_le(bytes, table_pos + i * 8)
+        if off + 8 > bytes.len() { fail .Malformed }
+        let y = exr_i32_le(bytes, off)
+        let data_size = exr_u32_le(bytes, off + 4).to_u64()
+        let data_start = off + 8
+        if data_start + data_size > bytes.len() { fail .Malformed }
+        let row = y - y_min
+        if row < 0 || row >= height.to_i64() { fail .Malformed }
+        let x: u64 = 0
+        while x < width {
+            row_planes[x] = 0
+            row_planes[width + x] = 0
+            row_planes[width * 2 + x] = 0
+            row_planes[width * 3 + x] = 255
+            x += 1
+        }
+        if compression == 0 {
+            exr_decode_row(bytes[data_start..data_start + data_size], width, channels.view_of(), types.view_of(), mut row_planes)
+        } else {
+            let expected: u64 = 0
+            let ci: u64 = 0
+            while ci < channels.len() {
+                expected += width * exr_sample_size(types[ci])
+                ci += 1
+            }
+            let packed = exr_rle_decode(bytes, data_start, data_size, expected)?
+            exr_decode_row(packed.view_of(), width, channels.view_of(), types.view_of(), mut row_planes)
+        }
+        let oy = row.to_u64()
+        let cx: u64 = 0
+        while cx < width {
+            let base = (oy * width + cx) * 4
+            dst[base] = row_planes[cx]
+            dst[base + 1] = row_planes[width + cx]
+            dst[base + 2] = row_planes[width * 2 + cx]
+            dst[base + 3] = row_planes[width * 3 + cx]
+            cx += 1
+        }
+        i += 1
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+}
+
+fn exr_push_channel(mut out: std.bytes.Bytes, name: str) {
+    out.push_str(name)
+    out.push_byte(0)
+    out.push_u32_le(EXR_PIXEL_HALF)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+}
+
+fn exr_byte_to_half(c: u8) -> u16 {
+    if c == 0 { return 0 }
+    let v = c.to_f64() / 255.0
+    let m = v
+    let e: i64 = 0
+    let mm = m
+    while mm < 1.0 {
+        mm *= 2.0
+        e -= 1
+    }
+    let exp = e + 15
+    let mant = ((mm - 1.0) * 1024.0 + 0.5).to_i64()
+    let exp2 = if mant >= 1024 { exp + 1 } else { exp }
+    let mant2 = if mant >= 1024 { 0 } else { mant }
+    ((exp2 << 10) | mant2).to_u16()
+}
+
+pub fn encode_exr(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let has_alpha = image_has_alpha(img)
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let stride = w * 2
+    let channels: u64 = if has_alpha { 4 } else { 3 }
+    let data_size = channels * stride
+    let chlist_size: u64 = if has_alpha { 73 } else { 55 }
+    let header_extra: u64 = 8 + 4 + chlist_size + 4
+        + (9 + 11 + 4 + 1)
+        + (11 + 6 + 4 + 16)
+        + (12 + 6 + 4 + 16)
+        + (10 + 10 + 4 + 1)
+        + (17 + 6 + 4 + 4)
+        + 1
+    let out = std.bytes.Bytes.with_capacity(header_extra + h * 8 + h * (8 + data_size))
+    out.push_u32_le(EXR_MAGIC)
+    out.push_u32_le(2)
+    out.push_str("channels")
+    out.push_byte(0)
+    out.push_str("chlist")
+    out.push_byte(0)
+    out.push_u32_le(chlist_size.to_u32())
+    if has_alpha {
+        exr_push_channel(mut out, "A")
+    }
+    exr_push_channel(mut out, "B")
+    exr_push_channel(mut out, "G")
+    exr_push_channel(mut out, "R")
+    out.push_byte(0)
+    out.push_str("compression")
+    out.push_byte(0)
+    out.push_str("compression")
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_byte(0)
+    out.push_str("dataWindow")
+    out.push_byte(0)
+    out.push_str("box2i")
+    out.push_byte(0)
+    out.push_u32_le(16)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(img.w - 1)
+    out.push_u32_le(img.h - 1)
+    out.push_str("displayWindow")
+    out.push_byte(0)
+    out.push_str("box2i")
+    out.push_byte(0)
+    out.push_u32_le(16)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(img.w - 1)
+    out.push_u32_le(img.h - 1)
+    out.push_str("lineOrder")
+    out.push_byte(0)
+    out.push_str("lineOrder")
+    out.push_byte(0)
+    out.push_u32_le(1)
+    out.push_byte(0)
+    out.push_str("pixelAspectRatio")
+    out.push_byte(0)
+    out.push_str("float")
+    out.push_byte(0)
+    out.push_u32_le(4)
+    out.push_u32_le(0x3F80_0000)
+    out.push_byte(0)
+    let table_start = out.len()
+    let block_size = 8 + data_size
+    let data_start = table_start + h * 8
+    let i: u64 = 0
+    while i < h {
+        out.push_u64_le(data_start + i * block_size)
+        i += 1
+    }
+    let y: u64 = 0
+    while y < h {
+        out.push_u32_le(y.to_u32())
+        out.push_u32_le(data_size.to_u32())
+        if has_alpha {
+            exr_push_plane_row(mut out, img, y, 3)
+        }
+        exr_push_plane_row(mut out, img, y, 2)
+        exr_push_plane_row(mut out, img, y, 1)
+        exr_push_plane_row(mut out, img, y, 0)
+        y += 1
+    }
+    out.into_vec()
+}
+
+fn exr_push_plane_row(mut out: std.bytes.Bytes, img: view image.Image, y: u64, offset: u64) {
+    let x: u64 = 0
+    while x < img.w.to_u64() {
+        let base = (y * img.w.to_u64() + x) * 4
+        out.push_u16_le(exr_byte_to_half(img.pixels[base + offset]))
+        x += 1
+    }
+}

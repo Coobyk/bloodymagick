@@ -1,0 +1,162 @@
+namespace app
+
+//
+// `-statistic TYPE RADIUS` (ImageMagick `StatisticImage`, MagickCore/statistic.c).
+//
+// Each pixel is replaced by a statistic of the square neighbourhood centered
+// on it, with window width = 2*radius+1 and edge-clamped sampling. Every
+// channel, including alpha, is processed independently.
+//
+// Supported kinds (case-insensitive):
+//   Maximum            max
+//   Minimum            min
+//   Mean               average
+//   Median             middle value of the sorted window
+//   RMS                root mean square
+//   StandardDeviation  population standard deviation
+//   Gradient           max - min
+//
+
+@derive(Copy)
+enum StatisticKind {
+    Maximum,
+    Minimum,
+    Mean,
+    Median,
+    Rms,
+    StandardDeviation,
+    Gradient,
+}
+
+fn parse_statistic_kind(name: str) -> StatisticKind fails { Error } {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "maximum" { return StatisticKind.Maximum }
+    if lower == "minimum" { return StatisticKind.Minimum }
+    if lower == "mean" { return StatisticKind.Mean }
+    if lower == "median" { return StatisticKind.Median }
+    if lower == "rms" { return StatisticKind.Rms }
+    if lower == "standarddeviation" || lower == "standard_deviation" { return StatisticKind.StandardDeviation }
+    if lower == "gradient" { return StatisticKind.Gradient }
+    fail .BadOption
+}
+
+fn statistic_round(value: f64) -> u8 {
+    if !(value > 0.0) { return 0 }
+    if value >= 255.0 { return 255 }
+    (value + 0.5).to_u32().to_u8()
+}
+
+fn statistic_value(kind: StatisticKind, mut values: [f64]) -> f64 {
+    let n = values.len().to_f64()
+    match kind {
+        .Maximum => {
+            let max: f64 = 0.0
+            let i: u64 = 0
+            while i < values.len() {
+                if values[i] > max { max = values[i] }
+                i += 1
+            }
+            max
+        }
+        .Minimum => {
+            let min: f64 = 255.0
+            let i: u64 = 0
+            while i < values.len() {
+                if values[i] < min { min = values[i] }
+                i += 1
+            }
+            min
+        }
+        .Gradient => {
+            let min: f64 = 255.0
+            let max: f64 = 0.0
+            let i: u64 = 0
+            while i < values.len() {
+                if values[i] < min { min = values[i] }
+                if values[i] > max { max = values[i] }
+                i += 1
+            }
+            max - min
+        }
+        .Mean => {
+            let sum: f64 = 0.0
+            let i: u64 = 0
+            while i < values.len() {
+                sum += values[i]
+                i += 1
+            }
+            sum / n
+        }
+        .Rms => {
+            let sum_sq: f64 = 0.0
+            let i: u64 = 0
+            while i < values.len() {
+                sum_sq += values[i] * values[i]
+                i += 1
+            }
+            std.f64.sqrt(sum_sq / n)
+        }
+        .StandardDeviation => {
+            let sum: f64 = 0.0
+            let sum_sq: f64 = 0.0
+            let i: u64 = 0
+            while i < values.len() {
+                sum += values[i]
+                sum_sq += values[i] * values[i]
+                i += 1
+            }
+            let mean = sum / n
+            let variance = sum_sq / n - mean * mean
+            if variance > 0.0 { std.f64.sqrt(variance) } else { 0.0 }
+        }
+        .Median => {
+            values.sort()
+            values[values.len() / 2]
+        }
+    }
+}
+
+/// ImageMagick `-statistic TYPE RADIUS`.
+pub fn apply_statistic(img: view image.Image, kind: str, radius: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(radius) || radius < 0.0 { fail .BadOption }
+    let k = parse_statistic_kind(kind)?
+    let rad = (radius + 0.5).to_i64()
+    if rad > 65535 { fail .BadOption }
+    let w = img.w
+    let h = img.h
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let count = w.to_u64() * h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let values: Vec<f64> = Vec.filled(0, 0.0)
+    let y: i64 = 0
+    while y < hi {
+        let x: i64 = 0
+        while x < wi {
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let c: u64 = 0
+            while c < 4 {
+                values.clear()
+                let dy: i64 = -rad
+                while dy <= rad {
+                    let sy = std.num.clamp(y + dy, 0, hi - 1).to_u32()
+                    let dx: i64 = -rad
+                    while dx <= rad {
+                        let sx = std.num.clamp(x + dx, 0, wi - 1).to_u32()
+                        values.push(img.pixels[(sy.to_u64() * w.to_u64() + sx.to_u64()) * 4 + c].to_f64())
+                        dx += 1
+                    }
+                    dy += 1
+                }
+                let stat = statistic_value(k, mut values.slice_mut(0, values.len()))
+                dst[di + c] = statistic_round(stat)
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

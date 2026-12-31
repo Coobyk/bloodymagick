@@ -1,0 +1,581 @@
+/// Turns quantized coefficients back into pixels: the other side of group.blood, and what else the
+/// format has. After libjxl's dec_modular.cc, compressed_dc.cc, entropy_coder.cc and dec_group.cc.
+namespace jxl
+
+/// What a frame says about all of its blocks.
+priv struct Scales {
+    /// `Params.scale`.
+    priv scale: f32,
+    /// What 1 stands for in the means of X, Y and B.
+    priv means: [f32; 3],
+    /// How much of Y to add to X and to B: always, for each step of a tile's factor, and in the means.
+    priv base: [f32; 2],
+    priv per_step: f32,
+    priv in_means: [f32; 2],
+    priv contexts: Contexts,
+}
+
+/// Picks a context for the coefficients of a block and channel, from its class of transform, how
+/// strongly it is quantized and its means.
+priv struct Contexts {
+    /// Limits between ranges of quantized means, for X, Y and B, and between those of strength.
+    priv means: Vec<Vec<i32>>,
+    priv strengths: Vec<u32>,
+    priv map: Vec<u8>,
+    priv count: u64,
+}
+
+/// The context of each class for Y, then X, then B, if a file doesn't say.
+priv const USUAL_CONTEXTS: [u8; 39] = [
+    0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6,
+    7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+    7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+]
+
+/// The blocks of a frame before their coefficients.
+priv struct Field {
+    /// Size in blocks and in chroma tiles.
+    priv bw: u64,
+    priv bh: u64,
+    priv tw: u64,
+    priv th: u64,
+    /// The mean of each block: X, then Y, then B.
+    priv means: Vec<f32>,
+    /// Which combination of the ranges in `Contexts.means` they are in.
+    priv ranges: Vec<u8>,
+    /// The number of the transform that starts at each block, or `COVERED`.
+    priv codes: Vec<u8>,
+    /// How finely each block is quantized, from 1 to 256.
+    priv strengths: Vec<u16>,
+    /// How much to filter its edges, from 0 to 7.
+    priv softness: Vec<u8>,
+    /// Chroma factors per tile: X, then B.
+    priv chroma: Vec<i32>,
+    /// A bit for the number of each transform there is.
+    priv used: u32,
+}
+
+pub fn Field.new(bw: u64, bh: u64) -> Field {
+    let (tw, th) = (count_for(bw, TILE), count_for(bh, TILE))
+    Field {
+        bw, bh, tw, th,
+        means: Vec.filled<f32>(3 * bw * bh, 0.0),
+        ranges: Vec.filled<u8>(bw * bh, 0),
+        codes: Vec.filled<u8>(bw * bh, UNKNOWN),
+        strengths: Vec.filled<u16>(bw * bh, 1),
+        softness: Vec.filled<u8>(bw * bh, 0),
+        chroma: Vec.filled<i32>(2 * tw * th, 0),
+        used: 0,
+    }
+}
+/// Marks blocks whose transform hasn't been read.
+priv const UNKNOWN: u8 = 254
+
+/// Reads what 1 stands for in means of X, Y and B, before they are scaled.
+priv fn read_mean_steps(mut r: BitReader) -> [f32; 3] fails { DecodeError } {
+    let out: [f32; 3] = [1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0]
+    if r.read(1) == 0 {
+        for c in 0..3u64 {
+            out[c] = read_half(mut r)? / 128.0
+            if out[c] < 1.0e-8 { fail .Malformed }
+        }
+    }
+    out
+}
+
+/// A number with 5 bits of exponent and 10 of mantissa.
+priv fn read_half(mut r: BitReader) -> f32 fails { DecodeError } {
+    let bits = r.read(16).to_u32()
+    let exponent = (bits >> 10 & 31).to_i32()
+    if exponent == 31 { fail .Malformed }
+    let mantissa = (bits & 1023).to_f32() / 1024.0
+    let size = if exponent == 0 { mantissa * std.f32.pow(2.0, -14.0) } else { (1.0 + mantissa) * std.f32.pow(2.0, (exponent - 15).to_f32()) }
+    if bits >> 15 == 1 { -size } else { size }
+}
+
+priv fn read_scales(steps: [f32; 3], mut r: BitReader) -> Scales fails { DecodeError } {
+    let scale = r.pick([(11, 1), (11, 2049), (12, 4097), (16, 8193)]).to_f32() / 65536.0
+    let of_means = scale * r.pick([(0, 16), (5, 1), (8, 1), (16, 1)]).to_f32()
+    let contexts = read_contexts(mut r)?
+    let out = Scales {
+        scale, means: [steps[0] / of_means, steps[1] / of_means, steps[2] / of_means],
+        base: [0.0, 1.0], per_step: 1.0 / 84.0, in_means: [0.0, 1.0], contexts: move contexts,
+    }
+    if r.read(1) == 0 { // else default chroma from luma
+        out.per_step = 1.0 / r.pick([(0, 84), (0, 256), (8, 2), (16, 258)]).to_f32()
+        for i in 0..2u64 {
+            out.base[i] = read_half(mut r)?
+            if out.base[i].abs() > 4.0 { fail .Malformed }
+        }
+        for i in 0..2u64 { out.in_means[i] = out.base[i] + (r.read(8).to_i32() - 128).to_f32() * out.per_step }
+    }
+    out
+}
+
+priv fn read_contexts(mut r: BitReader) -> Contexts fails { DecodeError } {
+    let out = Contexts { means: [[], [], []], strengths: [], map: USUAL_CONTEXTS.to_vec(), count: 15 }
+    if r.read(1) == 1 { return out }
+    let ranges: u64 = 1
+    for c in 0..3u64 {
+        for _ in 0..r.read(4) { out.means[c].push(unpack_signed(r.pick([(4, 0), (8, 16), (16, 272), (32, 65_808)]).to_u32())) }
+        ranges *= out.means[c].len() + 1
+    }
+    for _ in 0..r.read(4) { out.strengths.push(r.pick([(2, 0), (3, 4), (5, 12), (8, 44)]).to_u32() + 1) }
+    ranges *= out.strengths.len() + 1
+    if ranges > 64 { fail .Malformed }
+    out.map = read_context_map(39 * ranges, mut r)?
+    out.count = 1
+    for m in out.map { out.count = std.num.max(out.count, m.to_u64() + 1) }
+    if out.count > 16 { fail .Malformed }
+    out
+}
+
+/// The context of channel `c` of block `at`, whose transform is of a class.
+@inline
+pub fn Contexts.pick(k: Contexts, f: Field, at: u64, class: u64, c: u64) -> u64 {
+    let i = (if c == 2 { 26 } else { (1 - c) * 13 }) + class
+    if k.map.len() > 39 {
+        let range: u64 = 0
+        for limit in k.strengths { range += if f.strengths[at].to_u32() > limit { 1 } else { 0 } }
+        i = i * (k.strengths.len() + 1) + range
+        i = i * (k.map.len() / 39 / (k.strengths.len() + 1)) + f.ranges[at].to_u64()
+    }
+    k.map[i].to_u64()
+}
+
+/// Reads the means of a square of blocks at `bx`, `by`. Undoes [[dc_tokens]].
+priv fn read_means(frame: Frame, s: Scales, shared: Option<Tree>, stream: u64, bx: u64, by: u64, mut f: Field, mut r: BitReader) fails { DecodeError } {
+    let w = std.num.min(DC_SIDE, f.bw - bx)
+    let h = std.num.min(DC_SIDE, f.bh - by)
+    let finer = 1.0 / (1u32 << r.read(2).to_u32()).to_f32()
+    let order: [u64; 3] = [1, 0, 2]
+    let sizes: Vec<(u64, u64)> = []
+    for c in order { sizes.push((w >> frame.thinned[c].0, h >> frame.thinned[c].1)) }
+    let read = read_planes(sizes, 8, stream, shared, mut r)?
+    let blocks = f.bw * f.bh
+    for n in 0..3u64 {
+        let c = order[n]
+        let first = (by >> frame.thinned[c].1) * f.bw + (bx >> frame.thinned[c].0)
+        for i in 0..read[n].px.len() {
+            f.means[c * blocks + first + i / read[n].w * f.bw + i % read[n].w] = read[n].px[i].to_f32() * s.means[c] * finer
+        }
+    }
+    let k = s.contexts
+    for y in 0..h {
+        for x in 0..w {
+            let at = (by + y) * f.bw + bx + x
+            if !frame.thin {
+                f.means[at] += f.means[blocks + at] * s.in_means[0]
+                f.means[2 * blocks + at] += f.means[blocks + at] * s.in_means[1]
+            }
+            let range: u64 = 0
+            // In the order X, B, Y, which is where they are in the file.
+            for (c, n) in [(0u64, 1u64), (2, 2), (1, 0)] {
+                let v = read[n].px[(y >> frame.thinned[c].1) * read[n].w + (x >> frame.thinned[c].0)]
+                range *= k.means[c].len() + 1
+                for limit in k.means[c] { range += if v > limit { 1 } else { 0 } }
+            }
+            f.ranges[at] = range.to_u8()
+        }
+    }
+}
+
+/// Reads which transforms a square of blocks at `bx`, `by` has, and what goes with them. Undoes
+/// the rest of [[dc_tokens]].
+priv fn read_field(frame: Frame, shared: Option<Tree>, stream: u64, bx: u64, by: u64, mut f: Field, mut r: BitReader) fails { DecodeError } {
+    let w = std.num.min(DC_SIDE, f.bw - bx)
+    let h = std.num.min(DC_SIDE, f.bh - by)
+    let count = r.read(ceil_log2(w * h)) + 1
+    if count > w * h { fail .Malformed }
+    let tw = count_for(w, TILE)
+    let th = count_for(h, TILE)
+    let fields = read_planes([(tw, th), (tw, th), (count, 2), (w, h)], 8, stream, shared, mut r)?
+    for n in 0..2u64 {
+        for i in 0..tw * th {
+            let tile = (by / TILE + i / tw) * f.tw + bx / TILE + i % tw
+            f.chroma[n * f.tw * f.th + tile] = std.num.clamp(fields[n].px[i], -128, 127)
+        }
+    }
+
+    // Transforms and strengths are listed for the first block of each transform only.
+    let next: u64 = 0
+    for y in by..by + h {
+        for x in bx..bx + w {
+            let at = y * f.bw + x
+            let softness = fields[3].px[(y - by) * w + x - bx]
+            if softness < 0 || softness > 7 { fail .Malformed }
+            f.softness[at] = softness.to_u8()
+            if f.codes[at] == COVERED { continue }
+            if next == count { fail .Malformed }
+            let code = fields[2].px[next]
+            let strength = std.num.clamp(fields[2].px[count + next], 0, 255) + 1
+            next += 1
+            if code < 0 || code > 26 { fail .Malformed }
+            let b = Block.of(code.to_u64())
+            // All of its blocks have to be in the same group, and free.
+            if x + b.across > std.num.min(bx + w, (x / SIDE + 1) * SIDE) || y + b.down > std.num.min(by + h, (y / SIDE + 1) * SIDE) { fail .Malformed }
+            if frame.thin && b.across * b.down > 1 { fail .Malformed }
+            for i in 0..b.across * b.down {
+                let covered = at + i / b.across * f.bw + i % b.across
+                if f.codes[covered] != UNKNOWN { fail .Malformed }
+                f.codes[covered] = COVERED
+                f.strengths[covered] = strength.to_u16()
+            }
+            f.codes[at] = code.to_u8()
+            f.used |= 1u32 << code.to_u32()
+        }
+    }
+    if next != count { fail .Malformed }
+}
+
+/// How the coefficients of a frame are coded.
+priv struct Coder {
+    /// How many sets of contexts there are. Each group picks one.
+    priv sets: u64,
+    priv passes: Vec<PassCodes>,
+    /// Quantization steps by `Block.table`, for X, then Y, then B. Empty for those not used.
+    priv steps: Vec<Vec<f32>>,
+}
+
+/// The codes of a pass, and the order of coefficients by `Block.class`, for X, Y and B each.
+priv struct PassCodes { priv book: Codebook, priv orders: Vec<Vec<u64>> }
+
+/// Contexts for how many coefficients a block has, and in all, per context of [[Contexts]].
+priv const COUNT_CONTEXTS: u64 = 37
+priv const ALL_CONTEXTS: u64 = 495
+
+/// Reads the codes of each pass, and before them what else all groups share. Undoes [[ac_global]].
+priv fn read_coder(frame: Frame, f: Field, contexts: Contexts, groups: u64, shared: Option<Tree>, first_stream: u64, mut r: BitReader) -> Coder fails { DecodeError } {
+    let out = Coder { sets: 1, passes: [], steps: [] }
+    let own_steps = r.read(1) == 0
+    let used_classes: u64 = 0
+    let used_tables: u64 = 0
+    for code in 0..BLOCKS.len() {
+        if f.used >> code.to_u32() & 1 == 1 {
+            used_classes |= 1u64 << Block.of(code).class
+            used_tables |= 1u64 << Block.of(code).table
+        }
+    }
+    for table in 0..OF_TABLE.len() {
+        let own: Option<Vec<f32>> = if own_steps { read_steps(table, shared, first_stream + table, mut r)? } else { .None }
+        out.steps.push(own ?? (if used_tables >> table & 1 == 1 { steps_of(table) } else { [] }))
+    }
+
+    out.sets = r.read(ceil_log2(groups)) + 1
+    for _ in 0..frame.passes.len() {
+        let listed = r.pick([(0, 0x5f), (0, 0x13), (0, 0), (13, 0)])
+        let orders: Vec<Vec<u64>> = []
+        for class in 0..ORDERS {
+            let usual = if (listed | used_classes) >> class & 1 == 1 { natural_order(class) } else { [] }
+            for _ in 0..3u64 { orders.push(usual.clone()) }
+        }
+        if listed != 0 {
+            let book = read_codebook(8, true, mut r)?
+            let values = Values.start(book, 0, mut r)
+            for i in 0..3 * ORDERS {
+                if listed >> (i / 3) & 1 == 0 { continue }
+                let usual = std.mem.replace<Vec<u64>>(mut orders[i], [])
+                orders[i] = read_order(book, mut values, usual.len() / 64, move usual, mut r)?
+            }
+            values.finish()?
+        }
+        out.passes.push(PassCodes { book: read_codebook(out.sets * contexts.count * ALL_CONTEXTS, true, mut r)?, orders: move orders })
+    }
+    out
+}
+
+/// Reads the steps of a table if they aren't the usual ones. Most ways to describe them give a few numbers
+/// for one kind of transform. The last, which JPEG files need, lists them all.
+priv fn read_steps(table: u64, shared: Option<Tree>, stream: u64, mut r: BitReader) -> Option<Vec<f32>> fails { DecodeError } {
+    let how = r.read(3)
+    if how == 0 { return .None }
+    let b = Block.of(OF_TABLE[table])
+    let (w, h) = (b.long() * 8, b.short() * 8)
+    if how < 6 && w * h > 64 { fail .Malformed }
+    let out: Vec<f32> = match how {
+        1 => {
+            let own = [0.0f32; 9]
+            read_finenesses(9, mut r, mut own)?
+            let steps: Vec<f32> = []
+            for i in 0..192u64 { steps.push(1.0 / own[i / 64 * 3 + pixel_kind(i % 8, i / 8 % 8)]) }
+            steps
+        },
+        2 => {
+            let own = [0.0f32; 18]
+            read_finenesses(18, mut r, mut own)?
+            let steps: Vec<f32> = []
+            for i in 0..192u64 { steps.push(1.0 / own[i / 64 * 6 + pair_kind(i % 8, i / 8 % 8)]) }
+            steps
+        },
+        3 => {
+            let coarser = [0.0f32; 6]
+            for i in 0..6u64 { coarser[i] = read_factor(mut r)? }
+            quarter_steps(read_bands(mut r)?, coarser)
+        },
+        4 => {
+            let coarser = [0.0f32; 3]
+            for i in 0..3u64 { coarser[i] = read_factor(mut r)? }
+            half_steps(read_bands(mut r)?, coarser)
+        },
+        5 => {
+            let first = [0.0f32; 15]
+            let values = [0.0f32; 48]
+            for c in 0..3u64 {
+                for i in 0..5u64 { first[c * 5 + i] = read_half(mut r)? * 64.0 }
+                for i in 0..4u64 { values[c * 16 + i] = read_half(mut r)? }
+                values[c * 16] *= 64.0
+            }
+            let half = read_bands(mut r)?
+            let square = read_bands(mut r)?
+            let .Some(corner) = bands_from(values, 4) else { fail .Malformed }
+            corner_steps(half, square, corner, first)
+        },
+        6 => band_steps(read_bands(mut r)?, w, h),
+        _ => {
+            let unit = read_half(mut r)?
+            if unit < 1.0e-8 { fail .Malformed }
+            let steps: Vec<f32> = []
+            for p in read_planes([(h, w), (h, w), (h, w)], 8, stream, shared, mut r)? {
+                for v in p.px {
+                    if v <= 0 { fail .Malformed }
+                    steps.push(v.to_f32() * unit)
+                }
+            }
+            steps
+        },
+    }
+    for step in out {
+        if !(step > LEAST_FINENESS && step <= 1.0 / LEAST_FINENESS) { fail .Malformed }
+    }
+    .Some(out)
+}
+
+/// A number that can't be close to 0.
+priv fn read_factor(mut r: BitReader) -> f32 fails { DecodeError } {
+    let v = read_half(mut r)?
+    if v.abs() < 1.0e-8 { fail .Malformed }
+    v
+}
+
+priv fn read_finenesses(n: u64, mut r: BitReader, mut out: [f32]) fails { DecodeError } {
+    for i in 0..n { out[i] = read_factor(mut r)? * 64.0 }
+}
+
+priv fn read_bands(mut r: BitReader) -> Bands fails { DecodeError } {
+    let count = r.read(4) + 1
+    let values = [0.0f32; 48]
+    for c in 0..3u64 {
+        for i in 0..count { values[c * 16 + i] = read_half(mut r)? }
+        values[c * 16] *= 64.0
+    }
+    let .Some(out) = bands_from(values, count) else { fail .Malformed }
+    out
+}
+
+/// Reads one channel of a block, adding `unit` times each value to `q`. Undoes [[code_block]], and
+/// returns the same count. `first` is the first context of the group's set, and `context` the block's
+/// own of `contexts`.
+@inline
+priv fn read_block(order: [u64], first: u64, contexts: u64, context: u64, guess: u32, unit: f32, book: Codebook, mut values: Values, mut r: BitReader, mut q: [f32]) -> u32 fails { DecodeError } {
+    let size = order.len()
+    let skipped = size / 64
+    let halvings = skipped.trailing_zeros()
+    let left = values.next(book, first + count_bucket(guess) * contexts + context, mut r)?.to_u64()
+    let per_block = (left + skipped - 1) >> halvings
+    let previous: u64 = if left > size / 16 { 0 } else { 1 }
+    let coefficients = first + COUNT_CONTEXTS * contexts + 458 * context
+    let k = skipped
+    while left > 0 {
+        if left > size - k { fail .Malformed } // more nonzeros than places
+        let near = NONZERO_CONTEXT[(left + skipped - 1) >> halvings] + FREQUENCY_CONTEXT[k >> halvings]
+        let v = values.next(book, coefficients + near.to_u64() * 2 + previous, mut r)?
+        previous = if v != 0 { 1 } else { 0 }
+        if v != 0 { q[order[k]] += unpack_signed(v).to_f32() * unit }
+        left -= previous
+        k += 1
+    }
+    per_block.to_u32()
+}
+
+/// What reading groups needs room for.
+priv struct Room { priv coeffs: [Vec<f32>; 3], priv space: Vec<f32>, priv shares: [f32; 2048] }
+
+/// Room for the largest transform that a frame has.
+pub fn Room.new(f: Field) -> Room {
+    let (blocks, long) = (1u64, 1u64)
+    for code in 0..BLOCKS.len() {
+        if f.used >> code.to_u32() & 1 == 0 { continue }
+        let b = Block.of(code)
+        blocks = std.num.max(blocks, b.across * b.down)
+        long = std.num.max(long, b.long())
+    }
+    let none = Vec.filled<f32>(blocks * 64, 0.0)
+    Room { coeffs: [none.clone(), none.clone(), none.clone()], space: move none, shares: mean_shares(long) }
+}
+
+/// The coefficients of a JPEG file, in the order that those have.
+priv struct Coefficients {
+    /// 64 per block, for X, then Y, then B.
+    priv values: Vec<i16>,
+    /// How many blocks each has, and how many are in a row.
+    priv count: u64,
+    priv stride: u64,
+    /// The quantization steps of each, and how much finer than those of Y they are, 2048 being the same.
+    priv steps: [i32; 192],
+    priv finer: [i32; 192],
+    /// What was added to the means.
+    priv raised: [i32; 3],
+}
+
+pub fn Coefficients.empty() -> Coefficients {
+    Coefficients { values: [], count: 0, stride: 0, steps: [0i32; 192], finer: [0i32; 192], raised: [0i32; 3] }
+}
+
+/// What a quantization step of 1 in a JPEG file is here: 1/2040, as a number with 10 bits of mantissa.
+priv const JPEG_UNIT: f32 = 0.0004901885986328125
+
+/// Room for the coefficients of a frame whose steps came from a JPEG file.
+pub fn Coefficients.new(f: Field, frame: Frame, steps: Vec<f32>) -> Coefficients fails { DecodeError } {
+    let out = Coefficients.empty()
+    out.count = f.bw * f.bh
+    out.stride = f.bw
+    for i in 0..192u64 {
+        let step = steps[i / 64 * 64 + sideways(i % 64)]
+        let whole = std.f32.round(step / JPEG_UNIT)
+        if whole < 1.0 || whole > 65_535.0 || whole * JPEG_UNIT != step { fail .Malformed }
+        out.steps[i] = whole.to_i32()
+    }
+    compare_steps(mut out, frame.ycc)
+    out.values = Vec.filled<i16>(3 * 64 * out.count, 0)
+    out
+}
+
+/// Fills in what follows from the steps.
+pub fn compare_steps(mut b: Coefficients, ycc: bool) {
+    for i in 0..192u64 { b.finer[i] = 2048 * b.steps[64 + i % 64] / b.steps[i] }
+    for c in 0..3u64 { b.raised[c] = if ycc { 0 } else { 1024 / b.steps[c * 64] } }
+}
+
+/// Where the coefficient `k` of a block in a JPEG file is in blocks here, whose first row holds the vertical ones.
+@inline
+priv fn sideways(k: u64) -> u64 {
+    let at = ZIGZAG[k].to_u64()
+    at % 8 * 8 + at / 8
+}
+
+/// Keeps a channel of a block. `factor` is how much of Y is in it, in steps of 1/84.
+priv fn Coefficients.keep(mut b: Coefficients, c: u64, place: u64, mean: f32, factor: i32, q: Vec<f32>, luma: Vec<f32>) fails { DecodeError } {
+    let at = (c * b.count + place) * 64
+    b.values[at] = std.num.clamp(mean - b.raised[c].to_f32(), -2047.0, 2047.0).to_i32().to_i16()
+    for k in 1..64u64 {
+        let i = sideways(k)
+        let v = q[i].to_i32()
+        if factor != 0 { v += share_of(luma[i].to_i32(), b.finer[c * 64 + k], factor * 2048 / 84) }
+        if v < -4095 || v > 4095 { fail .Malformed }
+        b.values[at + k] = v.to_i16()
+    }
+}
+
+/// How much of a coefficient of Y another channel has. libjxl's numbers wrap around too.
+@overflow(wrap)
+priv fn share_of(luma: i32, finer: i32, factor: i32) -> i32 { (luma * ((finer * factor + 1024) >> 11) + 1024) >> 11 }
+
+/// Makes means whole numbers, as JPEG files have them. Those can't have any of Y in the other channels.
+priv fn plain_scales(s: Scales) -> Scales fails { DecodeError } {
+    if s.base != [0.0, 0.0] || s.in_means != [0.0, 0.0] || s.per_step != 1.0 / 84.0 { fail .Malformed }
+    Scales { scale: s.scale, means: [1.0, 1.0, 1.0], base: s.base, per_step: s.per_step, in_means: s.in_means, contexts: s.contexts.clone() }
+}
+
+/// Reads one group, whose first block is at `bx`, `by`, and returns its pixels: X, then Y, then B, each `GROUP`
+/// wide and high, or keeps its coefficients if there is room in `kept`. There is a reader per
+/// pass, or for a partial file per pass that is there.
+priv fn read_group(header: Header, frame: Frame, f: Field, s: Scales, coder: Coder, bx: u64, by: u64, mut readers: Vec<BitReader>, mut kept: Coefficients) -> Vec<f32> fails { DecodeError } {
+    let room = Room.new(f)
+    let px = Vec.filled<f32>(if kept.values.len() > 0 { 0 } else { 3 * PLANE }, 0.0)
+    let passes = readers.len()
+    // Nonzeros per block and channel, which predict the next blocks' counts.
+    let nonzeros: Vec<[u32; 3072]> = []
+    let values: Vec<Values> = []
+    let first: Vec<u64> = []
+    for n in 0..passes {
+        let set = readers[n].read(ceil_log2(coder.sets))
+        if set >= coder.sets { fail .Malformed }
+        first.push(set * s.contexts.count * ALL_CONTEXTS)
+        nonzeros.push([0u32; 3072])
+        values.push(Values.start(coder.passes[n].book, 0, mut readers[n]))
+    }
+    let blocks = f.bw * f.bh
+    let boosts = [std.f32.pow(1.25, frame.x_scale.to_f32() - 2.0), 1.0, std.f32.pow(1.25, frame.b_scale.to_f32() - 2.0)]
+    for row in 0..std.num.min(SIDE, f.bh - by) {
+        for r in readers { r.check()? }
+        for col in 0..std.num.min(SIDE, f.bw - bx) {
+            let at = (by + row) * f.bw + bx + col
+            if f.codes[at] == COVERED { continue }
+            let code = f.codes[at].to_u64()
+            let b = Block.of(code)
+            let size = b.across * b.down * 64
+            for c in [1u64, 0, 2] {
+                for i in 0..size / 8 { std.simd.f32x8.store_slice(splat(0.0), mut room.coeffs[c], i * 8) }
+                let (across, down) = frame.thinned[c]
+                if col & ((1u64 << across) - 1) != 0 || row & ((1u64 << down) - 1) != 0 { continue }
+                let context = s.contexts.pick(f, at, b.class, c)
+                let (x, y) = (col >> across, row >> down)
+                let here = c * 1024 + y * SIDE + x
+                for n in 0..passes {
+                    let guess = guess_nonzeros(nonzeros[n], here, x, y)
+                    let codes = coder.passes[n]
+                    let unit = (1u32 << frame.passes[n].late_bits).to_f32()
+                    let count = read_block(codes.orders[b.class * 3 + c], first[n], s.contexts.count, context, guess, unit, codes.book, mut values[n], mut readers[n], mut room.coeffs[c])?
+                    for i in 0..b.across * b.down { nonzeros[n][here + i / b.across * SIDE + i % b.across] = count }
+                }
+            }
+
+            let tile = (by + row) / TILE * f.tw + (bx + col) / TILE
+            if kept.values.len() > 0 {
+                if code != 0 { fail .Malformed }
+                for c in 0..3u64 {
+                    let (across, down) = frame.thinned[c]
+                    if col & ((1u64 << across) - 1) != 0 || row & ((1u64 << down) - 1) != 0 { continue }
+                    let place = ((by + row) >> down) * f.bw + ((bx + col) >> across)
+                    let factor = if c == 1 || frame.thin { 0 } else { f.chroma[c / 2 * f.tw * f.th + tile] }
+                    kept.keep(c, place, f.means[c * blocks + place], factor, room.coeffs[c], room.coeffs[1])?
+                }
+                continue
+            }
+            let step = 1.0 / (s.scale * f.strengths[at].to_f32())
+            let from_y = [
+                splat(s.base[0] + f.chroma[tile].to_f32() * s.per_step),
+                splat(0.0),
+                splat(s.base[1] + f.chroma[f.tw * f.th + tile].to_f32() * s.per_step),
+            ]
+            for i in 0..size / 8 {
+                let luma = splat(0.0)
+                for c in [1u64, 0, 2] {
+                    let steps = std.simd.f32x8.load_slice(coder.steps[b.table], c * size + i * 8) * splat(step / boosts[c])
+                    let v = restored8(std.simd.f32x8.load_slice(room.coeffs[c], i * 8), header.restored[c], header.restored[3]) * steps + luma * from_y[c]
+                    if c == 1 { luma = v }
+                    std.simd.f32x8.store_slice(v, mut room.coeffs[c], i * 8)
+                }
+            }
+            for c in 0..3u64 {
+                let (across, down) = frame.thinned[c]
+                if col & ((1u64 << across) - 1) != 0 || row & ((1u64 << down) - 1) != 0 { continue }
+                let place = ((by + row) >> down) * f.bw + ((bx + col) >> across)
+                put_means(b, room.shares, f.means, c * blocks + place, f.bw, mut room.coeffs[c])
+                draw(code, room.coeffs[c], mut room.space, mut px, c * PLANE + (row >> down) * 8 * GROUP + (col >> across) * 8, GROUP)
+            }
+        }
+    }
+    for v in values { v.finish()? }
+    for r in readers { r.check()? }
+    px
+}
+
+/// Values restored from eight quantized coefficients, before weighting.
+@inline
+priv fn restored8(q: simd<f32, 8>, one: f32, off: f32) -> simd<f32, 8> {
+    let size = abs8(q)
+    let large = q - splat(off) / q
+    let small = std.simd.f32x8.select(size < splat(0.5), splat(0.0), q * splat(one))
+    std.simd.f32x8.select(size < splat(1.5), small, large)
+}

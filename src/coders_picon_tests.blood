@@ -1,0 +1,40 @@
+namespace app
+
+test "picon decodes xpm personal icon" {
+    let file = std.bytes.of_str("/* XPM */\nstatic char *picon[] = {\n\"2 2 2 1\",\n\"a c #ff0000\",\n\"b c #0000ff\",\n\"ab\",\n\"ba\"\n};\n")
+    let img = decode_picon(file)?
+    assert img.w == 2 && img.h == 2
+    let a = px(img, 0, 0)
+    assert a.r == 255 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 0 && b.g == 0 && b.b == 255 && b.a == 255
+    let c = px(img, 0, 1)
+    assert c.r == 0 && c.g == 0 && c.b == 255
+    let d = px(img, 1, 1)
+    assert d.r == 255 && d.g == 0 && d.b == 0
+}
+
+test "picon encode decode round trip" {
+    let img = blank_image(3, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let encoded = encode_picon(img)?
+    let back = decode_picon(encoded)?
+    assert back.w == 3 && back.h == 2
+    let a = px(back, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30
+    let b = px(back, 1, 0)
+    assert b.r == 200 && b.g == 100 && b.b == 50
+    let c = px(back, 0, 1)
+    assert c.r == 255 && c.g == 255 && c.b == 255
+    let d = px(back, 2, 1)
+    assert d.r == 10 && d.g == 20 && d.b == 30
+}
+
+test "picon rejects non xpm input" {
+    let junk = std.bytes.of_str("not an xpm file")
+    let outcome: Result<image.Image, Error> = try { .Ok(decode_picon(junk)?) } catch { err => .Err(err) }
+    assert outcome is .Err(.Malformed)
+}

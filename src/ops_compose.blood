@@ -1,0 +1,448 @@
+namespace app
+
+@derive(Eq, Show, Copy)
+pub enum Compose { Over, Copy, Multiply, Screen, Overlay, Darken, Lighten, Difference, Add, Subtract, Blend, Dissolve, Bump, Divide, Modulus, Threshold, Xor, LinearDodge, LinearBurn, ColorDodge, ColorBurn, HardLight, SoftLight, Exclusion, Saturate, Hue, Luminize }
+
+pub fn parse_compose(text: str) -> Compose fails { Error } {
+    let lower = std.text.ascii_lower_str(text.trim())
+    match lower {
+        "over" | "src_over" | "srcover" => .Over,
+        "copy" | "src" | "replace" => .Copy,
+        "multiply" => .Multiply,
+        "screen" => .Screen,
+        "overlay" => .Overlay,
+        "darken" => .Darken,
+        "lighten" => .Lighten,
+        "difference" => .Difference,
+        "add" | "plus" => .Add,
+        "subtract" | "minus" | "minusdst" => .Subtract,
+        "blend" => .Blend,
+        "dissolve" => .Dissolve,
+        "bump" | "bumpmap" => .Bump,
+        "divide" => .Divide,
+        "modulus" | "modulusadd" => .Modulus,
+        "threshold" => .Threshold,
+        "xor" => .Xor,
+        "lineardodge" | "linear_dodge" => .LinearDodge,
+        "linearburn" | "linear_burn" => .LinearBurn,
+        "colordodge" | "color_dodge" => .ColorDodge,
+        "colorburn" | "color_burn" => .ColorBurn,
+        "hardlight" | "hard_light" => .HardLight,
+        "softlight" | "soft_light" => .SoftLight,
+        "exclusion" => .Exclusion,
+        "saturate" | "saturation" => .Saturate,
+        "hue" => .Hue,
+        "luminize" | "luminise" => .Luminize,
+        _ => fail .BadOption,
+    }
+}
+
+fn compose_round_to_unity(value: f64) -> f64 {
+    if value > 0.0 {
+        if value < 1.0 { return value }
+        return 1.0
+    }
+    0.0
+}
+
+fn compose_safe_reciprocal(value: f64) -> f64 {
+    let sign = if value < 0.0 { -1.0 } else { 1.0 }
+    if sign * value < 1.0e-12 { return sign / 1.0e-12 }
+    1.0 / value
+}
+
+fn compose_alpha(mode: Compose, sa: f64, da: f64) -> f64 {
+    match mode {
+        .Over | .Dissolve => sa + da - sa * da,
+        .Add | .Blend => compose_round_to_unity(sa + da),
+        .Xor => sa + da - 2.0 * sa * da,
+        .Modulus | .Threshold | .Hue | .Saturate | .Luminize => 1.0,
+        .Copy => sa,
+        _ => compose_round_to_unity(sa + da - sa * da),
+    }
+}
+
+fn compose_alpha_out(mode: Compose, sa: f64, da: f64) -> f64 {
+    match mode {
+        .Difference => std.f64.abs(sa - da),
+        .Over | .Dissolve => sa + da - sa * da,
+        .Add | .Blend => compose_round_to_unity(sa + da),
+        .Xor => sa + da - 2.0 * sa * da,
+        .Modulus => (sa + da) - std.f64.floor(sa + da),
+        .Hue | .Saturate | .Luminize => std.f64.max(sa, da),
+        .Threshold => 1.0,
+        .Copy => sa,
+        _ => compose_round_to_unity(sa + da - sa * da),
+    }
+}
+
+fn compose_channel(mode: Compose, sa: f64, da: f64, sc: f64, dc: f64, alpha: f64) -> f64 {
+    let quantum: f64 = 65535.0
+    let scale = 1.0 / 65535.0
+    let sca = scale * sa * sc
+    let dca = scale * da * dc
+    let gamma = compose_safe_reciprocal(alpha)
+    match mode {
+        .Over => quantum * gamma * (sca + dca * (1.0 - sa)),
+        .Multiply => quantum * gamma * (sca * dca + sca * (1.0 - da) + dca * (1.0 - sa)),
+        .Screen => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = compose_round_to_unity(s + d - s * d)
+            quantum * gamma * compose_round_to_unity(sa * da * blend + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .Overlay => {
+            if 2.0 * dca < da {
+                quantum * gamma * (2.0 * dca * sca + dca * (1.0 - sa) + sca * (1.0 - da))
+            } else {
+                quantum * gamma * (da * sa - 2.0 * (sa - sca) * (da - dca) + dca * (1.0 - sa) + sca * (1.0 - da))
+            }
+        }
+        .Darken => {
+            if sca * da < dca * sa {
+                quantum * gamma * (sca + dca * (1.0 - sa))
+            } else {
+                quantum * gamma * (dca + sca * (1.0 - da))
+            }
+        }
+        .Lighten => {
+            if sca * da > dca * sa {
+                quantum * gamma * (sca + dca * (1.0 - sa))
+            } else {
+                quantum * gamma * (dca + sca * (1.0 - da))
+            }
+        }
+        .Difference => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = std.f64.abs(s - d)
+            quantum * gamma * compose_round_to_unity(sa * da * blend + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .Add => quantum * (sca + dca),
+        .Subtract => gamma * (sa * sc + da * dc - 2.0 * da * dc * sa),
+        .Blend => quantum * gamma * (sca + dca),
+        .Dissolve => quantum * gamma * (sca + dca * (1.0 - sa)),
+        .Xor => quantum * gamma * (sca * (1.0 - da) + dca * (1.0 - sa)),
+        .Modulus => {
+            let sum = sca + dca
+            quantum * (sum - std.f64.floor(sum))
+        }
+        .Threshold => {
+            let s = if sa > 0.0 { sca / sa } else { 0.0 }
+            let d = if da > 0.0 { dca / da } else { 0.0 }
+            let limit = 0.05 * quantum
+            let blend = if std.f64.abs(2.0 * (s - d)) < limit { d } else { d + (s - d) * 0.5 }
+            quantum * (sa * da * compose_round_to_unity(blend) + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .LinearDodge => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = compose_round_to_unity(s + d)
+            quantum * gamma * compose_round_to_unity(sa * da * blend + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .LinearBurn => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = compose_round_to_unity(s + d - 1.0)
+            quantum * gamma * compose_round_to_unity(sa * da * blend + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .Exclusion => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = compose_round_to_unity(s + d - 2.0 * s * d)
+            quantum * gamma * compose_round_to_unity(sa * da * blend + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .HardLight => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = if s <= 0.5 { 2.0 * s * d } else { 1.0 - 2.0 * (1.0 - s) * (1.0 - d) }
+            quantum * gamma * compose_round_to_unity((1.0 - da) * sca + (1.0 - sa) * dca + blend * sa * da)
+        }
+        .SoftLight => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = if s <= 0.5 {
+                d - (1.0 - 2.0 * s) * d * (1.0 - d)
+            } else {
+                let peak = if d > 0.25 { std.f64.sqrt(d) } else { ((16.0 * d - 12.0) * d + 4.0) * d }
+                d + (2.0 * s - 1.0) * (peak - d)
+            }
+            quantum * gamma * compose_round_to_unity(sa * da * blend + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .ColorDodge => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = if s >= 1.0 {
+                1.0
+            } else if d <= 0.0 {
+                0.0
+            } else if (1.0 - s) <= 0.0 {
+                1.0
+            } else {
+                std.f64.min(1.0, d / (1.0 - s))
+            }
+            quantum * gamma * (sa * da * blend + sca * (1.0 - da) + dca * (1.0 - sa))
+        }
+        .ColorBurn => {
+            let s = if sa > 0.0 { compose_round_to_unity(sca / sa) } else { 0.0 }
+            let d = if da > 0.0 { compose_round_to_unity(dca / da) } else { 0.0 }
+            let blend = if std.f64.abs(s) < 1.0e-12 {
+                0.0
+            } else {
+                std.f64.min(1.0, std.f64.max(0.0, 1.0 - (1.0 - d) / s))
+            }
+            quantum * gamma * compose_round_to_unity(sa * da * blend + sa * (1.0 - da) * s + da * (1.0 - sa) * d)
+        }
+        .Divide => {
+            let s = if sa > 0.0 { sca / sa } else { 0.0 }
+            let d = if da > 0.0 { dca / da } else { 0.0 }
+            let blend = if std.f64.abs(s) < 1.0e-12 { 1.0 } else { compose_round_to_unity(d / s) }
+            quantum * gamma * compose_round_to_unity(sca * (1.0 - da) + dca * (1.0 - sa) + sa * da * blend)
+        }
+        .Copy => quantum * sca,
+        .Bump | .Hue | .Saturate | .Luminize => dc,
+    }
+}
+
+fn compose_has_transparency(img: view image.Image) -> bool {
+    let at: u64 = 3
+    while at < img.pixels.len() {
+        if img.pixels[at] != 255 { return true }
+        at += 4
+    }
+    false
+}
+
+fn compose_quantum_char(quantum: f64) -> u8 {
+    let rounded: u32 = if !(quantum > 0.0) { 0 } else if quantum >= 65535.0 { 65535 } else { (quantum + 0.5).to_u32() }
+    (rounded / 257).to_u8()
+}
+
+fn compose_intensity(c: Rgba) -> f64 {
+    0.212656 * c.r.to_f64() * 257.0 + 0.715158 * c.g.to_f64() * 257.0 + 0.072186 * c.b.to_f64() * 257.0
+}
+
+fn compose_hsv_channel(src: Rgba, dst: Rgba, mode: Compose) -> (f64, f64, f64) {
+    let (sh, ss, sv) = rgb_to_hsb(src.r.to_f64() * 257.0, src.g.to_f64() * 257.0, src.b.to_f64() * 257.0)
+    let (dh, ds, dv) = rgb_to_hsb(dst.r.to_f64() * 257.0, dst.g.to_f64() * 257.0, dst.b.to_f64() * 257.0)
+    let hue = if mode == .Hue { sh } else { dh }
+    let saturation = if mode == .Saturate { ss } else { ds }
+    let brightness = if mode == .Luminize { sv } else { dv }
+    hsb_to_rgb(hue, saturation, brightness)
+}
+
+pub fn composite_pixel(dst: Rgba, src: Rgba, mode: Compose, alpha_active: bool) -> Rgba {
+    if mode == .Copy {
+        return src
+    }
+    let scale = 1.0 / 65535.0
+    let sa = src.a.to_f64() * 257.0 * scale
+    let da = dst.a.to_f64() * 257.0 * scale
+    if mode == .Hue || mode == .Saturate || mode == .Luminize {
+        let (r, g, b) = if sa <= 0.0 {
+            (dst.r.to_f64() * 257.0, dst.g.to_f64() * 257.0, dst.b.to_f64() * 257.0)
+        } else if da <= 0.0 {
+            (src.r.to_f64() * 257.0, src.g.to_f64() * 257.0, src.b.to_f64() * 257.0)
+        } else {
+            compose_hsv_channel(src, dst, mode)
+        }
+        let out_alpha = if sa <= 0.0 {
+            da
+        } else if da <= 0.0 {
+            sa
+        } else {
+            std.f64.max(sa, da)
+        }
+        return Rgba {
+            r: compose_quantum_char(r),
+            g: compose_quantum_char(g),
+            b: compose_quantum_char(b),
+            a: if alpha_active { compose_quantum_char(65535.0 * out_alpha) } else { 255 },
+        }
+    }
+    if mode == .Bump {
+        let intensity = compose_intensity(src)
+        let factor = intensity * scale
+        let r = if sa <= 0.0 { dst.r.to_f64() * 257.0 } else { factor * dst.r.to_f64() * 257.0 }
+        let g = if sa <= 0.0 { dst.g.to_f64() * 257.0 } else { factor * dst.g.to_f64() * 257.0 }
+        let b = if sa <= 0.0 { dst.b.to_f64() * 257.0 } else { factor * dst.b.to_f64() * 257.0 }
+        return Rgba {
+            r: compose_quantum_char(r),
+            g: compose_quantum_char(g),
+            b: compose_quantum_char(b),
+            a: if alpha_active { compose_quantum_char(65535.0 * factor * da) } else { 255 },
+        }
+    }
+    let alpha = compose_alpha(mode, sa, da)
+    let out_alpha = if alpha_active { compose_alpha_out(mode, sa, da) } else { 1.0 }
+    let sc_r = src.r.to_f64() * 257.0
+    let sc_g = src.g.to_f64() * 257.0
+    let sc_b = src.b.to_f64() * 257.0
+    let dc_r = dst.r.to_f64() * 257.0
+    let dc_g = dst.g.to_f64() * 257.0
+    let dc_b = dst.b.to_f64() * 257.0
+    Rgba {
+        r: compose_quantum_char(compose_channel(mode, sa, da, sc_r, dc_r, alpha)),
+        g: compose_quantum_char(compose_channel(mode, sa, da, sc_g, dc_g, alpha)),
+        b: compose_quantum_char(compose_channel(mode, sa, da, sc_b, dc_b, alpha)),
+        a: compose_quantum_char(65535.0 * out_alpha),
+    }
+}
+
+pub fn apply_composite(base: view image.Image, overlay: view image.Image, mode: Compose, off_x: i64, off_y: i64, gravity: Gravity) -> image.Image fails { Error } {
+    validate_image(base)?
+    validate_image(overlay)?
+    let x = off_x
+    let y = off_y
+    if off_x == 0 && off_y == 0 && gravity != .NorthWest {
+        match gravity {
+            .NorthWest => {}
+            .North => { x = ((base.w.to_i64() - overlay.w.to_i64()) / 2) }
+            .NorthEast => { x = base.w.to_i64() - overlay.w.to_i64() }
+            .West => { y = ((base.h.to_i64() - overlay.h.to_i64()) / 2) }
+            .Center => {
+                x = ((base.w.to_i64() - overlay.w.to_i64()) / 2)
+                y = ((base.h.to_i64() - overlay.h.to_i64()) / 2)
+            }
+            .East => {
+                x = base.w.to_i64() - overlay.w.to_i64()
+                y = ((base.h.to_i64() - overlay.h.to_i64()) / 2)
+            }
+            .SouthWest => { y = base.h.to_i64() - overlay.h.to_i64() }
+            .South => {
+                x = ((base.w.to_i64() - overlay.w.to_i64()) / 2)
+                y = base.h.to_i64() - overlay.h.to_i64()
+            }
+            .SouthEast => {
+                x = base.w.to_i64() - overlay.w.to_i64()
+                y = base.h.to_i64() - overlay.h.to_i64()
+            }
+        }
+    }
+    let count = base.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = base.pixels[i]
+        dst[i + 1] = base.pixels[i + 1]
+        dst[i + 2] = base.pixels[i + 2]
+        dst[i + 3] = base.pixels[i + 3]
+        i += 4
+    }
+    let sy_min = std.num.max(-y, 0)
+    let sx_min = std.num.max(-x, 0)
+    let oy_max = std.num.min(overlay.h.to_i64(), base.h.to_i64() - y)
+    let ox_max = std.num.min(overlay.w.to_i64(), base.w.to_i64() - x)
+    if oy_max <= sy_min || ox_max <= sx_min { return image.Image { w: base.w, h: base.h, pixels: move pixels } }
+    let alpha_active = compose_has_transparency(base) || compose_has_transparency(overlay)
+    let sy = sy_min
+    while sy < oy_max {
+        let sx = sx_min
+        while sx < ox_max {
+            let bx = (sx + x).to_u32()
+            let by = (sy + y).to_u32()
+            let d = px(base, bx, by)
+            let s = px(overlay, sx.to_u32(), sy.to_u32())
+            set_px(mut dst, bx, by, base.w, composite_pixel(d, s, mode, alpha_active))
+            sx += 1
+        }
+        sy += 1
+    }
+    image.Image { w: base.w, h: base.h, pixels: move pixels }
+}
+
+pub fn apply_flatten(move images: Vec<image.Image>, bg: Rgba) -> image.Image fails { Error } {
+    if images.len() == 0 { fail .NoInput }
+    let first = images[0]
+    let acc = blank_image(first.w, first.h, bg)
+    let result = acc
+    for item in move images {
+        let canvas = if item.w > result.w || item.h > result.h {
+            apply_extent(result, std.num.max(result.w, item.w), std.num.max(result.h, item.h), 0, 0, .NorthWest, bg)?
+        } else {
+            result
+        }
+        result = apply_composite(canvas, item, .Over, 0, 0, .NorthWest)?
+    }
+    result
+}
+
+pub fn apply_append(images: Vec<image.Image>, vertical: bool, bg: Rgba, gravity: Gravity) -> image.Image fails { Error } {
+    if images.len() == 0 { fail .NoInput }
+    let total_w: u32 = 0
+    let total_h: u32 = 0
+    let max_w: u32 = 0
+    let max_h: u32 = 0
+    for img in images {
+        max_w = std.num.max(max_w, img.w)
+        max_h = std.num.max(max_h, img.h)
+        total_w += img.w
+        total_h += img.h
+    }
+    let cw = if vertical { max_w } else { total_w }
+    let ch = if vertical { total_h } else { max_h }
+    let canvas = blank_image(cw, ch, bg)
+    let pixels = canvas.pixels
+    let dst = pixels.slice_mut(0, pixels.len())
+    let cursor_x: i64 = 0
+    let cursor_y: i64 = 0
+    for img in images {
+        let ox: i64 = if vertical {
+            match gravity {
+                .NorthEast | .East | .SouthEast => (cw - img.w).to_i64(),
+                .North | .Center | .South => ((cw - img.w).to_i64()) / 2,
+                _ => 0,
+            }
+        } else { cursor_x }
+        let oy: i64 = if vertical {
+            cursor_y
+        } else {
+            match gravity {
+                .SouthWest | .South | .SouthEast => (ch - img.h).to_i64(),
+                .West | .Center | .East => ((ch - img.h).to_i64()) / 2,
+                _ => 0,
+            }
+        }
+        let y: u32 = 0
+        while y < img.h {
+            let x: u32 = 0
+            while x < img.w {
+                let tx = (x.to_i64() + ox).to_u32()
+                let ty = (y.to_i64() + oy).to_u32()
+                set_px(mut dst, tx, ty, cw, px(img, x, y))
+                x += 1
+            }
+            y += 1
+        }
+        if vertical { cursor_y += img.h.to_i64() } else { cursor_x += img.w.to_i64() }
+    }
+    image.Image { w: cw, h: ch, pixels: move pixels }
+}
+
+pub fn apply_diff(a: view image.Image, b: view image.Image, fuzz: f64) -> (u64, image.Image) fails { Error } {
+    validate_image(a)?
+    validate_image(b)?
+    if a.w != b.w || a.h != b.h { fail .Unsupported }
+    let count = a.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let mismatched: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let ca = Rgba { r: a.pixels[i], g: a.pixels[i + 1], b: a.pixels[i + 2], a: a.pixels[i + 3] }
+        let cb = Rgba { r: b.pixels[i], g: b.pixels[i + 1], b: b.pixels[i + 2], a: b.pixels[i + 3] }
+        let dr = if ca.r > cb.r { ca.r - cb.r } else { cb.r - ca.r }
+        let dg = if ca.g > cb.g { ca.g - cb.g } else { cb.g - ca.g }
+        let db = if ca.b > cb.b { ca.b - cb.b } else { cb.b - ca.b }
+        let da = if ca.a > cb.a { ca.a - cb.a } else { cb.a - ca.a }
+        let d = std.num.max(dr, std.num.max(dg, std.num.max(db, da)))
+        if d.to_u32() > fuzz_bytes(fuzz) { mismatched += 1 }
+        dst[i] = dr
+        dst[i + 1] = dg
+        dst[i + 2] = db
+        dst[i + 3] = 255
+        i += 4
+    }
+    (mismatched, image.Image { w: a.w, h: a.h, pixels: move pixels })
+}

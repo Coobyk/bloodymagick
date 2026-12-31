@@ -1,0 +1,206 @@
+namespace app
+
+fn dm_test_image() -> image.Image {
+    let img = blank_image(3, 3, Rgba { r: 0, g: 0, b: 50, a: 255 })
+    let dst = img.pixels.slice_mut(0, 36)
+    let y: u32 = 0
+    while y < 3 {
+        let x: u32 = 0
+        while x < 3 {
+            set_px(mut dst, x, y, 3, Rgba { r: (x * 80).to_u8(), g: (y * 80).to_u8(), b: 50, a: 255 })
+            x += 1
+        }
+        y += 1
+    }
+    img
+}
+
+fn dm_wide_image() -> image.Image {
+    let img = blank_image(8, 8, Rgba { r: 0, g: 0, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 256)
+    let y: u32 = 0
+    while y < 8 {
+        let x: u32 = 0
+        while x < 8 {
+            set_px(mut dst, x, y, 8, Rgba { r: (x * 30).to_u8(), g: (y * 30).to_u8(), b: 100, a: 255 })
+            x += 1
+        }
+        y += 1
+    }
+    img
+}
+
+fn dm_bg() -> Rgba {
+    Rgba { r: 9, g: 17, b: 33, a: 255 }
+}
+
+test "distort barrel zero factor is identity" {
+    let img = dm_test_image()
+    let out = apply_distort_barrel(img, 0.0, dm_bg())
+    assert out.w == 3 && out.h == 3
+    let i: u64 = 0
+    while i < 36 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "distort barrel positive bends inward" {
+    let img = dm_test_image()
+    let out = apply_distort_barrel(img, 0.25, dm_bg())
+    assert out.w == 3 && out.h == 3
+    assert px(out, 0, 0) == Rgba { r: 3, g: 3, b: 50, a: 255 }
+    assert px(out, 1, 0) == Rgba { r: 80, g: 14, b: 50, a: 255 }
+    assert px(out, 2, 0) == Rgba { r: 157, g: 3, b: 50, a: 255 }
+    assert px(out, 1, 1) == Rgba { r: 80, g: 80, b: 50, a: 255 }
+    assert px(out, 2, 2) == Rgba { r: 157, g: 157, b: 50, a: 255 }
+}
+
+test "distort barrel negative pinches outward" {
+    let img = dm_test_image()
+    let out = apply_distort_barrel(img, -0.25, dm_bg())
+    assert out.w == 3 && out.h == 3
+    assert px(out, 0, 0) == Rgba { r: 1, g: 1, b: 49, a: 255 }
+    assert px(out, 1, 0) == Rgba { r: 68, g: 3, b: 47, a: 255 }
+    assert px(out, 1, 1) == Rgba { r: 80, g: 80, b: 50, a: 255 }
+    assert px(out, 0, 2) == Rgba { r: 1, g: 149, b: 49, a: 255 }
+}
+
+test "distort barrel keeps a uniform image uniform" {
+    let img = blank_image(3, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let out = apply_distort_barrel(img, 0.25, dm_bg())
+    let i: u64 = 0
+    while i < 36 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "distort barrel rejects non-finite factor" {
+    let img = dm_test_image()
+    let out = apply_distort_barrel(img, std.f64.NAN, dm_bg())
+    let i: u64 = 0
+    while i < 36 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "distort polar samples angle and radius" {
+    let img = dm_test_image()
+    let out = apply_distort_polar(img, dm_bg(), false)
+    assert out.w == 3 && out.h == 3
+    assert px(out, 0, 0) == Rgba { r: 4, g: 101, b: 43, a: 255 }
+    assert px(out, 1, 0) == Rgba { r: 5, g: 69, b: 42, a: 255 }
+    assert px(out, 1, 1) == Rgba { r: 45, g: 9, b: 42, a: 255 }
+    assert px(out, 2, 1) == Rgba { r: 140, g: 120, b: 50, a: 255 }
+    assert px(out, 1, 2) == Rgba { r: 80, g: 120, b: 50, a: 255 }
+}
+
+test "distort depolar samples cartesian source" {
+    let img = dm_test_image()
+    let out = apply_distort_polar(img, dm_bg(), true)
+    assert out.w == 3 && out.h == 3
+    assert px(out, 0, 0) == Rgba { r: 63, g: 70, b: 50, a: 255 }
+    assert px(out, 1, 0) == Rgba { r: 80, g: 100, b: 50, a: 255 }
+    assert px(out, 1, 1) == Rgba { r: 80, g: 140, b: 50, a: 255 }
+    assert px(out, 2, 1) == Rgba { r: 132, g: 50, b: 50, a: 255 }
+    assert px(out, 1, 2) == Rgba { r: 62, g: 124, b: 46, a: 255 }
+}
+
+test "distort polar keeps the centre colour" {
+    let img = blank_image(5, 5, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let polar = apply_distort_polar(img, dm_bg(), false)
+    let depolar = apply_distort_polar(img, dm_bg(), true)
+    assert px(polar, 2, 2) == Rgba { r: 10, g: 19, b: 32, a: 255 }
+    assert px(depolar, 2, 2) == Rgba { r: 10, g: 20, b: 30, a: 255 }
+}
+
+test "distort arc best fits a half turn" {
+    let img = dm_wide_image()
+    let out = apply_distort_arc(img, 180.0, dm_bg())
+    assert out.w == 14 && out.h == 8
+    assert px(out, 0, 0) == dm_bg()
+    assert px(out, 4, 1) == Rgba { r: 41, g: 8, b: 67, a: 255 }
+    assert px(out, 6, 1) == Rgba { r: 98, g: 3, b: 100, a: 255 }
+    assert px(out, 6, 2) == Rgba { r: 97, g: 37, b: 100, a: 255 }
+    assert px(out, 7, 2) == Rgba { r: 113, g: 37, b: 100, a: 255 }
+    assert px(out, 6, 5) == Rgba { r: 80, g: 138, b: 100, a: 255 }
+    assert px(out, 7, 5) == Rgba { r: 130, g: 138, b: 100, a: 255 }
+    assert px(out, 6, 6) == Rgba { r: 45, g: 168, b: 100, a: 255 }
+    assert px(out, 13, 3) == dm_bg()
+    assert px(out, 7, 7) == dm_bg()
+}
+
+test "distort arc full turn closes the ring" {
+    let img = dm_wide_image()
+    let out = apply_distort_arc(img, 360.0, dm_bg())
+    assert out.w == 12 && out.h == 12
+    assert px(out, 0, 0) == dm_bg()
+    assert px(out, 5, 5) == Rgba { r: 75, g: 124, b: 100, a: 255 }
+    assert px(out, 6, 6) == Rgba { r: 195, g: 124, b: 100, a: 255 }
+}
+
+test "distort arc rejects a non-positive angle" {
+    let img = dm_wide_image()
+    let zero = apply_distort_arc(img, 0.0, dm_bg())
+    let neg = apply_distort_arc(img, -90.0, dm_bg())
+    assert zero.w == 8 && zero.h == 8
+    assert neg.w == 8 && neg.h == 8
+    let i: u32 = 0
+    while i < 64 {
+        assert px(zero, i % 8, i / 8) == dm_bg()
+        assert px(neg, i % 8, i / 8) == dm_bg()
+        i += 1
+    }
+}
+
+test "distort resize same size is identity" {
+    let img = dm_test_image()
+    let out = apply_distort_resize(img, 3.0, 3.0, dm_bg())
+    assert out.w == 3 && out.h == 3
+    let i: u64 = 0
+    while i < 36 {
+        assert out.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "distort resize scales bilinearly" {
+    let img = dm_test_image()
+    let up = apply_distort_resize(img, 6.0, 6.0, dm_bg())
+    assert up.w == 6 && up.h == 6
+    assert px(up, 1, 1) == Rgba { r: 20, g: 20, b: 50, a: 255 }
+    assert px(up, 2, 1) == Rgba { r: 60, g: 20, b: 50, a: 255 }
+    assert px(up, 4, 1) == Rgba { r: 140, g: 20, b: 50, a: 255 }
+    assert px(up, 0, 0) == Rgba { r: 4, g: 7, b: 43, a: 255 }
+    let down = apply_distort_resize(img, 2.0, 2.0, dm_bg())
+    assert down.w == 2 && down.h == 2
+    assert px(down, 0, 0) == Rgba { r: 20, g: 20, b: 50, a: 255 }
+    assert px(down, 1, 1) == Rgba { r: 140, g: 140, b: 50, a: 255 }
+}
+
+test "distort resize scales axes independently" {
+    let img = dm_test_image()
+    let wide = apply_distort_resize(img, 6.0, 3.0, dm_bg())
+    assert wide.w == 6 && wide.h == 3
+    assert px(wide, 1, 1) == Rgba { r: 20, g: 80, b: 50, a: 255 }
+    assert px(wide, 2, 1) == Rgba { r: 60, g: 80, b: 50, a: 255 }
+    assert px(wide, 4, 1) == Rgba { r: 140, g: 80, b: 50, a: 255 }
+    let tall = apply_distort_resize(img, 3.0, 6.0, dm_bg())
+    assert tall.w == 3 && tall.h == 6
+    assert px(tall, 1, 2) == Rgba { r: 80, g: 60, b: 50, a: 255 }
+    assert px(tall, 1, 4) == Rgba { r: 80, g: 140, b: 50, a: 255 }
+}
+
+test "distort resize clamps degenerate sizes" {
+    let img = dm_test_image()
+    let out = apply_distort_resize(img, 0.0, -5.0, dm_bg())
+    assert out.w == 1 && out.h == 1
+    assert px(out, 0, 0) == Rgba { r: 80, g: 80, b: 50, a: 255 }
+    let empty_pixels: Vec<u8> = Vec.filled(0, 0)
+    let empty = image.Image { w: 0, h: 0, pixels: move empty_pixels }
+    let blank = apply_distort_resize(empty, 2.0, 2.0, dm_bg())
+    assert blank.w == 2 && blank.h == 2
+    assert px(blank, 0, 0) == dm_bg()
+}

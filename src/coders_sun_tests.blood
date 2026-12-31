@@ -1,0 +1,292 @@
+namespace app
+
+fn sun_test_be_header(
+    w: u32,
+    h: u32,
+    depth: u32,
+    length: u32,
+    kind: u32,
+    map_type: u32,
+    map_len: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_be(0x59a6_6a95)
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push_u32_be(depth)
+    out.push_u32_be(length)
+    out.push_u32_be(kind)
+    out.push_u32_be(map_type)
+    out.push_u32_be(map_len)
+    out.into_vec()
+}
+
+test "sun 1 bit monochrome decode" {
+    let file = sun_test_be_header(3, 2, 1, 4, 1, 0, 0)
+    file.push(0xE0)
+    file.push(0x00)
+    file.push(0x50)
+    file.push(0x00)
+    let img = decode_sun(file)?
+    assert img.w == 3 && img.h == 2
+    assert px(img, 0, 0).r == 0 && px(img, 2, 0).r == 0
+    assert px(img, 0, 1).r == 255 && px(img, 0, 1).g == 255
+    assert px(img, 1, 1).r == 0
+    assert px(img, 2, 1).r == 255
+    assert px(img, 0, 0).a == 255
+}
+
+test "sun 1 bit colormap decode" {
+    let file = sun_test_be_header(8, 1, 1, 2, 1, 1, 6)
+    file.push(10)
+    file.push(20)
+    file.push(30)
+    file.push(40)
+    file.push(50)
+    file.push(60)
+    file.push(0xAA)
+    file.push(0x00)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 30 && a.b == 50
+    let b = px(img, 1, 0)
+    assert b.r == 20 && b.g == 40 && b.b == 60
+    let c = px(img, 2, 0)
+    assert c.r == 10 && c.g == 30 && c.b == 50
+}
+
+test "sun 24 bit bgr decode" {
+    let file = sun_test_be_header(2, 1, 24, 6, 1, 0, 0)
+    file.push(1)
+    file.push(2)
+    file.push(3)
+    file.push(4)
+    file.push(5)
+    file.push(6)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 3 && a.g == 2 && a.b == 1 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 6 && b.g == 5 && b.b == 4
+}
+
+test "sun 24 bit rgb decode with row padding" {
+    let file = sun_test_be_header(1, 1, 24, 4, 3, 0, 0)
+    file.push(10)
+    file.push(20)
+    file.push(30)
+    file.push(0)
+    let img = decode_sun(file)?
+    assert img.w == 1 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30 && a.a == 255
+}
+
+test "sun 32 bit bgra decode" {
+    let file = sun_test_be_header(1, 1, 32, 4, 1, 0, 0)
+    file.push(128)
+    file.push(10)
+    file.push(20)
+    file.push(30)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 30 && a.g == 20 && a.b == 10 && a.a == 128
+}
+
+test "sun 32 bit rgba decode" {
+    let file = sun_test_be_header(1, 1, 32, 4, 3, 0, 0)
+    file.push(200)
+    file.push(30)
+    file.push(20)
+    file.push(10)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 30 && a.g == 20 && a.b == 10 && a.a == 200
+}
+
+test "sun 8 bit colormap decode with row padding" {
+    let file = sun_test_be_header(3, 2, 8, 8, 1, 1, 6)
+    file.push(10)
+    file.push(20)
+    file.push(30)
+    file.push(40)
+    file.push(50)
+    file.push(60)
+    file.push(0)
+    file.push(1)
+    file.push(0)
+    file.push(0)
+    file.push(1)
+    file.push(1)
+    file.push(0)
+    file.push(0)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 30 && a.b == 50
+    let b = px(img, 1, 0)
+    assert b.r == 20 && b.g == 40 && b.b == 60
+    let c = px(img, 2, 0)
+    assert c.r == 10 && c.g == 30 && c.b == 50
+    let d = px(img, 0, 1)
+    assert d.r == 20 && d.g == 40 && d.b == 60
+    let e = px(img, 2, 1)
+    assert e.r == 10 && e.g == 30 && e.b == 50
+}
+
+test "sun 8 bit grayscale decode without colormap" {
+    let file = sun_test_be_header(2, 1, 8, 2, 1, 0, 0)
+    file.push(0)
+    file.push(200)
+    let img = decode_sun(file)?
+    assert px(img, 0, 0).r == 0 && px(img, 0, 0).g == 0
+    assert px(img, 1, 0).r == 200 && px(img, 1, 0).g == 200 && px(img, 1, 0).b == 200
+}
+
+test "sun rle 24 bit decode" {
+    let file = sun_test_be_header(2, 1, 24, 6, 2, 0, 0)
+    file.push(0x80)
+    file.push(0x02)
+    file.push(0x10)
+    file.push(0x80)
+    file.push(0x02)
+    file.push(0x20)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 0x10 && a.g == 0x10 && a.b == 0x10
+    let b = px(img, 1, 0)
+    assert b.r == 0x20 && b.g == 0x20 && b.b == 0x20
+}
+
+test "sun rle escape byte decode" {
+    let file = sun_test_be_header(1, 1, 24, 7, 2, 0, 0)
+    file.push(0x80)
+    file.push(0x00)
+    file.push(0x80)
+    file.push(0x00)
+    file.push(0x80)
+    file.push(0x00)
+    file.push(0x00)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 128 && a.g == 128 && a.b == 128
+}
+
+test "sun rle colormap decode" {
+    let file = sun_test_be_header(4, 1, 8, 4, 2, 1, 6)
+    file.push(10)
+    file.push(20)
+    file.push(30)
+    file.push(40)
+    file.push(50)
+    file.push(60)
+    file.push(0x80)
+    file.push(0x02)
+    file.push(1)
+    file.push(0)
+    let img = decode_sun(file)?
+    let a = px(img, 0, 0)
+    assert a.r == 20 && a.g == 40 && a.b == 60
+    let b = px(img, 3, 0)
+    assert b.r == 10 && b.g == 30 && b.b == 50
+}
+
+test "sun little endian header decode" {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_u32_be(0x956a_a659)
+    out.push_u32_le(2)
+    out.push_u32_le(1)
+    out.push_u32_le(8)
+    out.push_u32_le(2)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_byte(0)
+    out.push_byte(200)
+    let img = decode_sun(out.into_vec())?
+    assert img.w == 2 && img.h == 1
+    assert px(img, 0, 0).r == 0
+    assert px(img, 1, 0).r == 200 && px(img, 1, 0).g == 200
+}
+
+test "sun encode monochrome 1 bit" {
+    let img = blank_image(4, 1, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 1, 0, 4, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 3, 0, 4, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let enc = encode_sun(img)?
+    assert enc.len() == 34
+    assert enc[15] == 1 && enc[23] == 1 && enc[31] == 0
+    assert enc[32] == 0x50 && enc[33] == 0
+    let back = decode_sun(enc)?
+    assert px(back, 0, 0).r == 255 && px(back, 1, 0).r == 0
+    assert px(back, 2, 0).r == 255 && px(back, 3, 0).r == 0
+}
+
+test "sun encode palette with odd width padding" {
+    let img = blank_image(3, 1, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 1, 0, 3, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    let enc = encode_sun(img)?
+    assert enc.len() == 32 + 9 + 4
+    assert enc[15] == 8 && enc[23] == 1 && enc[27] == 1
+    assert enc[31] == 9
+    assert enc[41] == 0 && enc[42] == 1 && enc[43] == 2 && enc[44] == 0
+    let back = decode_sun(enc)?
+    assert px(back, 0, 0).r == 255 && px(back, 0, 0).g == 0
+    assert px(back, 1, 0).g == 255
+    assert px(back, 2, 0).b == 255
+}
+
+test "sun encode 256 color palette" {
+    let img = blank_image(16, 16, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let i: u64 = 0
+    while i < 256 {
+        let x = i % 16
+        let y = i / 16
+        set_px(mut dst, x.to_u32(), y.to_u32(), 16, Rgba { r: i.to_u8(), g: 0, b: 0, a: 255 })
+        i += 1
+    }
+    let enc = encode_sun(img)?
+    assert enc[15] == 8 && enc[23] == 1 && enc[27] == 1
+    assert enc[30] == 3 && enc[31] == 0
+    let back = decode_sun(enc)?
+    assert px(back, 5, 1).r == 21
+    assert px(back, 15, 15).r == 255
+}
+
+test "sun encode 24 bit direct with odd width padding" {
+    let img = blank_image(17, 17, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let i: u64 = 0
+    while i < 289 {
+        let x = i % 17
+        let y = i / 17
+        set_px(mut dst, x.to_u32(), y.to_u32(), 17, Rgba { r: i.to_u8(), g: (i / 256).to_u8(), b: 7, a: 255 })
+        i += 1
+    }
+    let enc = encode_sun(img)?
+    assert enc[15] == 24 && enc[23] == 3 && enc[31] == 0
+    assert enc.len() == 32 + 17 * 52
+    let back = decode_sun(enc)?
+    let a = px(back, 0, 0)
+    assert a.r == 0 && a.g == 0 && a.b == 7 && a.a == 255
+    let b = px(back, 16, 16)
+    assert b.r == 32 && b.g == 1 && b.b == 7
+}
+
+test "sun encode 32 bit alpha" {
+    let img = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 128 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 1, 0, 2, Rgba { r: 40, g: 50, b: 60, a: 0 })
+    let enc = encode_sun(img)?
+    assert enc[15] == 32 && enc[23] == 3
+    assert enc.len() == 32 + 8
+    assert enc[32] == 128 && enc[33] == 10 && enc[34] == 20 && enc[35] == 30
+    let back = decode_sun(enc)?
+    let a = px(back, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30 && a.a == 128
+    let b = px(back, 1, 0)
+    assert b.r == 40 && b.g == 50 && b.b == 60 && b.a == 0
+}

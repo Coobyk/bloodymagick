@@ -1,0 +1,276 @@
+namespace app
+
+/// libheif reports failures through a by-value `heif_error` struct:
+/// `{ int code; int subcode; const char* message; }`.
+@repr(C) @derive(Copy)
+priv struct HeifError {
+    code: i32
+    subcode: i32
+    message: u64
+}
+
+/// Opaque libheif pointers. `@repr(transparent)` over `u64` keeps them
+/// pointer-sized for the C ABI while preventing accidental arithmetic.
+@repr(transparent) @derive(Copy) priv struct Context { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct ImageHandle { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct DecodedImage { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct Encoder { priv raw: u64 }
+
+/// Out-slot matching a C `T**` parameter.
+@repr(C) @derive(Copy)
+priv struct OutSlot {
+    raw: u64
+}
+
+/// Out-slot matching a C `int*` parameter.
+@repr(C) @derive(Copy)
+priv struct OutStride {
+    stride: i32
+}
+
+priv const HEIF_COLORSPACE_RGB: i32 = 1
+priv const HEIF_CHROMA_INTERLEAVED_RGBA: i32 = 11
+priv const HEIF_CHANNEL_INTERLEAVED: i32 = 10
+priv const HEIF_COMPRESSION_HEVC: i32 = 1
+priv const HEIF_COMPRESSION_AV1: i32 = 4
+
+extern service LibHeif {
+    priv fn heif_context_alloc() -> Option<Context> = "heif_context_alloc"
+    priv fn heif_context_free(ctx: Context) = "heif_context_free"
+    priv fn heif_context_read_from_memory_without_copy(
+        ctx: Context,
+        data: [u8],
+        options: Option<std.ffi.Ptr<()>>,
+    ) -> HeifError = "heif_context_read_from_memory_without_copy"
+    priv fn heif_context_get_primary_image_handle(
+        ctx: Context,
+        mut out: OutSlot,
+    ) -> HeifError = "heif_context_get_primary_image_handle"
+    priv fn heif_decode_image(
+        handle: ImageHandle,
+        mut out: OutSlot,
+        colorspace: i32,
+        chroma: i32,
+        options: Option<std.ffi.Ptr<()>>,
+    ) -> HeifError = "heif_decode_image"
+    priv fn heif_image_get_primary_width(img: DecodedImage) -> i32 = "heif_image_get_primary_width"
+    priv fn heif_image_get_primary_height(img: DecodedImage) -> i32 = "heif_image_get_primary_height"
+    priv fn heif_image_get_plane_readonly(
+        img: DecodedImage,
+        channel: i32,
+        mut out_stride: OutStride,
+    ) -> std.ffi.Ptr<u8> = "heif_image_get_plane_readonly"
+    priv fn heif_image_release(img: DecodedImage) = "heif_image_release"
+    priv fn heif_image_handle_release(handle: ImageHandle) = "heif_image_handle_release"
+    priv fn heif_image_create(
+        width: i32,
+        height: i32,
+        colorspace: i32,
+        chroma: i32,
+        mut out: OutSlot,
+    ) -> HeifError = "heif_image_create"
+    priv fn heif_image_add_plane(
+        img: DecodedImage,
+        channel: i32,
+        width: i32,
+        height: i32,
+        bit_depth: i32,
+    ) -> HeifError = "heif_image_add_plane"
+    priv fn heif_image_get_plane(
+        img: DecodedImage,
+        channel: i32,
+        mut out_stride: OutStride,
+    ) -> std.ffi.MutPtr<u8> = "heif_image_get_plane"
+    priv fn heif_context_get_encoder_for_format(
+        ctx: Context,
+        format: i32,
+        mut out: OutSlot,
+    ) -> HeifError = "heif_context_get_encoder_for_format"
+    priv fn heif_encoder_release(encoder: Encoder) = "heif_encoder_release"
+    priv fn heif_encoder_set_lossy_quality(encoder: Encoder, quality: i32) -> HeifError = "heif_encoder_set_lossy_quality"
+    priv fn heif_context_encode_image(
+        ctx: Context,
+        img: DecodedImage,
+        encoder: Encoder,
+        options: Option<std.ffi.Ptr<()>>,
+        mut out_handle: OutSlot,
+    ) -> HeifError = "heif_context_encode_image"
+    priv fn heif_context_write_to_file(ctx: Context, filename: std.ffi.CStr) -> HeifError = "heif_context_write_to_file"
+}
+
+priv fn heif_error_to_app(err: HeifError) -> Error {
+    match err.code {
+        3 => .UnsupportedFormat
+        4 | 7 | 11 => .Unsupported
+        _ => .Malformed
+    }
+}
+
+fn heif_try_ok(err: HeifError) -> () fails { Error } {
+    if err.code != 0 { fail heif_error_to_app(err) }
+}
+
+/// Decode the primary image of a HEIC/AVIF container into an RGBA image.
+///
+/// libheif applies the container's geometric transformations and converts
+/// the decoded pixels to 8-bit interleaved RGBA for us.
+pub fn decode_heif(bytes: [u8]) -> image.Image needs { LibHeif, std.Unsafe } fails { Error } {
+    if bytes.len() == 0 { fail .Malformed }
+    let ctx = match LibHeif.heif_context_alloc() {
+        .Some(ctx) => ctx
+        .None => fail .Unsupported
+    }
+    defer LibHeif.heif_context_free(ctx)
+
+    let read_err = LibHeif.heif_context_read_from_memory_without_copy(
+        ctx,
+        bytes,
+        Option.None,
+    )
+    heif_try_ok(read_err)?
+
+    let handle_slot = OutSlot { raw: 0 }
+    let handle_err = LibHeif.heif_context_get_primary_image_handle(ctx, mut handle_slot)
+    heif_try_ok(handle_err)?
+    if handle_slot.raw == 0 { fail .Malformed }
+    let handle = ImageHandle { raw: handle_slot.raw }
+    defer LibHeif.heif_image_handle_release(handle)
+
+    let image_slot = OutSlot { raw: 0 }
+    let decode_err = LibHeif.heif_decode_image(
+        handle,
+        mut image_slot,
+        HEIF_COLORSPACE_RGB,
+        HEIF_CHROMA_INTERLEAVED_RGBA,
+        Option.None,
+    )
+    heif_try_ok(decode_err)?
+    if image_slot.raw == 0 { fail .Malformed }
+    let decoded = DecodedImage { raw: image_slot.raw }
+    defer LibHeif.heif_image_release(decoded)
+
+    let width = LibHeif.heif_image_get_primary_width(decoded)
+    let height = LibHeif.heif_image_get_primary_height(decoded)
+    if width <= 0 || height <= 0 { fail .Malformed }
+    let out_w = width.to_u32()
+    let out_h = height.to_u32()
+    let w64 = out_w.to_u64()
+    let h64 = out_h.to_u64()
+    let row_bytes = w64 * 4
+
+    let stride_slot = OutStride { stride: 0 }
+    let plane = LibHeif.heif_image_get_plane_readonly(
+        decoded,
+        HEIF_CHANNEL_INTERLEAVED,
+        mut stride_slot,
+    )
+    if plane.is_null() { fail .Malformed }
+    if stride_slot.stride < 0 { fail .Malformed }
+    let stride = stride_slot.stride.to_u64()
+    if stride < row_bytes { fail .Malformed }
+
+    let pixels: Vec<u8> = Vec.filled(row_bytes * h64, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let y: u64 = 0
+    while y < h64 {
+        let x: u64 = 0
+        while x < row_bytes {
+            dst[y * row_bytes + x] = plane.read_at(y * stride + x)
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: out_w, h: out_h, pixels: pixels }
+}
+
+/// Best-effort cleanup of the temporary container file.
+priv fn heif_remove_temp(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Encode an RGBA image as a HEIC (HEVC) or AVIF (AV1) container.
+///
+/// libheif 1.21 exposes in-memory output only through a writer callback, so
+/// the container is written to a short-lived temp file and read back.
+pub fn encode_heif(img: view image.Image, quality: u32, avif: bool) -> Vec<u8> needs { LibHeif, std.Unsafe, std.sys.Fs } fails { Error } {
+    validate_image(img)?
+    let q: i32 = if quality == 0 { 92 } else { std.num.clamp(quality, 1, 100) }.to_i32()
+    let width = img.w.to_i32()
+    let height = img.h.to_i32()
+    if width <= 0 || height <= 0 { fail .Malformed }
+
+    let ctx = match LibHeif.heif_context_alloc() {
+        .Some(ctx) => ctx
+        .None => fail .Unsupported
+    }
+    defer LibHeif.heif_context_free(ctx)
+
+    let encoder_slot = OutSlot { raw: 0 }
+    let preferred: i32 = if avif { HEIF_COMPRESSION_AV1 } else { HEIF_COMPRESSION_HEVC }
+    let fallback: i32 = if avif { HEIF_COMPRESSION_HEVC } else { HEIF_COMPRESSION_AV1 }
+    let enc_err = LibHeif.heif_context_get_encoder_for_format(ctx, preferred, mut encoder_slot)
+    if enc_err.code != 0 || encoder_slot.raw == 0 {
+        encoder_slot.raw = 0
+        let fallback_err = LibHeif.heif_context_get_encoder_for_format(ctx, fallback, mut encoder_slot)
+        if fallback_err.code != 0 || encoder_slot.raw == 0 { fail .UnsupportedFormat }
+    }
+    let encoder = Encoder { raw: encoder_slot.raw }
+    defer LibHeif.heif_encoder_release(encoder)
+    heif_try_ok(LibHeif.heif_encoder_set_lossy_quality(encoder, q))?
+
+    let image_slot = OutSlot { raw: 0 }
+    heif_try_ok(LibHeif.heif_image_create(
+        width,
+        height,
+        HEIF_COLORSPACE_RGB,
+        HEIF_CHROMA_INTERLEAVED_RGBA,
+        mut image_slot,
+    ))?
+    if image_slot.raw == 0 { fail .Unsupported }
+    let heif_image = DecodedImage { raw: image_slot.raw }
+    defer LibHeif.heif_image_release(heif_image)
+    heif_try_ok(LibHeif.heif_image_add_plane(heif_image, HEIF_CHANNEL_INTERLEAVED, width, height, 8))?
+
+    let stride_slot = OutStride { stride: 0 }
+    let plane = LibHeif.heif_image_get_plane(heif_image, HEIF_CHANNEL_INTERLEAVED, mut stride_slot)
+    if plane.is_null() || stride_slot.stride <= 0 { fail .Unsupported }
+    let row_bytes = img.w.to_u64() * 4
+    let stride = stride_slot.stride.to_u64()
+    if stride < row_bytes { fail .Unsupported }
+    let height64 = img.h.to_u64()
+    let src = img.pixels
+    let y: u64 = 0
+    while y < height64 {
+        let row = plane.add(y * stride)
+        let x: u64 = 0
+        while x < row_bytes {
+            row.add(x).write(src[y * row_bytes + x])
+            x += 1
+        }
+        y += 1
+    }
+
+    let handle_slot = OutSlot { raw: 0 }
+    heif_try_ok(LibHeif.heif_context_encode_image(
+        ctx,
+        heif_image,
+        encoder,
+        Option.None,
+        mut handle_slot,
+    ))?
+    if handle_slot.raw == 0 { fail .Malformed }
+    let handle = ImageHandle { raw: handle_slot.raw }
+    defer LibHeif.heif_image_handle_release(handle)
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodymagick-heif")
+    let path = "/tmp/bloodymagick-heif-$pid-$nonce.heif"
+    defer heif_remove_temp(path)
+
+    let write_err = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? fail .Malformed
+        LibHeif.heif_context_write_to_file(ctx, cpath)
+    }
+    heif_try_ok(write_err)?
+
+    std.sys.Fs.read(path) catch { _ => fail .Io }
+}

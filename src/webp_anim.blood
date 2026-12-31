@@ -1,0 +1,427 @@
+namespace app
+
+const WEBP_TAG_RIFF: u32 = 0x46464952
+const WEBP_TAG_WEBP: u32 = 0x50424557
+const WEBP_TAG_VP8X: u32 = 0x58385056
+const WEBP_TAG_VP8: u32 = 0x20385056
+const WEBP_TAG_VP8L: u32 = 0x4c385056
+const WEBP_TAG_ANIM: u32 = 0x4d494e41
+const WEBP_TAG_ANMF: u32 = 0x464d4e41
+const WEBP_TAG_ALPH: u32 = 0x48504c41
+
+pub struct WebpFrame {
+    pub image: image.Image
+    pub delay_ms: u32
+    pub disposal: u8
+}
+
+pub struct WebpAnimation {
+    pub width: u32
+    pub height: u32
+    pub loop_count: u16
+    pub background: Rgba
+    pub frames: Vec<WebpFrame>
+}
+
+@derive(Copy)
+struct WebpChunk {
+    tag: u32,
+    payload: u64,
+    len: u64,
+    next: u64,
+}
+
+fn webp_u16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+fn webp_u24(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16)
+}
+
+fn webp_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+fn webp_chunk(data: [u8], at: u64, limit: u64) -> Option<WebpChunk> {
+    if at > limit || limit - at < 8 || at + 8 > data.len() { return .None }
+    let len = webp_u32(data, at + 4).to_u64()
+    let payload = at + 8
+    let padded = len + (len & 1)
+    if padded > limit - payload { return .None }
+    .Some(WebpChunk { tag: webp_u32(data, at), payload: payload, len: len, next: payload + padded })
+}
+
+fn webp_riff_end(data: [u8]) -> Option<u64> {
+    if data.len() < 12 { return .None }
+    if webp_u32(data, 0) != WEBP_TAG_RIFF || webp_u32(data, 8) != WEBP_TAG_WEBP { return .None }
+    let riff_size = webp_u32(data, 4).to_u64()
+    if riff_size < 12 { return .None }
+    let end = 8 + riff_size
+    if end > data.len() { return .None }
+    .Some(end)
+}
+
+pub fn is_animated_webp(data: [u8]) -> bool {
+    let riff_end = webp_riff_end(data)
+    if riff_end is .None { return false }
+    let end = riff_end ?? 0u64
+    let at: u64 = 12
+    let animated = false
+    let saw_frame = false
+    while at < end {
+        let chunk = webp_chunk(data, at, end)
+        if chunk is .None { return false }
+        let c = chunk ?? WebpChunk { tag: 0, payload: 0, len: 0, next: at }
+        if c.tag == WEBP_TAG_VP8X && c.len >= 10 && (data[c.payload] & 2) != 0 {
+            animated = true
+        } else if c.tag == WEBP_TAG_ANMF {
+            saw_frame = true
+        }
+        at = c.next
+    }
+    animated && saw_frame
+}
+
+fn webp_push_u24(mut out: std.bytes.Bytes, value: u32) {
+    out.push_byte((value & 255).to_u8())
+    out.push_byte(((value >> 8) & 255).to_u8())
+    out.push_byte(((value >> 16) & 255).to_u8())
+}
+
+fn webp_frame_container(
+    data: [u8],
+    fw: u32,
+    fh: u32,
+    has_alpha: bool,
+    alpha_at: u64,
+    alpha_len: u64,
+    image_tag: u32,
+    image_at: u64,
+    image_len: u64,
+) -> Vec<u8> {
+    let alpha_block = if alpha_len > 0 { 8 + alpha_len + (alpha_len & 1) } else { 0 }
+    let image_block = 8 + image_len + (image_len & 1)
+    let total = 12 + 18 + alpha_block + image_block
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("RIFF")
+    out.push_u32_le((total - 8).to_u32())
+    out.push_str("WEBP")
+    out.push_str("VP8X")
+    out.push_u32_le(10)
+    out.push_byte(if has_alpha { 0x10 } else { 0 })
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    webp_push_u24(mut out, fw - 1)
+    webp_push_u24(mut out, fh - 1)
+    if alpha_len > 0 {
+        out.push_str("ALPH")
+        out.push_u32_le(alpha_len.to_u32())
+        out.push_bytes(data[alpha_at..alpha_at + alpha_len])
+        if alpha_len & 1 != 0 { out.push_byte(0) }
+    }
+    if image_tag == WEBP_TAG_VP8 {
+        out.push_str("VP8 ")
+    } else {
+        out.push_str("VP8L")
+    }
+    out.push_u32_le(image_len.to_u32())
+    out.push_bytes(data[image_at..image_at + image_len])
+    if image_len & 1 != 0 { out.push_byte(0) }
+    out.into_vec()
+}
+
+fn webp_clear_rect(mut canvas: [u8], canvas_w: u32, canvas_h: u32, x: u32, y: u32, w: u32, h: u32) {
+    let row: u32 = 0
+    while row < h {
+        let cy = y.to_u64() + row.to_u64()
+        if cy < canvas_h.to_u64() {
+            let col: u32 = 0
+            while col < w {
+                let cx = x.to_u64() + col.to_u64()
+                if cx < canvas_w.to_u64() {
+                    let at = (cy * canvas_w.to_u64() + cx) * 4
+                    canvas[at] = 0
+                    canvas[at + 1] = 0
+                    canvas[at + 2] = 0
+                    canvas[at + 3] = 0
+                }
+                col += 1
+            }
+        }
+        row += 1
+    }
+}
+
+fn webp_blend_pixel(mut canvas: [u8], at: u64, src: [u8], src_at: u64) {
+    let sa = src[src_at + 3].to_u32()
+    if sa == 0 { return }
+    if sa == 255 {
+        canvas[at] = src[src_at]
+        canvas[at + 1] = src[src_at + 1]
+        canvas[at + 2] = src[src_at + 2]
+        canvas[at + 3] = src[src_at + 3]
+        return
+    }
+    let da = canvas[at + 3].to_u32()
+    let dst_factor_a = (da.to_u64() * (256u64 - sa.to_u64())) >> 8
+    let out_a = sa.to_u64() + dst_factor_a
+    let scale = 16_777_216u64 / out_a
+    let c: u32 = 0
+    while c < 3 {
+        let s = src[src_at + c.to_u64()].to_u64()
+        let d = canvas[at + c.to_u64()].to_u64()
+        let blended = ((s * sa.to_u64() + d * dst_factor_a) * scale) >> 24
+        canvas[at + c.to_u64()] = blended.to_u8()
+        c += 1
+    }
+    canvas[at + 3] = out_a.to_u8()
+}
+
+fn webp_composite_frame(
+    mut canvas: [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    frame: view image.Image,
+    fx: u32,
+    fy: u32,
+    blend: bool,
+) {
+    let sy: u32 = 0
+    while sy < frame.h {
+        let cy = fy.to_u64() + sy.to_u64()
+        if cy < canvas_h.to_u64() {
+            let sx: u32 = 0
+            while sx < frame.w {
+                let cx = fx.to_u64() + sx.to_u64()
+                if cx < canvas_w.to_u64() {
+                    let dst = (cy * canvas_w.to_u64() + cx) * 4
+                    let src = (sy.to_u64() * frame.w.to_u64() + sx.to_u64()) * 4
+                    if blend {
+                        webp_blend_pixel(mut canvas, dst, frame.pixels, src)
+                    } else {
+                        canvas[dst] = frame.pixels[src]
+                        canvas[dst + 1] = frame.pixels[src + 1]
+                        canvas[dst + 2] = frame.pixels[src + 2]
+                        canvas[dst + 3] = frame.pixels[src + 3]
+                    }
+                }
+                sx += 1
+            }
+        }
+        sy += 1
+    }
+}
+
+pub fn decode_webp_animation(data: Vec<u8>) -> WebpAnimation fails { Error } {
+    let end = webp_riff_end(data) ?? fail .Malformed
+    let canvas_w: u32 = 0
+    let canvas_h: u32 = 0
+    let has_canvas = false
+    let animated = false
+    let saw_anim = false
+    let loop_count: u16 = 0
+    let background = Rgba { r: 0, g: 0, b: 0, a: 0 }
+    let canvas: Vec<u8> = Vec.new()
+    let frames: Vec<WebpFrame> = Vec.new()
+    let prev_disposal: u8 = 0
+    let prev_x: u32 = 0
+    let prev_y: u32 = 0
+    let prev_w: u32 = 0
+    let prev_h: u32 = 0
+    let at: u64 = 12
+    while at < end {
+        let chunk = webp_chunk(data, at, end) ?? fail .Malformed
+        if chunk.tag == WEBP_TAG_VP8X {
+            if chunk.len != 10 || has_canvas { fail .Malformed }
+            let flags = data[chunk.payload]
+            if flags & 0xc1 != 0 || data[chunk.payload + 1] != 0 || data[chunk.payload + 2] != 0
+                || data[chunk.payload + 3] != 0
+            {
+                fail .Malformed
+            }
+            canvas_w = webp_u24(data, chunk.payload + 4) + 1
+            canvas_h = webp_u24(data, chunk.payload + 7) + 1
+            let max_pixels = image.Caps.default().max_pixels
+            if canvas_h.to_u64() > max_pixels / canvas_w.to_u64() { fail .PixelLimit }
+            canvas = Vec.filled(canvas_w.to_u64() * canvas_h.to_u64() * 4, 0)
+            animated = flags & 2 != 0
+            has_canvas = true
+        } else if chunk.tag == WEBP_TAG_ANIM {
+            if !has_canvas || !animated || saw_anim || chunk.len != 6 { fail .Malformed }
+            let base = chunk.payload
+            background = Rgba {
+                r: data[base + 2],
+                g: data[base + 1],
+                b: data[base],
+                a: data[base + 3],
+            }
+            loop_count = webp_u16(data, base + 4)
+            saw_anim = true
+        } else if chunk.tag == WEBP_TAG_ANMF {
+            if !has_canvas || !animated || !saw_anim || chunk.len <= 16 { fail .Malformed }
+            let base = chunk.payload
+            let fx = webp_u24(data, base) * 2
+            let fy = webp_u24(data, base + 3) * 2
+            let fw = webp_u24(data, base + 6) + 1
+            let fh = webp_u24(data, base + 9) + 1
+            let duration = webp_u24(data, base + 12)
+            let flags = data[base + 15]
+            if flags & 0xfc != 0 { fail .Malformed }
+            if fx > canvas_w || fy > canvas_h || fw > canvas_w - fx || fh > canvas_h - fy {
+                fail .Malformed
+            }
+            let alpha_at: u64 = 0
+            let alpha_len: u64 = 0
+            let image_at: u64 = 0
+            let image_len: u64 = 0
+            let image_tag: u32 = 0
+            let frame_end = base + chunk.len
+            let child_at = base + 16
+            while child_at < frame_end {
+                let child = webp_chunk(data, child_at, frame_end) ?? fail .Malformed
+                if child.tag == WEBP_TAG_ALPH {
+                    if alpha_len != 0 || image_len != 0 || child.len == 0 { fail .Malformed }
+                    alpha_at = child.payload
+                    alpha_len = child.len
+                } else if child.tag == WEBP_TAG_VP8 || child.tag == WEBP_TAG_VP8L {
+                    if image_len != 0 { fail .Malformed }
+                    if child.tag == WEBP_TAG_VP8L && alpha_len != 0 { fail .Malformed }
+                    image_tag = child.tag
+                    image_at = child.payload
+                    image_len = child.len
+                }
+                child_at = child.next
+            }
+            if image_len == 0 { fail .Malformed }
+            let has_alpha = alpha_len != 0
+            if image_tag == WEBP_TAG_VP8L {
+                if image_len < 5 || data[image_at] != 0x2f { fail .Malformed }
+                let bits = webp_u32(data, image_at + 1)
+                let vw = (bits & 0x3fff) + 1
+                let vh = ((bits >> 14) & 0x3fff) + 1
+                if bits >> 29 != 0 || vw != fw || vh != fh { fail .Malformed }
+                has_alpha = bits & 0x1000_0000 != 0
+            } else {
+                if image_len < 10 { fail .Malformed }
+                let tag24 = webp_u24(data, image_at)
+                if tag24 & 1 != 0 || (tag24 >> 1) & 7 > 3 || tag24 & 0x10 == 0
+                    || 10 + (tag24 >> 5).to_u64() > image_len
+                    || data[image_at + 3] != 0x9d || data[image_at + 4] != 0x01
+                    || data[image_at + 5] != 0x2a
+                {
+                    fail .Malformed
+                }
+                if webp_u16(data, image_at + 6) & 0x3fff != fw
+                    || webp_u16(data, image_at + 8) & 0x3fff != fh
+                {
+                    fail .Malformed
+                }
+            }
+            let container = webp_frame_container(
+                data, fw, fh, has_alpha, alpha_at, alpha_len, image_tag, image_at, image_len,
+            )
+            let frame_image = image.decode(container, image.Caps.default()) catch {
+                image.Error.Malformed => fail .Malformed,
+                image.Error.Unsupported => fail .UnsupportedFormat,
+                image.Error.PixelLimit { .. } => fail .PixelLimit,
+            }
+            if frame_image.w != fw || frame_image.h != fh { fail .Malformed }
+            if prev_disposal == 1 {
+                webp_clear_rect(mut canvas, canvas_w, canvas_h, prev_x, prev_y, prev_w, prev_h)
+            }
+            webp_composite_frame(
+                mut canvas, canvas_w, canvas_h, frame_image, fx, fy, flags & 2 == 0,
+            )
+            let pixels = canvas.clone()
+            frames.push(WebpFrame {
+                image: image.Image { w: canvas_w, h: canvas_h, pixels: pixels },
+                delay_ms: duration,
+                disposal: flags & 1,
+            })
+            prev_disposal = flags & 1
+            prev_x = fx
+            prev_y = fy
+            prev_w = fw
+            prev_h = fh
+        }
+        at = chunk.next
+    }
+    if !has_canvas || !animated || !saw_anim || frames.len() == 0 { fail .Malformed }
+    WebpAnimation {
+        width: canvas_w,
+        height: canvas_h,
+        loop_count: loop_count,
+        background: background,
+        frames: frames,
+    }
+}
+
+pub fn encode_webp_animation(
+    frames: Vec<WebpFrame>, width: u32, height: u32, loop_count: u16,
+) -> Vec<u8> fails { Error } {
+    if frames.len() == 0 { fail .Malformed }
+    if width == 0 || height == 0 || width > image.WEBP_MAX_DIMENSION
+        || height > image.WEBP_MAX_DIMENSION
+    {
+        fail .PixelLimit
+    }
+    let body = std.bytes.Bytes.with_capacity(1024)
+    let has_alpha = false
+    for frame in frames {
+        let fw = frame.image.w
+        let fh = frame.image.h
+        if fw == 0 || fh == 0 || fw > width || fh > height { fail .Malformed }
+        let encoded = image.webp_encode(frame.image) catch {
+            image.Error.PixelLimit { .. } => fail .PixelLimit,
+            _ => fail .Malformed,
+        }
+        let chunk = webp_chunk(encoded, 12, encoded.len()) ?? fail .Malformed
+        if chunk.tag != WEBP_TAG_VP8L || chunk.len < 5 { fail .Malformed }
+        let bits = webp_u32(encoded, chunk.payload + 1)
+        if bits & 0x1000_0000 != 0 { has_alpha = true }
+        let vp8l = encoded[12..chunk.next]
+        let payload_len = 16 + vp8l.len()
+        let duration = std.num.clamp(frame.delay_ms, 0, 0xff_ffff)
+        body.push_str("ANMF")
+        body.push_u32_le(payload_len.to_u32())
+        body.push_byte(0)
+        body.push_byte(0)
+        body.push_byte(0)
+        body.push_byte(0)
+        body.push_byte(0)
+        body.push_byte(0)
+        webp_push_u24(mut body, fw - 1)
+        webp_push_u24(mut body, fh - 1)
+        webp_push_u24(mut body, duration)
+        body.push_byte(2)
+        body.push_bytes(vp8l)
+        if payload_len & 1 != 0 { body.push_byte(0) }
+    }
+    let flags = 0x02u8 | (if has_alpha { 0x10u8 } else { 0x00u8 })
+    let out = std.bytes.Bytes.with_capacity(64 + body.len())
+    out.push_str("RIFF")
+    out.push_u32_le(0)
+    out.push_str("WEBP")
+    out.push_str("VP8X")
+    out.push_u32_le(10)
+    out.push_byte(flags)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    webp_push_u24(mut out, width - 1)
+    webp_push_u24(mut out, height - 1)
+    out.push_str("ANIM")
+    out.push_u32_le(6)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte((loop_count & 255).to_u8())
+    out.push_byte((loop_count >> 8).to_u8())
+    out.push_bytes(body.view_of())
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out.into_vec()
+}

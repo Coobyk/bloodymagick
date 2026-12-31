@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# -fx expression engine coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 2
+
+"$MAGICK" -size 1x1 xc:black -fx '1' "$TMP/white.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/white.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "fx constant 1 becomes white" "255 255 255" "$pixel"
+
+"$MAGICK" -size 1x1 xc:white -fx '0' "$TMP/black.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/black.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "fx constant 0 becomes black" "0 0 0" "$pixel"
+
+tap_finish

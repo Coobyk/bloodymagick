@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# DCX multi-page PCX and rare coder CLI integration.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 5
+
+"$MAGICK" "$FIXTURES/checker.png" dcx:"$TMP/checker.dcx" >/dev/null 2>&1
+tap_eq "DCX writes and identifies" "DCX 64x64" \
+  "$(identify -format '%m %wx%h' "$TMP/checker.dcx" 2>/dev/null)"
+
+"$MAGICK" "$TMP/checker.dcx" "$TMP/checker-out.ppm" >/dev/null 2>&1
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.ppm" >/dev/null 2>&1
+tap_run "DCX round trips pixels" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/checker-out.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" "$FIXTURES/solid-red.png" dcx:"$TMP/pages.dcx" >/dev/null 2>&1
+"$MAGICK" "$TMP/pages.dcx" "$TMP/page-%d.ppm" >/dev/null 2>&1
+tap_run "DCX preserves both pages" test -f "$TMP/page-0.ppm"
+tap_run "DCX preserves the second page" test -f "$TMP/page-1.ppm"
+
+tap_eq "second DCX page has its own dimensions" "64x64" \
+  "$(identify -format '%wx%h' "$TMP/page-1.ppm" 2>/dev/null)"
+
+tap_finish

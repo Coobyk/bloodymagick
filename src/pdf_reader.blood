@@ -1,0 +1,1076 @@
+namespace app
+
+const PDF_MAX_PIXELS: u64 = 100_000_000
+
+fn pdf_at(bytes: [u8], at: u64, pat: str) -> bool {
+    if at > bytes.len() || pat.len() > bytes.len() - at { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if bytes[at + i] != pat.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn pdf_find(bytes: [u8], pat: str, from: u64) -> u64 {
+    if pat.len() == 0 { return from }
+    if from > bytes.len() || pat.len() > bytes.len() - from { return bytes.len() }
+    let i = from
+    while i + pat.len() <= bytes.len() {
+        if pdf_at(bytes, i, pat) { return i }
+        i += 1
+    }
+    bytes.len()
+}
+
+fn pdf_rfind(bytes: [u8], pat: str) -> u64 {
+    if pat.len() == 0 || pat.len() > bytes.len() { return bytes.len() }
+    let i = bytes.len() - pat.len()
+    while true {
+        if pdf_at(bytes, i, pat) { return i }
+        if i == 0 { break }
+        i -= 1
+    }
+    bytes.len()
+}
+
+fn pdf_space(c: u8) -> bool {
+    c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32
+}
+
+fn pdf_delim(c: u8) -> bool {
+    pdf_space(c) || c == '(' || c == ')' || c == '<' || c == '>' || c == '['
+        || c == ']' || c == '{' || c == '}' || c == '/' || c == '%'
+}
+
+fn pdf_skip_ws(bytes: [u8], at_in: u64) -> u64 {
+    let at = at_in
+    while at < bytes.len() {
+        let c = bytes[at]
+        if pdf_space(c) {
+            at += 1
+        } else if c == '%' {
+            at += 1
+            while at < bytes.len() && bytes[at] != '\n' && bytes[at] != '\r' { at += 1 }
+        } else {
+            break
+        }
+    }
+    at
+}
+
+fn pdf_skip_literal(bytes: [u8], at_in: u64) -> u64 fails { Error } {
+    if at_in >= bytes.len() || bytes[at_in] != '(' { fail .Malformed }
+    let depth: u64 = 1
+    let at = at_in + 1
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '\\' {
+            at += 2
+        } else if c == '(' {
+            depth += 1
+            at += 1
+        } else if c == ')' {
+            depth -= 1
+            at += 1
+            if depth == 0 { return at }
+        } else {
+            at += 1
+        }
+    }
+    fail .Malformed
+}
+
+fn pdf_skip_hex_string(bytes: [u8], at_in: u64) -> u64 fails { Error } {
+    if at_in >= bytes.len() || bytes[at_in] != '<' { fail .Malformed }
+    let at = at_in + 1
+    while at < bytes.len() {
+        if bytes[at] == '>' { return at + 1 }
+        at += 1
+    }
+    fail .Malformed
+}
+
+fn pdf_dict_end(bytes: [u8], open: u64) -> u64 fails { Error } {
+    if !pdf_at(bytes, open, "<<") { fail .Malformed }
+    let depth: u64 = 0
+    let at = open
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '(' {
+            at = pdf_skip_literal(bytes, at)?
+        } else if c == '%' {
+            at = pdf_skip_ws(bytes, at)
+        } else if c == '<' && at + 1 < bytes.len() && bytes[at + 1] == '<' {
+            depth += 1
+            at += 2
+        } else if c == '>' && at + 1 < bytes.len() && bytes[at + 1] == '>' {
+            if depth == 0 { fail .Malformed }
+            depth -= 1
+            at += 2
+            if depth == 0 { return at }
+        } else if c == '<' {
+            at = pdf_skip_hex_string(bytes, at)?
+        } else {
+            at += 1
+        }
+    }
+    fail .Malformed
+}
+
+fn pdf_dict_bounds(bytes: [u8], at_in: u64) -> (u64, u64) fails { Error } {
+    let at = pdf_skip_ws(bytes, at_in)
+    if !pdf_at(bytes, at, "<<") { fail .Malformed }
+    (at, pdf_dict_end(bytes, at)?)
+}
+
+fn pdf_array_end(bytes: [u8], open: u64) -> u64 fails { Error } {
+    if open >= bytes.len() || bytes[open] != '[' { fail .Malformed }
+    let depth: u64 = 0
+    let at = open
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '(' {
+            at = pdf_skip_literal(bytes, at)?
+        } else if c == '%' {
+            at = pdf_skip_ws(bytes, at)
+        } else if c == '<' && at + 1 < bytes.len() && bytes[at + 1] == '<' {
+            at = pdf_dict_end(bytes, at)?
+        } else if c == '<' {
+            at = pdf_skip_hex_string(bytes, at)?
+        } else if c == '[' {
+            depth += 1
+            at += 1
+        } else if c == ']' {
+            if depth == 0 { fail .Malformed }
+            depth -= 1
+            at += 1
+            if depth == 0 { return at }
+        } else {
+            at += 1
+        }
+    }
+    fail .Malformed
+}
+
+fn pdf_skip_value(bytes: [u8], at_in: u64) -> u64 fails { Error } {
+    let at = pdf_skip_ws(bytes, at_in)
+    if at >= bytes.len() { fail .Malformed }
+    let c = bytes[at]
+    if c == '/' {
+        at += 1
+        while at < bytes.len() && !pdf_delim(bytes[at]) { at += 1 }
+        return at
+    }
+    if c == '(' { return pdf_skip_literal(bytes, at)? }
+    if c == '[' { return pdf_array_end(bytes, at)? }
+    if c == '<' && at + 1 < bytes.len() && bytes[at + 1] == '<' {
+        return pdf_dict_end(bytes, at)?
+    }
+    if c == '<' { return pdf_skip_hex_string(bytes, at)? }
+    let start = at
+    while at < bytes.len() && !pdf_delim(bytes[at]) { at += 1 }
+    if at == start { fail .Malformed }
+    at
+}
+
+fn pdf_name_equals(bytes: [u8], at: u64, name: str) -> bool {
+    if at >= bytes.len() || bytes[at] != '/' { return false }
+    let start = at + 1
+    let end = start
+    while end < bytes.len() && !pdf_delim(bytes[end]) { end += 1 }
+    if end - start != name.len() { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if bytes[start + i] != name.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn pdf_dict_value(bytes: [u8], ds: u64, de: u64, key: str) -> Option<u64> {
+    if de < ds + 4 { return .None }
+    let at = pdf_skip_ws(bytes, ds + 2)
+    while at < de - 2 {
+        let n = pdf_skip_ws(bytes, at)
+        if n >= de - 2 { break }
+        if bytes[n] != '/' {
+            at = pdf_skip_value(bytes, n) ?? return .None
+            if at <= n { return .None }
+            continue
+        }
+        let key_start = n
+        let key_end = key_start + 1
+        while key_end < de - 2 && !pdf_delim(bytes[key_end]) { key_end += 1 }
+        let value_at = pdf_skip_ws(bytes, key_end)
+        if key_end - key_start == key.len() + 1 {
+            let same = true
+            let i: u64 = 0
+            while i < key.len() {
+                if bytes[key_start + 1 + i] != key.byte(i) {
+                    same = false
+                    break
+                }
+                i += 1
+            }
+            if same { return .Some(value_at) }
+        }
+        at = pdf_skip_value(bytes, value_at) ?? return .None
+        if at <= value_at { return .None }
+    }
+    .None
+}
+
+fn pdf_read_u64(bytes: [u8], at_in: u64) -> (u64, u64) fails { Error } {
+    let at = pdf_skip_ws(bytes, at_in)
+    let start = at
+    let value: u64 = 0
+    while at < bytes.len() && bytes[at] >= '0' && bytes[at] <= '9' {
+        value = value * 10 + (bytes[at] - '0').to_u64()
+        at += 1
+    }
+    if at == start { fail .Malformed }
+    (value, at)
+}
+
+fn pdf_word_equals(bytes: [u8], at: u64, word: str) -> bool {
+    if !pdf_at(bytes, at, word) { return false }
+    let end = at + word.len()
+    if at > 0 && !pdf_delim(bytes[at - 1]) && !pdf_space(bytes[at - 1]) { return false }
+    if end < bytes.len() && !pdf_delim(bytes[end]) && !pdf_space(bytes[end]) { return false }
+    true
+}
+
+fn pdf_parse_ref(bytes: [u8], at_in: u64) -> (u64, u64) fails { Error } {
+    let (num, at) = pdf_read_u64(bytes, at_in)?
+    let (gen, at2) = pdf_read_u64(bytes, at)?
+    let at3 = pdf_skip_ws(bytes, at2)
+    if !pdf_word_equals(bytes, at3, "R") { fail .Malformed }
+    let _ = gen
+    (num, at3 + 1)
+}
+
+fn pdf_dict_ref(bytes: [u8], ds: u64, de: u64, key: str) -> u64 fails { Error } {
+    let value = match pdf_dict_value(bytes, ds, de, key) {
+        .Some(v) => v,
+        .None => fail .Malformed,
+    }
+    let (num, _) = pdf_parse_ref(bytes, value)?
+    num
+}
+
+fn pdf_dict_u64(bytes: [u8], ds: u64, de: u64, key: str) -> u64 fails { Error } {
+    let value = match pdf_dict_value(bytes, ds, de, key) {
+        .Some(v) => v,
+        .None => fail .Malformed,
+    }
+    let (v, _) = pdf_read_u64(bytes, value)?
+    v
+}
+
+fn pdf_dict_has_name(bytes: [u8], ds: u64, de: u64, key: str, name: str) -> bool {
+    match pdf_dict_value(bytes, ds, de, key) {
+        .Some(v) => pdf_name_equals(bytes, pdf_skip_ws(bytes, v), name),
+        .None => false,
+    }
+}
+
+struct PdfXref {
+    offsets: Map<u64, u64>,
+    root: u64,
+}
+
+fn pdf_parse_xref(bytes: [u8]) -> PdfXref fails { Error } {
+    let sx = pdf_rfind(bytes, "startxref")
+    if sx >= bytes.len() { fail .Malformed }
+    let (xref_at, _) = pdf_read_u64(bytes, sx + 9)?
+    if xref_at >= bytes.len() { fail .Malformed }
+    if !pdf_at(bytes, pdf_skip_ws(bytes, xref_at), "xref") {
+        if pdf_at(bytes, pdf_skip_ws(bytes, xref_at), "<<") { fail .Unsupported }
+        fail .Malformed
+    }
+    let offsets: Map<u64, u64> = Map.new<u64, u64>()
+    let at = pdf_skip_ws(bytes, xref_at) + 4
+    let trailer_at: u64 = 0
+    let found_trailer = false
+    while !found_trailer {
+        let t = pdf_skip_ws(bytes, at)
+        if pdf_word_equals(bytes, t, "trailer") {
+            trailer_at = t
+            found_trailer = true
+            break
+        }
+        let (first, a1) = pdf_read_u64(bytes, t)?
+        let (count, a2) = pdf_read_u64(bytes, a1)?
+        if count > 1_000_000 { fail .Malformed }
+        let i: u64 = 0
+        let pos = a2
+        while i < count {
+            let n = pdf_skip_ws(bytes, pos)
+            let (offset, p1) = pdf_read_u64(bytes, n)?
+            let (gen, p2) = pdf_read_u64(bytes, p1)?
+            let _ = gen
+            let p3 = pdf_skip_ws(bytes, p2)
+            if p3 >= bytes.len() { fail .Malformed }
+            let kind = bytes[p3]
+            if kind != 'n' && kind != 'f' { fail .Malformed }
+            if kind == 'n' { offsets.insert(first + i, offset) }
+            pos = p3 + 1
+            i += 1
+        }
+        at = pos
+    }
+    let (tds, tde) = pdf_dict_bounds(bytes, trailer_at + 7)?
+    let root = pdf_dict_ref(bytes, tds, tde, "Root")?
+    PdfXref { offsets: move offsets, root: root }
+}
+
+fn pdf_obj_offset(xref: view PdfXref, num: u64) -> u64 fails { Error } {
+    match xref.offsets.lookup(num) {
+        .Some(off) => off,
+        .None => fail .Malformed,
+    }
+}
+
+fn pdf_obj_dict(bytes: [u8], off: u64) -> (u64, u64) fails { Error } {
+    let at = pdf_skip_ws(bytes, off)
+    if at >= bytes.len() { fail .Malformed }
+    let start = pdf_find(bytes, "<<", at)
+    if start >= bytes.len() { fail .Malformed }
+    pdf_dict_bounds(bytes, start)?
+}
+
+fn pdf_resolve_dict(bytes: [u8], xref: view PdfXref, at_in: u64) -> (u64, u64) fails { Error } {
+    let at = pdf_skip_ws(bytes, at_in)
+    if pdf_at(bytes, at, "<<") { return pdf_dict_bounds(bytes, at)? }
+    let (num, _) = pdf_parse_ref(bytes, at)?
+    let off = pdf_obj_offset(xref, num)?
+    pdf_obj_dict(bytes, off)?
+}
+
+fn pdf_descend_page(bytes: [u8], xref: view PdfXref, num: u64, depth: u64) -> u64 fails { Error } {
+    if depth > 64 { fail .Malformed }
+    let off = pdf_obj_offset(xref, num)?
+    let (ds, de) = pdf_obj_dict(bytes, off)?
+    if pdf_dict_has_name(bytes, ds, de, "Type", "Page") { return off }
+    if !pdf_dict_has_name(bytes, ds, de, "Type", "Pages") { fail .Malformed }
+    let kids_at = match pdf_dict_value(bytes, ds, de, "Kids") {
+        .Some(v) => pdf_skip_ws(bytes, v),
+        .None => fail .Malformed,
+    }
+    let kids_start = if bytes[kids_at] == '[' {
+        kids_at
+    } else {
+        let (kn, _) = pdf_parse_ref(bytes, kids_at)?
+        let koff = pdf_obj_offset(xref, kn)?
+        let kpos = pdf_find(bytes, "[", koff)
+        if kpos >= bytes.len() { fail .Malformed }
+        kpos
+    }
+    let kids_end = pdf_array_end(bytes, kids_start)?
+    let at = kids_start + 1
+    while at < kids_end - 1 {
+        let n = pdf_skip_ws(bytes, at)
+        if n >= kids_end - 1 { break }
+        if bytes[n] == ']' { break }
+        let (child, _) = pdf_parse_ref(bytes, n)?
+        return pdf_descend_page(bytes, xref, child, depth + 1)?
+    }
+    fail .Malformed
+}
+
+fn pdf_first_page(bytes: [u8], xref: view PdfXref) -> u64 fails { Error } {
+    let cat_off = pdf_obj_offset(xref, xref.root)?
+    let (cds, cde) = pdf_obj_dict(bytes, cat_off)?
+    let pages = pdf_dict_ref(bytes, cds, cde, "Pages")?
+    pdf_descend_page(bytes, xref, pages, 0)?
+}
+
+fn pdf_page_resources(bytes: [u8], xref: view PdfXref, page_off: u64) -> (u64, u64) fails { Error } {
+    let off = page_off
+    let depth: u64 = 0
+    while depth < 64 {
+        let (ds, de) = pdf_obj_dict(bytes, off)?
+        match pdf_dict_value(bytes, ds, de, "Resources") {
+            .Some(v) => return pdf_resolve_dict(bytes, xref, v)?,
+            .None => {},
+        }
+        let parent = pdf_dict_ref(bytes, ds, de, "Parent")?
+        off = pdf_obj_offset(xref, parent)?
+        depth += 1
+    }
+    fail .Malformed
+}
+
+fn pdf_page_xobjects(bytes: [u8], xref: view PdfXref, page_off: u64) -> (u64, u64) fails { Error } {
+    let (rds, rde) = pdf_page_resources(bytes, xref, page_off)?
+    let xat = match pdf_dict_value(bytes, rds, rde, "XObject") {
+        .Some(v) => v,
+        .None => fail .Malformed,
+    }
+    pdf_resolve_dict(bytes, xref, xat)?
+}
+
+fn pdf_obj_stream(bytes: [u8], xref: view PdfXref, off: u64) -> (u64, u64) fails { Error } {
+    let (ds, de) = pdf_obj_dict(bytes, off)?
+    let at = pdf_skip_ws(bytes, de)
+    if !pdf_at(bytes, at, "stream") { fail .Malformed }
+    if at + 6 < bytes.len() && !pdf_space(bytes[at + 6]) { fail .Malformed }
+    let data_at = at + 6
+    if data_at < bytes.len() && bytes[data_at] == '\r' { data_at += 1 }
+    if data_at < bytes.len() && bytes[data_at] == '\n' { data_at += 1 }
+    let length = match pdf_dict_value(bytes, ds, de, "Length") {
+        .Some(v) => {
+            let n = pdf_skip_ws(bytes, v)
+            if n < bytes.len() && (bytes[n] == '/' || bytes[n] < '0' || bytes[n] > '9') {
+                let (ref, _) = pdf_parse_ref(bytes, n)?
+                let ref_off = pdf_obj_offset(xref, ref)?
+                let (rds, rde) = pdf_obj_dict(bytes, ref_off)?
+                pdf_dict_u64(bytes, rds, rde, "Length")?
+            } else {
+                let (lv, _) = pdf_read_u64(bytes, n)?
+                lv
+            }
+        },
+        .None => {
+            let end = pdf_find(bytes, "endstream", data_at)
+            if end >= bytes.len() { fail .Malformed }
+            let e = end
+            if e > data_at && bytes[e - 1] == '\n' { e -= 1 }
+            if e > data_at && bytes[e - 1] == '\r' { e -= 1 }
+            e - data_at
+        },
+    }
+    if data_at > bytes.len() { fail .Malformed }
+    if length > bytes.len() - data_at { fail .Malformed }
+    (data_at, length)
+}
+
+fn pdf_png_unfilter(data: [u8], colors: u64, bpc: u64, columns: u64, rows: u64) -> Vec<u8> fails { Error } {
+    if colors == 0 || bpc == 0 || columns == 0 || rows == 0 { fail .Malformed }
+    let row_bits = columns * colors * bpc
+    let row_bytes = (row_bits + 7) / 8
+    let bpp = (colors * bpc + 7) / 8
+    if row_bytes > 1_000_000_000 || rows > 1_000_000_000 { fail .Malformed }
+    if data.len() < (row_bytes + 1) * rows { fail .Malformed }
+    let out: Vec<u8> = Vec.filled(row_bytes * rows, 0)
+    let dst = out.slice_mut(0, out.len())
+    let y: u64 = 0
+    while y < rows {
+        let src_base = y * (row_bytes + 1)
+        let filter = data[src_base]
+        if filter > 4 { fail .Malformed }
+        let dst_base = y * row_bytes
+        let x: u64 = 0
+        while x < row_bytes {
+            let raw = data[src_base + 1 + x].to_u64()
+            let left = if x >= bpp { dst[dst_base + x - bpp].to_u64() } else { 0 }
+            let up = if y > 0 { dst[dst_base - row_bytes + x].to_u64() } else { 0 }
+            let up_left = if y > 0 && x >= bpp { dst[dst_base - row_bytes + x - bpp].to_u64() } else { 0 }
+            let pred = if filter == 1 {
+                left
+            } else if filter == 2 {
+                up
+            } else if filter == 3 {
+                (left + up) / 2
+            } else if filter == 4 {
+                let p = left.to_i64() + up.to_i64() - up_left.to_i64()
+                let pa = if p > left.to_i64() { p - left.to_i64() } else { left.to_i64() - p }
+                let pb = if p > up.to_i64() { p - up.to_i64() } else { up.to_i64() - p }
+                let pc = if p > up_left.to_i64() { p - up_left.to_i64() } else { up_left.to_i64() - p }
+                if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { up_left }
+            } else {
+                0
+            }
+            dst[dst_base + x] = ((raw + pred) & 255).to_u8()
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+fn pdf_decode_samples(data: [u8], w: u64, h: u64, channels: u64) -> Vec<u8> fails { Error } {
+    let count = w * h
+    if channels == 0 || count == 0 || count > PDF_MAX_PIXELS * 8 { fail .Malformed }
+    if data.len() < count * channels { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(count * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let p: u64 = 0
+    while p < count {
+        let src = p * channels
+        let base = p * 4
+        if channels == 1 {
+            let g = data[src]
+            dst[base] = g
+            dst[base + 1] = g
+            dst[base + 2] = g
+            dst[base + 3] = 255
+        } else if channels == 3 {
+            dst[base] = data[src]
+            dst[base + 1] = data[src + 1]
+            dst[base + 2] = data[src + 2]
+            dst[base + 3] = 255
+        } else if channels == 4 {
+            let c = data[src].to_u64()
+            let m = data[src + 1].to_u64()
+            let y = data[src + 2].to_u64()
+            let k = data[src + 3].to_u64()
+            dst[base] = (255 - std.num.min<u64>(255, c + k)).to_u8()
+            dst[base + 1] = (255 - std.num.min<u64>(255, m + k)).to_u8()
+            dst[base + 2] = (255 - std.num.min<u64>(255, y + k)).to_u8()
+            dst[base + 3] = 255
+        } else {
+            fail .Unsupported
+        }
+        p += 1
+    }
+    pixels
+}
+
+fn pdf_colorspace_channels(bytes: [u8], xref: view PdfXref, ds: u64, de: u64) -> u64 fails { Error } {
+    let v = match pdf_dict_value(bytes, ds, de, "ColorSpace") {
+        .Some(value) => pdf_skip_ws(bytes, value),
+        .None => fail .Malformed,
+    }
+    if pdf_name_equals(bytes, v, "DeviceGray") { return 1 }
+    if pdf_name_equals(bytes, v, "DeviceRGB") { return 3 }
+    if pdf_name_equals(bytes, v, "DeviceCMYK") { return 4 }
+    if v < bytes.len() && bytes[v] == '[' {
+        let end = pdf_array_end(bytes, v)?
+        let at = pdf_skip_ws(bytes, v + 1)
+        if !pdf_name_equals(bytes, at, "ICCBased") { fail .Unsupported }
+        let name_end = at + 1
+        while name_end < end && !pdf_delim(bytes[name_end]) { name_end += 1 }
+        let (profile_num, _) = pdf_parse_ref(bytes, name_end)?
+        let poff = pdf_obj_offset(xref, profile_num)?
+        let (pds, pde) = pdf_obj_dict(bytes, poff)?
+        let n = pdf_dict_u64(bytes, pds, pde, "N")?
+        if n > 4 { fail .Unsupported }
+        return n
+    }
+    fail .Unsupported
+}
+
+fn pdf_filter_is_flate(bytes: [u8], v_in: u64) -> bool {
+    let v = pdf_skip_ws(bytes, v_in)
+    if pdf_name_equals(bytes, v, "FlateDecode") || pdf_name_equals(bytes, v, "Fl") {
+        return true
+    }
+    if v < bytes.len() && bytes[v] == '[' {
+        let at = pdf_skip_ws(bytes, v + 1)
+        let end = at + 1
+        while end < bytes.len() && !pdf_delim(bytes[end]) { end += 1 }
+        let after = pdf_skip_ws(bytes, end)
+        return (pdf_name_equals(bytes, at, "FlateDecode") || pdf_name_equals(bytes, at, "Fl"))
+            && after < bytes.len() && bytes[after] == ']'
+    }
+    false
+}
+
+fn pdf_decode_parms(bytes: [u8], xref: view PdfXref, ds: u64, de: u64) -> (u64, u64, u64, u64) fails { Error } {
+    let predictor: u64 = 1
+    let colors: u64 = 0
+    let bpc: u64 = 8
+    let columns: u64 = 0
+    let v = match pdf_dict_value(bytes, ds, de, "DecodeParms") {
+        .Some(value) => pdf_skip_ws(bytes, value),
+        .None => return (predictor, colors, bpc, columns),
+    }
+    let pds: u64 = 0
+    let pde: u64 = 0
+    if v < bytes.len() && bytes[v] == '[' {
+        let arr_end = pdf_array_end(bytes, v)?
+        let at = pdf_skip_ws(bytes, v + 1)
+        if at >= arr_end - 1 || bytes[at] == ']' { return (predictor, colors, bpc, columns) }
+        if pdf_at(bytes, at, "<<") {
+            let (a, b) = pdf_dict_bounds(bytes, at)?
+            pds = a
+            pde = b
+        } else {
+            let (num, _) = pdf_parse_ref(bytes, at)?
+            let off = pdf_obj_offset(xref, num)?
+            let (a, b) = pdf_obj_dict(bytes, off)?
+            pds = a
+            pde = b
+        }
+    } else if pdf_at(bytes, v, "<<") {
+        let (a, b) = pdf_dict_bounds(bytes, v)?
+        pds = a
+        pde = b
+    } else {
+        let (num, _) = pdf_parse_ref(bytes, v)?
+        let off = pdf_obj_offset(xref, num)?
+        let (a, b) = pdf_obj_dict(bytes, off)?
+        pds = a
+        pde = b
+    }
+    let pred = pdf_dict_u64(bytes, pds, pde, "Predictor") ?? 1
+    let cols = pdf_dict_u64(bytes, pds, pde, "Colors") ?? 0
+    let bits = pdf_dict_u64(bytes, pds, pde, "BitsPerComponent") ?? 8
+    let cols_n = pdf_dict_u64(bytes, pds, pde, "Columns") ?? 0
+    (pred, cols, bits, cols_n)
+}
+
+fn pdf_decode_image_obj(bytes: [u8], xref: view PdfXref, off: u64) -> image.Image fails { Error } {
+    let (ds, de) = pdf_obj_dict(bytes, off)?
+    if !pdf_dict_has_name(bytes, ds, de, "Subtype", "Image") { fail .Malformed }
+    let w = pdf_dict_u64(bytes, ds, de, "Width")?
+    let h = pdf_dict_u64(bytes, ds, de, "Height")?
+    let bpc = pdf_dict_u64(bytes, ds, de, "BitsPerComponent") ?? 8
+    if w == 0 || h == 0 || w * h > PDF_MAX_PIXELS { fail .Malformed }
+    if bpc != 8 { fail .Unsupported }
+    let channels = pdf_colorspace_channels(bytes, xref, ds, de)?
+    let flate = match pdf_dict_value(bytes, ds, de, "Filter") {
+        .Some(fv) => {
+            if !pdf_filter_is_flate(bytes, fv) { fail .Unsupported }
+            true
+        },
+        .None => false,
+    }
+    let (data_at, data_len) = pdf_obj_stream(bytes, xref, off)?
+    let encoded = bytes[data_at..data_at + data_len]
+    let raw_data: Vec<u8> = if flate {
+        std.compress.deflate.inflate_zlib(encoded, std.compress.deflate.Options.default()) catch {
+            _ => fail .Malformed,
+        }
+    } else {
+        encoded.to_vec()
+    }
+    let (predictor, parm_colors, parm_bpc, parm_columns) = pdf_decode_parms(bytes, xref, ds, de)?
+    let colors = if parm_colors > 0 { parm_colors } else { channels }
+    let bits = if parm_bpc > 0 { parm_bpc } else { bpc }
+    let columns = if parm_columns > 0 { parm_columns } else { w }
+    let samples: Vec<u8> = if predictor >= 10 && predictor <= 15 {
+        pdf_png_unfilter(raw_data.view_of(), colors, bits, columns, h)?
+    } else if predictor == 1 {
+        raw_data
+    } else {
+        fail .Unsupported
+    }
+    let pixels = pdf_decode_samples(samples.view_of(), w, h, channels)?
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}
+
+pub fn decode_pdf(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 8 || !pdf_at(bytes, 0, "%PDF-") { fail .Malformed }
+    let xref = pdf_parse_xref(bytes)?
+    let page = pdf_first_page(bytes, xref)?
+    let (xds, xde) = pdf_page_xobjects(bytes, xref, page)?
+    let at = pdf_skip_ws(bytes, xds + 2)
+    let pos = at
+    while pos < xde - 2 {
+        let n = pdf_skip_ws(bytes, pos)
+        if n >= xde - 2 { break }
+        if bytes[n] != '/' {
+            pos = pdf_skip_value(bytes, n) ?? break
+            if pos <= n { break }
+            continue
+        }
+        let key_end = n + 1
+        while key_end < xde - 2 && !pdf_delim(bytes[key_end]) { key_end += 1 }
+        let v = pdf_skip_ws(bytes, key_end)
+        let (num, after) = pdf_parse_ref(bytes, v)?
+        let obj_off = pdf_obj_offset(xref, num)?
+        let (ids, ide) = pdf_obj_dict(bytes, obj_off)?
+        if pdf_dict_has_name(bytes, ids, ide, "Subtype", "Image") {
+            return pdf_decode_image_obj(bytes, xref, obj_off)?
+        }
+        pos = after
+    }
+    fail .Malformed
+}
+
+fn ps_space(c: u8) -> bool {
+    c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32
+}
+
+fn ps_word_char(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn ps_skip_literal(bytes: [u8], at_in: u64) -> u64 fails { Error } {
+    if at_in >= bytes.len() || bytes[at_in] != '(' { fail .Malformed }
+    let depth: u64 = 1
+    let at = at_in + 1
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '\\' {
+            at += 2
+        } else if c == '(' {
+            depth += 1
+            at += 1
+        } else if c == ')' {
+            depth -= 1
+            at += 1
+            if depth == 0 { return at }
+        } else {
+            at += 1
+        }
+    }
+    fail .Malformed
+}
+
+fn ps_skip_comment(bytes: [u8], at_in: u64) -> u64 {
+    let at = at_in
+    while at < bytes.len() && bytes[at] != '\n' && bytes[at] != '\r' { at += 1 }
+    at
+}
+
+fn ps_find_operator(bytes: [u8]) -> (u64, u64, bool) fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '%' {
+            at = ps_skip_comment(bytes, at)
+        } else if c == '(' {
+            at = ps_skip_literal(bytes, at)?
+        } else if c == '<' && at + 1 < bytes.len() && bytes[at + 1] == '~' {
+            let end = pdf_find(bytes, "~>", at + 2)
+            if end >= bytes.len() { fail .Malformed }
+            at = end + 2
+        } else if c == '<' && at + 1 < bytes.len() && bytes[at + 1] == '<' {
+            at += 2
+        } else if c == '<' {
+            let end = pdf_find(bytes, ">", at + 1)
+            if end >= bytes.len() { fail .Malformed }
+            at = end + 1
+        } else if ps_word_char(c) {
+            let start = at
+            at += 1
+            while at < bytes.len() && ps_word_char(bytes[at]) { at += 1 }
+            let len = at - start
+            if len == 5 && pdf_at(bytes, start, "image") {
+                return (start, at, false)
+            }
+            if len == 10 && pdf_at(bytes, start, "colorimage") {
+                return (start, at, true)
+            }
+        } else {
+            at += 1
+        }
+    }
+    fail .Malformed
+}
+
+fn ps_matrix_before(bytes: [u8], before: u64) -> (u64, u64) {
+    let end = if before > bytes.len() { bytes.len() } else { before }
+    let i = end
+    let found_end = false
+    while i > 0 {
+        i -= 1
+        if bytes[i] == ']' {
+            found_end = true
+            break
+        }
+    }
+    if !found_end { return (0, 0) }
+    let close = i
+    let j = close
+    let found_open = false
+    while j > 0 {
+        j -= 1
+        if bytes[j] == '[' {
+            found_open = true
+            break
+        }
+    }
+    if !found_open { return (0, 0) }
+    (j, close + 1)
+}
+
+fn ps_ints_between(bytes: [u8], start: u64, end: u64) -> Vec<i64> {
+    let vals: Vec<i64> = Vec.new<i64>()
+    let at = start
+    while at < end {
+        let c = bytes[at]
+        if c == '%' {
+            at = ps_skip_comment(bytes, at)
+        } else if c == '(' {
+            at = ps_skip_literal(bytes, at) ?? break
+        } else if (c >= '0' && c <= '9') || (c == '-' && at + 1 < end && bytes[at + 1] >= '0' && bytes[at + 1] <= '9') {
+            let s = at
+            if c == '-' { at += 1 }
+            while at < end && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+            let token = std.text.from_utf8_slice(bytes[s..at]) ?? ""
+            let v = std.num.parse_i64(token) ?? 0
+            vals.push(v)
+        } else {
+            at += 1
+        }
+    }
+    vals
+}
+
+fn ps_prev_int(bytes: [u8], before_in: u64) -> (bool, i64, u64) {
+    let at = before_in
+    while at > 0 && ps_space(bytes[at - 1]) { at -= 1 }
+    if at == 0 { return (false, 0, 0) }
+    let end = at
+    while at > 0 {
+        let c = bytes[at - 1]
+        if ps_space(c) || c == '[' || c == ']' || c == '<' || c == '>' || c == '(' || c == ')' { break }
+        at -= 1
+    }
+    if at == end { return (false, 0, at) }
+    let token = std.text.from_utf8_slice(bytes[at..end]) ?? return (false, 0, at)
+    let value = std.num.parse_i64(token) ?? return (false, 0, at)
+    (true, value, at)
+}
+
+fn ps_def_int(bytes: [u8], name: str) -> u64 {
+    let needle = "/${name}"
+    let at = pdf_find(bytes, needle, 0)
+    if at >= bytes.len() { return 0 }
+    let end = at + needle.len()
+    let (v, _) = pdf_read_u64(bytes, end) ?? return 0
+    // Prefer small non-zero definitions; the encoder emits `/columns W def`.
+    v
+}
+
+fn ps_bbox_dims(bytes: [u8]) -> (u64, u64) {
+    let at = pdf_find(bytes, "%%BoundingBox:", 0)
+    if at >= bytes.len() { return (0, 0) }
+    let end = pdf_find(bytes, "\n", at)
+    let limit = if end >= bytes.len() { bytes.len() } else { end }
+    let vals = ps_ints_between(bytes, at, limit)
+    if vals.len() < 4 { return (0, 0) }
+    let w = vals[2]
+    let h = vals[3]
+    if w <= 0 || h <= 0 { return (0, 0) }
+    (w.to_u64(), h.to_u64())
+}
+
+fn ps_find_bare_hex(bytes: [u8], start: u64, needed_chars: u64) -> (bool, u64, u64) {
+    let at = start
+    let started = false
+    let total: u64 = 0
+    let data_start: u64 = 0
+    let data_end: u64 = 0
+    while at < bytes.len() {
+        let line_start = at
+        while at < bytes.len() && bytes[at] != '\n' && bytes[at] != '\r' { at += 1 }
+        let line_end = at
+        while at < bytes.len() && (bytes[at] == '\n' || bytes[at] == '\r') { at += 1 }
+        let a = line_start
+        let b = line_end
+        while a < b && ps_space(bytes[a]) { a += 1 }
+        while b > a && ps_space(bytes[b - 1]) { b -= 1 }
+        let ok = false
+        if b - a >= 6 {
+            ok = true
+            let i = a
+            while i < b && ok {
+                if ps_hex_nibble(bytes[i]).is_none() { ok = false }
+                i += 1
+            }
+        }
+        if ok {
+            if !started {
+                data_start = a
+                started = true
+            }
+            data_end = b
+            total += b - a
+            if total >= needed_chars { return (true, data_start, data_end) }
+        } else if started {
+            return (total >= needed_chars, data_start, data_end)
+        }
+    }
+    (started && total >= needed_chars, data_start, data_end)
+}
+
+fn ps_dimensions(bytes: [u8], op_start: u64) -> (u64, u64) fails { Error } {
+    let (mstart, mend) = ps_matrix_before(bytes, op_start)
+    if mend > 0 {
+        let (ok1, bits, p1) = ps_prev_int(bytes, mstart)
+        let (ok2, h, p2) = ps_prev_int(bytes, p1)
+        let (ok3, w, _) = ps_prev_int(bytes, p2)
+        if ok1 && ok2 && ok3 && bits == 8 && w > 0 && h > 0 {
+            return (w.to_u64(), h.to_u64())
+        }
+    }
+    let w = ps_def_int(bytes, "columns")
+    let h = ps_def_int(bytes, "rows")
+    if w > 0 && h > 0 { return (w, h) }
+    let (bw, bh) = ps_bbox_dims(bytes)
+    if bw > 0 && bh > 0 { return (bw, bh) }
+    fail .Malformed
+}
+
+fn ps_hex_nibble(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+fn ps_decode_hex(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let hi: u32 = 0
+    let have = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        if !pdf_space(c) {
+            match ps_hex_nibble(c) {
+                .Some(n) => {
+                    if !have {
+                        hi = n
+                        have = true
+                    } else {
+                        out.push(((hi << 4) | n).to_u8())
+                        have = false
+                    }
+                },
+                .None => {},
+            }
+        }
+        at += 1
+    }
+    if have { out.push((hi << 4).to_u8()) }
+    out
+}
+
+fn ps_decode_ascii85(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let group: [u32; 5] = [0; 5]
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        at += 1
+        if pdf_space(c) { continue }
+        if c == '~' {
+            if at < bytes.len() && bytes[at] == '>' {
+                at += 1
+                break
+            }
+            continue
+        }
+        if c == 'z' && count == 0 {
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            continue
+        }
+        if c < '!' || c > 'u' { fail .Malformed }
+        group[count] = (c - '!').to_u32()
+        count += 1
+        if count == 5 {
+            let v = group[0].to_u64() * 52200625 + group[1].to_u64() * 614125
+                + group[2].to_u64() * 7225 + group[3].to_u64() * 85 + group[4].to_u64()
+            let u = v.to_u32()
+            out.push(((u >> 24) & 255).to_u8())
+            out.push(((u >> 16) & 255).to_u8())
+            out.push(((u >> 8) & 255).to_u8())
+            out.push((u & 255).to_u8())
+            count = 0
+        }
+    }
+    if count > 0 {
+        if count == 1 { fail .Malformed }
+        let i = count
+        while i < 5 {
+            group[i] = 84
+            i += 1
+        }
+        let v = group[0].to_u64() * 52200625 + group[1].to_u64() * 614125
+            + group[2].to_u64() * 7225 + group[3].to_u64() * 85 + group[4].to_u64()
+        let u = v.to_u32()
+        out.push(((u >> 24) & 255).to_u8())
+        if count >= 3 { out.push(((u >> 16) & 255).to_u8()) }
+        if count >= 4 { out.push(((u >> 8) & 255).to_u8()) }
+    }
+    out
+}
+
+fn ps_find_literal(bytes: [u8], start_in: u64, end: u64) -> (bool, bool, u64, u64) fails { Error } {
+    let at = start_in
+    while at < end {
+        let c = bytes[at]
+        if c == '%' {
+            at = ps_skip_comment(bytes, at)
+        } else if c == '(' {
+            at = ps_skip_literal(bytes, at)?
+        } else if c == '<' {
+            if at + 1 < end && bytes[at + 1] == '~' {
+                let close = pdf_find(bytes, "~>", at + 2)
+                if close >= end { fail .Malformed }
+                return (true, true, at + 2, close)
+            }
+            if at + 1 < end && bytes[at + 1] == '<' {
+                at += 2
+            } else {
+                let close = pdf_find(bytes, ">", at + 1)
+                if close >= end { fail .Malformed }
+                return (true, false, at + 1, close)
+            }
+        } else {
+            at += 1
+        }
+    }
+    (false, false, 0, 0)
+}
+
+pub fn decode_ps(bytes: [u8]) -> image.Image fails { Error } {
+    let (op_start, op_end, is_color) = ps_find_operator(bytes)?
+    let (w, h) = ps_dimensions(bytes, op_start)?
+    if w == 0 || h == 0 || w * h > PDF_MAX_PIXELS { fail .Malformed }
+    let components = if is_color {
+        let vals = ps_ints_between(bytes, if op_start > 32 { op_start - 32 } else { 0 }, op_start)
+        if vals.len() > 0 {
+            let v = vals[vals.len() - 1]
+            if v >= 1 && v <= 4 { v.to_u64() } else { 3 }
+        } else {
+            3
+        }
+    } else {
+        1
+    }
+    let (mstart, mend) = ps_matrix_before(bytes, op_start)
+    let found = false
+    let ascii85 = false
+    let data_start: u64 = 0
+    let data_end: u64 = 0
+    if mend > 0 && mend < op_start {
+        let (f, a, s, e) = ps_find_literal(bytes, mend, op_start)?
+        if f {
+            found = true
+            ascii85 = a
+            data_start = s
+            data_end = e
+        }
+    }
+    if !found {
+        let (f, a, s, e) = ps_find_literal(bytes, op_end, bytes.len())?
+        if f {
+            found = true
+            ascii85 = a
+            data_start = s
+            data_end = e
+        }
+    }
+    if !found {
+        let needed = w * h * components * 2
+        let (f, s, e) = ps_find_bare_hex(bytes, op_end, needed)
+        if f {
+            found = true
+            ascii85 = false
+            data_start = s
+            data_end = e
+        }
+    }
+    if !found { fail .Malformed }
+    let decoded: Vec<u8> = if ascii85 {
+        ps_decode_ascii85(bytes[data_start..data_end])?
+    } else {
+        ps_decode_hex(bytes[data_start..data_end])
+    }
+    if components != 1 && components != 3 {
+        fail .Unsupported
+    }
+    let pixels = pdf_decode_samples(decoded.view_of(), w, h, components)?
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}

@@ -1,0 +1,282 @@
+namespace app
+
+priv const HDR_GAMMA: f64 = 2.2
+priv const HDR_MAX_PIXELS: u64 = 100_000_000
+
+fn hdr_has_prefix(bytes: [u8], prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if bytes.len() < p.len() { return false }
+    let i: u64 = 0
+    while i < p.len() {
+        if bytes[i] != p[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn hdr_read_line(bytes: [u8], at_in: u64) -> (str, u64) fails { Error } {
+    let at = at_in
+    while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    if at >= bytes.len() { fail .Malformed }
+    let end = at
+    if end > at_in && bytes[end - 1] == '\r' { end -= 1 }
+    let line = std.text.from_utf8_slice(bytes[at_in..end]) catch { _ => fail .Malformed }
+    (line, at + 1)
+}
+
+fn hdr_parse_axis(token: str) -> (u8, bool) fails { Error } {
+    if token.len() != 2 { fail .Malformed }
+    let sign = token.byte(0)
+    if sign != '+' && sign != '-' { fail .Malformed }
+    let axis = token.byte(1)
+    if axis != 'X' && axis != 'Y' { fail .Malformed }
+    (axis, sign == '+')
+}
+
+/// Radiance axis convention: `-Y` is top-down (natural row order), `+X` is
+/// left-to-right (natural column order).  The other sign on each axis reverses
+/// that axis, and the first axis in the resolution line is the scanline axis.
+fn hdr_axis_pos(pos: u32, dim: u32, is_y: bool, plus: bool) -> u32 {
+    if is_y {
+        if plus { dim - 1 - pos } else { pos }
+    } else {
+        if plus { pos } else { dim - 1 - pos }
+    }
+}
+
+fn hdr_channel(value: u8, exponent: u8) -> u8 {
+    if value == 0 || exponent == 0 { return 0 }
+    let scale = std.f64.pow(2.0, exponent.to_f64() - 128.0)
+    let linear = value.to_f64() * scale
+    let c = 255.0 * std.f64.pow(linear, 1.0 / HDR_GAMMA)
+    std.f64.clamp(c, 0.0, 255.0).round().to_u8()
+}
+
+fn hdr_read_scanline(bytes: [u8], at_in: u64, width: u32) -> (Vec<u8>, u64) fails { Error } {
+    let len = width.to_u64()
+    let out: Vec<u8> = Vec.filled(len * 4, 0)
+    let dst = out.slice_mut(0, len * 4)
+    if width >= 8 && width <= 32767 && at_in + 4 <= bytes.len() && bytes[at_in] == 2 && bytes[at_in + 1] == 2 && ((bytes[at_in + 2].to_u32() << 8) | bytes[at_in + 3].to_u32()) == width {
+        let planes: Vec<u8> = Vec.filled(len * 4, 0)
+        let pdst = planes.slice_mut(0, len * 4)
+        let p = at_in + 4
+        let plane: u64 = 0
+        while plane < 4 {
+            let filled: u64 = 0
+            while filled < len {
+                if p + 2 > bytes.len() { fail .Malformed }
+                let code = bytes[p]
+                let value = bytes[p + 1]
+                p += 2
+                if code > 128 {
+                    let run = code.to_u64() - 128
+                    if run > len - filled { fail .Malformed }
+                    let k: u64 = 0
+                    while k < run {
+                        pdst[plane * len + filled + k] = value
+                        k += 1
+                    }
+                    filled += run
+                } else {
+                    if code == 0 || code.to_u64() > len - filled { fail .Malformed }
+                    pdst[plane * len + filled] = value
+                    filled += 1
+                    let k: u64 = 1
+                    while k < code.to_u64() {
+                        if p >= bytes.len() { fail .Malformed }
+                        pdst[plane * len + filled] = bytes[p]
+                        p += 1
+                        filled += 1
+                        k += 1
+                    }
+                }
+            }
+            plane += 1
+        }
+        let i: u64 = 0
+        while i < len {
+            dst[i * 4] = pdst[i]
+            dst[i * 4 + 1] = pdst[len + i]
+            dst[i * 4 + 2] = pdst[len * 2 + i]
+            dst[i * 4 + 3] = pdst[len * 3 + i]
+            i += 1
+        }
+        (out, p)
+    } else {
+        let p = at_in
+        let done: u64 = 0
+        while done < len {
+            if p + 4 > bytes.len() { fail .Malformed }
+            let r = bytes[p]
+            let g = bytes[p + 1]
+            let b = bytes[p + 2]
+            let e = bytes[p + 3]
+            p += 4
+            if r == 1 && g == 1 && b == 1 && e > 128 {
+                if done == 0 { fail .Malformed }
+                let run = e.to_u64() - 128
+                if run > len - done { fail .Malformed }
+                let pr = dst[(done - 1) * 4]
+                let pg = dst[(done - 1) * 4 + 1]
+                let pb = dst[(done - 1) * 4 + 2]
+                let pe = dst[(done - 1) * 4 + 3]
+                let k: u64 = 0
+                while k < run {
+                    dst[(done + k) * 4] = pr
+                    dst[(done + k) * 4 + 1] = pg
+                    dst[(done + k) * 4 + 2] = pb
+                    dst[(done + k) * 4 + 3] = pe
+                    k += 1
+                }
+                done += run
+            } else {
+                dst[done * 4] = r
+                dst[done * 4 + 1] = g
+                dst[done * 4 + 2] = b
+                dst[done * 4 + 3] = e
+                done += 1
+            }
+        }
+        (out, p)
+    }
+}
+
+pub fn decode_hdr(bytes: [u8]) -> image.Image fails { Error } {
+    if !hdr_has_prefix(bytes, "#?RADIANCE") && !hdr_has_prefix(bytes, "#?RGBE") { fail .UnsupportedFormat }
+    let at: u64 = 10
+    if at < bytes.len() && bytes[at] == '\r' { at += 1 }
+    if at >= bytes.len() || bytes[at] != '\n' { fail .Malformed }
+    at += 1
+    let format_ok = false
+    let have_res = false
+    let w: u32 = 0
+    let h: u32 = 0
+    let first_axis_y = true
+    let first_plus = false
+    let second_plus = false
+    while !have_res {
+        if at >= bytes.len() { fail .Malformed }
+        let (line, next) = hdr_read_line(bytes, at)?
+        at = next
+        if line.len() == 0 || line.byte(0) == '#' { continue }
+        if line.starts_with("FORMAT=") {
+            if line == "FORMAT=32-bit_rle_rgbe" { format_ok = true }
+            continue
+        }
+        if line.contains("=") { continue }
+        if !line.starts_with("+") && !line.starts_with("-") { fail .Malformed }
+        let parts = line.split(" ")
+        let fields: Vec<str> = Vec.new()
+        let pi: u64 = 0
+        while pi < parts.len() {
+            let part = parts[pi].clone()
+            if part.len() > 0 { fields.push(part) }
+            pi += 1
+        }
+        if fields.len() != 4 { fail .Malformed }
+        let (axis_a, plus_a) = hdr_parse_axis(fields[0])?
+        let num_a = std.num.parse_u64(fields[1]) catch { _ => fail .Malformed }
+        let (axis_b, plus_b) = hdr_parse_axis(fields[2])?
+        let num_b = std.num.parse_u64(fields[3]) catch { _ => fail .Malformed }
+        if num_a == 0 || num_b == 0 || num_a > 4_294_967_295 || num_b > 4_294_967_295 { fail .Malformed }
+        if axis_a == axis_b { fail .Malformed }
+        if axis_a == 'Y' {
+            h = num_a.to_u32()
+            w = num_b.to_u32()
+        } else {
+            w = num_a.to_u32()
+            h = num_b.to_u32()
+        }
+        first_axis_y = axis_a == 'Y'
+        first_plus = plus_a
+        second_plus = plus_b
+        have_res = true
+    }
+    if !format_ok { fail .UnsupportedFormat }
+    let total = w.to_u64() * h.to_u64()
+    if total == 0 || total > HDR_MAX_PIXELS { fail .PixelLimit }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let scan_count: u32 = if first_axis_y { h } else { w }
+    let scan_width: u32 = if first_axis_y { w } else { h }
+    let scan_width64 = scan_width.to_u64()
+    let s: u32 = 0
+    while s < scan_count {
+        let (scan, next) = hdr_read_scanline(bytes, at, scan_width)?
+        at = next
+        let fixed: u32 = if first_axis_y {
+            hdr_axis_pos(s, h, true, first_plus)
+        } else {
+            hdr_axis_pos(s, w, false, first_plus)
+        }
+        let k: u64 = 0
+        while k < scan_width64 {
+            let e = scan[k * 4 + 3]
+            let cr = hdr_channel(scan[k * 4], e)
+            let cg = hdr_channel(scan[k * 4 + 1], e)
+            let cb = hdr_channel(scan[k * 4 + 2], e)
+            let moving: u32 = if first_axis_y {
+                hdr_axis_pos(k.to_u32(), w, false, second_plus)
+            } else {
+                hdr_axis_pos(k.to_u32(), h, true, second_plus)
+            }
+            let x = if first_axis_y { moving } else { fixed }
+            let y = if first_axis_y { fixed } else { moving }
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            dst[base] = cr
+            dst[base + 1] = cg
+            dst[base + 2] = cb
+            dst[base + 3] = 255
+            k += 1
+        }
+        s += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn hdr_linear(c: u8) -> f64 {
+    std.f64.pow(c.to_f64() / 255.0, HDR_GAMMA)
+}
+
+pub fn encode_hdr(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let out = std.bytes.Bytes.with_capacity(64 + img.pixels.len())
+    out.push_str("#?RADIANCE\n")
+    out.push_str("FORMAT=32-bit_rle_rgbe\n\n")
+    out.push_str("-Y ${img.h} +X ${img.w}\n")
+    let total = img.w.to_u64() * img.h.to_u64()
+    let i: u64 = 0
+    while i < total {
+        let base = i * 4
+        let lr = hdr_linear(img.pixels[base])
+        let lg = hdr_linear(img.pixels[base + 1])
+        let lb = hdr_linear(img.pixels[base + 2])
+        let m = std.f64.max(std.f64.max(lr, lg), lb)
+        if m <= 0.0 {
+            out.push_byte(0)
+            out.push_byte(0)
+            out.push_byte(0)
+            out.push_byte(0)
+        } else {
+            let scale: f64 = 1.0
+            let e: i32 = 128
+            while m / scale >= 256.0 {
+                scale *= 2.0
+                e += 1
+            }
+            while m / scale < 128.0 {
+                scale /= 2.0
+                e -= 1
+            }
+            let mr = std.f64.clamp((lr / scale).round(), 0.0, 255.0).to_u8()
+            let mg = std.f64.clamp((lg / scale).round(), 0.0, 255.0).to_u8()
+            let mb = std.f64.clamp((lb / scale).round(), 0.0, 255.0).to_u8()
+            out.push_byte(mr)
+            out.push_byte(mg)
+            out.push_byte(mb)
+            out.push_byte(std.num.clamp(e, 0, 255).to_u8())
+        }
+        i += 1
+    }
+    out.into_vec()
+}

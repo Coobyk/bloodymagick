@@ -1,0 +1,160 @@
+namespace app
+
+fn hdr_test_header(w: u32, h: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("#?RADIANCE\n")
+    out.push_str("FORMAT=32-bit_rle_rgbe\n")
+    out.push_str("\n")
+    out.push_str("-Y ${h} +X ${w}\n")
+    out
+}
+
+fn hdr_test_opaque(p: Rgba, r: i32, g: i32, b: i32) -> bool {
+    let dr = p.r.to_i32() - r
+    let dg = p.g.to_i32() - g
+    let db = p.b.to_i32() - b
+    if dr < -1 || dr > 1 { return false }
+    if dg < -1 || dg > 1 { return false }
+    if db < -1 || db > 1 { return false }
+    p.a == 255
+}
+
+test "hdr decodes flat scanlines" {
+    let out = hdr_test_header(2, 2)
+    out.push_byte(128)
+    out.push_byte(128)
+    out.push_byte(128)
+    out.push_byte(121)
+    out.push_byte(1)
+    out.push_byte(1)
+    out.push_byte(1)
+    out.push_byte(126)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(128)
+    out.push_byte(64)
+    out.push_byte(32)
+    out.push_byte(121)
+    let img = decode_hdr(out.into_vec())?
+    assert img.w == 2 && img.h == 2
+    let p0 = px(img, 0, 0)
+    assert p0.r == 255 && p0.g == 255 && p0.b == 255 && p0.a == 255
+    let p1 = px(img, 1, 0)
+    assert hdr_test_opaque(p1, 136, 136, 136)
+    let p2 = px(img, 0, 1)
+    assert p2.r == 0 && p2.g == 0 && p2.b == 0 && p2.a == 255
+    let p3 = px(img, 1, 1)
+    assert hdr_test_opaque(p3, 255, 186, 136)
+}
+
+test "hdr decodes new-style rle runs" {
+    let out = hdr_test_header(8, 1)
+    out.push_byte(2)
+    out.push_byte(2)
+    out.push_byte(0)
+    out.push_byte(8)
+    out.push_byte(136)
+    out.push_byte(128)
+    out.push_byte(136)
+    out.push_byte(64)
+    out.push_byte(136)
+    out.push_byte(32)
+    out.push_byte(136)
+    out.push_byte(121)
+    let img = decode_hdr(out.into_vec())?
+    assert img.w == 8 && img.h == 1
+    let p0 = px(img, 0, 0)
+    assert hdr_test_opaque(p0, 255, 186, 136)
+    let p7 = px(img, 7, 0)
+    assert hdr_test_opaque(p7, 255, 186, 136)
+}
+
+test "hdr decodes new-style rle literals" {
+    let out = hdr_test_header(8, 1)
+    out.push_byte(2)
+    out.push_byte(2)
+    out.push_byte(0)
+    out.push_byte(8)
+    out.push_byte(8)
+    out.push_byte(129)
+    out.push_byte(129)
+    out.push_byte(129)
+    out.push_byte(129)
+    out.push_byte(129)
+    out.push_byte(129)
+    out.push_byte(129)
+    out.push_byte(129)
+    out.push_byte(136)
+    out.push_byte(64)
+    out.push_byte(136)
+    out.push_byte(32)
+    out.push_byte(136)
+    out.push_byte(121)
+    let img = decode_hdr(out.into_vec())?
+    assert img.w == 8 && img.h == 1
+    let p0 = px(img, 0, 0)
+    assert p0.r == 255
+    let p5 = px(img, 5, 0)
+    assert hdr_test_opaque(p5, 255, 186, 136)
+}
+
+test "hdr decodes bottom-up orientation" {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("#?RADIANCE\n")
+    out.push_str("FORMAT=32-bit_rle_rgbe\n")
+    out.push_str("\n")
+    out.push_str("+Y 2 +X 1\n")
+    out.push_byte(128)
+    out.push_byte(128)
+    out.push_byte(128)
+    out.push_byte(121)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    let img = decode_hdr(out.into_vec())?
+    assert img.w == 1 && img.h == 2
+    assert px(img, 0, 1).r == 255
+    assert px(img, 0, 0).r == 0
+}
+
+test "hdr encode round trips" {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let pixels = img.pixels.slice_mut(0, 24)
+    set_px(mut pixels, 0, 0, 3, Rgba { r: 255, g: 128, b: 64, a: 255 })
+    set_px(mut pixels, 1, 0, 3, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut pixels, 2, 0, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    set_px(mut pixels, 0, 1, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    set_px(mut pixels, 1, 1, 3, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    set_px(mut pixels, 2, 1, 3, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    let bytes = encode_hdr(img)?
+    let magic = std.bytes.of_str("#?RADIANCE\n")
+    let i: u64 = 0
+    while i < magic.len() {
+        assert bytes[i] == magic[i]
+        i += 1
+    }
+    let res = std.bytes.of_str("-Y 2 +X 3\n")
+    let at = bytes.len() - 24
+    let j: u64 = 0
+    while j < res.len() {
+        assert bytes[at - res.len() + j] == res[j]
+        j += 1
+    }
+    let back = decode_hdr(bytes)?
+    assert back.w == 3 && back.h == 2
+    assert hdr_test_opaque(px(back, 0, 0), 255, 128, 64)
+    assert px(back, 1, 0).r == 0 && px(back, 1, 0).g == 0 && px(back, 1, 0).b == 0
+    assert hdr_test_opaque(px(back, 2, 0), 10, 20, 30)
+    assert hdr_test_opaque(px(back, 0, 1), 255, 255, 255)
+    assert hdr_test_opaque(px(back, 1, 1), 1, 2, 3)
+    assert hdr_test_opaque(px(back, 2, 1), 200, 100, 50)
+}
+
+test "hdr rejects non-hdr input" {
+    let bytes = std.bytes.of_str("not an hdr file")
+    let outcome: Result<image.Image, Error> = try { .Ok(decode_hdr(bytes)?) } catch { err => .Err(err) }
+    assert outcome is .Err(.UnsupportedFormat)
+}

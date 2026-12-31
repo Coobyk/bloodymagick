@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/pnm.tap for the ported PNM subset.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 5
+
+"$MAGICK" "$ROOT/tests/input/rose.pnm" "$TMP/rose.ppm" >/dev/null 2>&1
+tap_eq "PNM file decodes" "70x46" "$(identify -format '%wx%h' "$TMP/rose.ppm" 2>/dev/null)"
+
+"$MAGICK" pnm:- "$TMP/stdin.ppm" < "$ROOT/tests/input/rose.pnm" >/dev/null 2>&1
+tap_eq "PNM reads standard input" "70x46" "$(identify -format '%wx%h' "$TMP/stdin.ppm" 2>/dev/null)"
+
+"$MAGICK" "$ROOT/tests/input/rose.pnm" -resize 35x23 "$TMP/small.ppm" >/dev/null 2>&1
+tap_eq "PNM resize pipeline" "35x23" "$(identify -format '%wx%h' "$TMP/small.ppm" 2>/dev/null)"
+
+printf 'P5\n4 2\n255\n\001\002\003\004\005\006\007\010' | \
+  "$MAGICK" pgm:- "$TMP/pgm.ppm" >/dev/null 2>&1
+tap_eq "PGM stream decodes" "4x2" "$(identify -format '%wx%h' "$TMP/pgm.ppm" 2>/dev/null)"
+
+printf 'P7\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n\377\000\000\000\377\000' | \
+  "$MAGICK" pam:- "$TMP/pam.ppm" >/dev/null 2>&1
+tap_eq "PAM stream decodes" "2x1" "$(identify -format '%wx%h' "$TMP/pam.ppm" 2>/dev/null)"
+
+tap_finish

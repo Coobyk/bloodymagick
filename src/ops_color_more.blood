@@ -1,0 +1,362 @@
+namespace app
+
+/// Channel selection bitmask for `apply_sigmoidal_contrast`: bit 0 = red,
+/// bit 1 = green, bit 2 = blue, bit 3 = alpha. `0` is treated as RGB.
+pub const SIGMOIDAL_CHANNEL_R: u8 = 1
+pub const SIGMOIDAL_CHANNEL_G: u8 = 2
+pub const SIGMOIDAL_CHANNEL_B: u8 = 4
+pub const SIGMOIDAL_CHANNEL_A: u8 = 8
+pub const SIGMOIDAL_CHANNEL_RGB: u8 = 7
+pub const SIGMOIDAL_CHANNEL_RGBA: u8 = 15
+
+/// Convert a parsed CLI `-channel` mask into the bitmask expected by the
+/// color operators in this module.
+pub fn channel_mask_bits(mask: ChannelMask) -> u8 {
+    match mask {
+        .R => SIGMOIDAL_CHANNEL_R,
+        .G => SIGMOIDAL_CHANNEL_G,
+        .B => SIGMOIDAL_CHANNEL_B,
+        .A => SIGMOIDAL_CHANNEL_A,
+        .RGB | .Gray => SIGMOIDAL_CHANNEL_RGB,
+        .RGBA | .All => SIGMOIDAL_CHANNEL_RGBA,
+    }
+}
+
+fn copy_image(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = img.pixels[i]
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn morph_round_channel(value: f64) -> u8 {
+    if !(value > 0.0) { return 0 }
+    if value >= 255.0 { return 255 }
+    (value + 0.5).to_u32().to_u8()
+}
+
+fn sigmoidal_sigmoid(sharpness: f64, midpoint: f64, x: f64) -> f64 {
+    std.f64.tanh(0.5 * sharpness * (x - midpoint))
+}
+
+fn sigmoidal_scaled(sharpness: f64, midpoint: f64, x: f64) -> f64 {
+    let s0 = sigmoidal_sigmoid(sharpness, midpoint, 0.0)
+    let s1 = sigmoidal_sigmoid(sharpness, midpoint, 1.0)
+    let denom = s1 - s0
+    if !(std.f64.abs(denom) > 1.0e-12) { return x }
+    let sx = sigmoidal_sigmoid(sharpness, midpoint, x)
+    (sx - s0) / denom
+}
+
+/// ImageMagick `-sigmoidal-contrast sharpness x midpoint`.
+///
+/// `sharpness` is the contrast constant (0 disables the operator) and
+/// `midpoint` is in 8-bit units (0..255). The sigmoid is evaluated on
+/// normalized 0..1 values, matching `ScaledSigmoidal()` in
+/// MagickCore/enhance.c. `channel` is a bitmask (see `SIGMOIDAL_CHANNEL_*`);
+/// `0` selects RGB.
+pub fn apply_sigmoidal_contrast(img: view image.Image, sharpness: f64, midpoint: f64, channel: u8) -> image.Image {
+    if !(sharpness >= 1.0e-12) { return copy_image(img) }
+    let mask = if channel == 0 { SIGMOIDAL_CHANNEL_RGB } else { channel }
+    let mid = midpoint / 255.0
+    let r_on = (mask & SIGMOIDAL_CHANNEL_R) != 0
+    let g_on = (mask & SIGMOIDAL_CHANNEL_G) != 0
+    let b_on = (mask & SIGMOIDAL_CHANNEL_B) != 0
+    let a_on = (mask & SIGMOIDAL_CHANNEL_A) != 0
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = if r_on { morph_round_channel(255.0 * sigmoidal_scaled(sharpness, mid, img.pixels[i].to_f64() / 255.0)) } else { img.pixels[i] }
+        dst[i + 1] = if g_on { morph_round_channel(255.0 * sigmoidal_scaled(sharpness, mid, img.pixels[i + 1].to_f64() / 255.0)) } else { img.pixels[i + 1] }
+        dst[i + 2] = if b_on { morph_round_channel(255.0 * sigmoidal_scaled(sharpness, mid, img.pixels[i + 2].to_f64() / 255.0)) } else { img.pixels[i + 2] }
+        dst[i + 3] = if a_on { morph_round_channel(255.0 * sigmoidal_scaled(sharpness, mid, img.pixels[i + 3].to_f64() / 255.0)) } else { img.pixels[i + 3] }
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn stretch_value(v: u8, black: f64, white: f64) -> u8 {
+    if black == white { return v }
+    let j = v.to_f64()
+    if j < black { return 0 }
+    if j > white { return 255 }
+    morph_round_channel(255.0 * (j - black) / (white - black))
+}
+
+/// ImageMagick `-contrast-stretch black x white`.
+///
+/// `black` and `white` are pixel counts clipped from the low and high ends of
+/// the luminance histogram (the CLI converts percentages to counts). A single
+/// luminance histogram is used for all color channels, matching the
+/// AllChannels branch of `ContrastStretchImage()` in MagickCore/enhance.c.
+/// Alpha is preserved.
+pub fn apply_contrast_stretch(img: view image.Image, black: f64, white: f64) -> image.Image {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return copy_image(img) }
+    let hist: [u64; 256] = [0u64; 256]
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        let bin = clamp_channel(luma(c, true)).to_u64()
+        hist[bin] += 1
+        p += 1
+    }
+    let black_point = std.f64.max(black, 0.0)
+    let white_count = std.f64.max(white, 0.0)
+    let black_level: u64 = 0
+    let cum: f64 = 0.0
+    let j: u64 = 0
+    while j < 256 {
+        cum += hist[j].to_f64()
+        if cum > black_point { break }
+        j += 1
+    }
+    black_level = if j < 256 { j } else { 255 }
+    let white_level: u64 = 0
+    cum = 0.0
+    j = 255
+    while j > 0 {
+        cum += hist[j].to_f64()
+        if cum > white_count { break }
+        j -= 1
+    }
+    white_level = j
+    let black_f = black_level.to_f64()
+    let white_f = white_level.to_f64()
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = stretch_value(img.pixels[i], black_f, white_f)
+        dst[i + 1] = stretch_value(img.pixels[i + 1], black_f, white_f)
+        dst[i + 2] = stretch_value(img.pixels[i + 2], black_f, white_f)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn level_color_channel(value: u8, black: u8, white: u8) -> u8 {
+    let span = white.to_f64() - black.to_f64()
+    if std.f64.abs(span) < 1.0e-12 {
+        return if value.to_f64() >= white.to_f64() { 255 } else { 0 }
+    }
+    morph_round_channel(255.0 * (value.to_f64() - black.to_f64()) / span)
+}
+
+/// ImageMagick `-level-colors black,white`: level each color channel between
+/// the matching channel of the black and white colors. Alpha is preserved.
+pub fn apply_level_colors(img: view image.Image, black: Rgba, white: Rgba) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = level_color_channel(img.pixels[i], black.r, white.r)
+        dst[i + 1] = level_color_channel(img.pixels[i + 1], black.g, white.g)
+        dst[i + 2] = level_color_channel(img.pixels[i + 2], black.b, white.b)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// ImageMagick `-black-threshold`: pixels whose luminance is below the
+/// threshold (0..255) are set to black. Alpha is preserved.
+pub fn apply_black_threshold(img: view image.Image, threshold: f64) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let dark = luma(c, true) < threshold
+        dst[i] = if dark { 0 } else { c.r }
+        dst[i + 1] = if dark { 0 } else { c.g }
+        dst[i + 2] = if dark { 0 } else { c.b }
+        dst[i + 3] = c.a
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// ImageMagick `-white-threshold`: pixels whose luminance is above the
+/// threshold (0..255) are set to white. Alpha is preserved.
+pub fn apply_white_threshold(img: view image.Image, threshold: f64) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+        let bright = luma(c, true) > threshold
+        dst[i] = if bright { 255 } else { c.r }
+        dst[i + 1] = if bright { 255 } else { c.g }
+        dst[i + 2] = if bright { 255 } else { c.b }
+        dst[i + 3] = c.a
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// ImageMagick `-auto-gamma`: gamma from the mean luminance with
+/// `gamma = log(mean) / log(0.5)`, then level with that gamma. Alpha is
+/// preserved.
+pub fn apply_auto_gamma(img: view image.Image) -> image.Image {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return copy_image(img) }
+    let sum: f64 = 0.0
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        sum += luma(c, true) / 255.0
+        p += 1
+    }
+    let mean = sum / total.to_f64()
+    if !(mean > 0.0) || !(mean < 1.0) { return copy_image(img) }
+    if !std.f64.is_finite(mean) { return copy_image(img) }
+    let gamma = std.f64.ln(mean) / std.f64.ln(0.5)
+    if !(gamma > 1.0e-12) { return copy_image(img) }
+    let inv = 1.0 / gamma
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = clamp_channel(std.f64.pow(img.pixels[i].to_f64() / 255.0, inv) * 255.0)
+        dst[i + 1] = clamp_channel(std.f64.pow(img.pixels[i + 1].to_f64() / 255.0, inv) * 255.0)
+        dst[i + 2] = clamp_channel(std.f64.pow(img.pixels[i + 2].to_f64() / 255.0, inv) * 255.0)
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// ImageMagick `-clamp`: clamp channel values to the [0, 1] normalized range.
+/// Pixels are stored as 8-bit units, so this is an identity transform.
+pub fn apply_clamp(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = clamp_channel(img.pixels[i].to_f64())
+        dst[i + 1] = clamp_channel(img.pixels[i + 1].to_f64())
+        dst[i + 2] = clamp_channel(img.pixels[i + 2].to_f64())
+        dst[i + 3] = clamp_channel(img.pixels[i + 3].to_f64())
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn srgb_decode_unit(value: f64) -> f64 {
+    if value <= 0.0404482362771076 { return value / 12.92 }
+    std.f64.pow((value + 0.055) / 1.055, 2.4)
+}
+
+fn srgb_encode_unit(value: f64) -> f64 {
+    if value <= 0.0031306684425005883 { return 12.92 * value }
+    1.055 * std.f64.pow(value, 1.0 / 2.4) - 0.055
+}
+
+fn lab_pivot(t: f64) -> f64 {
+    let eps = 216.0 / 24389.0
+    let kappa = 24389.0 / 27.0
+    if t > eps { return std.f64.cbrt(t) }
+    (kappa * t + 16.0) / 116.0
+}
+
+fn rgb8_to_lab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let rl = srgb_decode_unit(r / 255.0)
+    let gl = srgb_decode_unit(g / 255.0)
+    let bl = srgb_decode_unit(b / 255.0)
+    let x = 0.4123955889674142161 * rl + 0.3575834307637148171 * gl + 0.1804926473817015735 * bl
+    let y = 0.2125862307855955516 * rl + 0.7151703037034108499 * gl + 0.07220049864333622685 * bl
+    let z = 0.01929721549174694484 * rl + 0.1191838645808485318 * gl + 0.9504971251315797660 * bl
+    let fx = lab_pivot(x / 0.95047)
+    let fy = lab_pivot(y / 1.0)
+    let fz = lab_pivot(z / 1.08883)
+    let l = (116.0 * fy - 16.0) / 100.0
+    let a = 500.0 * (fx - fy) / 255.0 + 0.5
+    let bb = 200.0 * (fy - fz) / 255.0 + 0.5
+    (l, a, bb)
+}
+
+fn lab_to_rgb8(l: f64, a: f64, b: f64) -> Rgba {
+    let l100 = 100.0 * l
+    let a255 = 255.0 * (a - 0.5)
+    let b255 = 255.0 * (b - 0.5)
+    let eps = 216.0 / 24389.0
+    let kappa = 24389.0 / 27.0
+    let fy_raw = (l100 + 16.0) / 116.0
+    let fx_raw = fy_raw + a255 / 500.0
+    let fz_raw = fy_raw - b255 / 200.0
+    let fx_cube = fx_raw * fx_raw * fx_raw
+    let fz_cube = fz_raw * fz_raw * fz_raw
+    let fx = if fx_cube > eps { fx_cube } else { (116.0 * fx_raw - 16.0) / kappa }
+    let fy = if l100 > kappa * eps { fy_raw * fy_raw * fy_raw } else { l100 / kappa }
+    let fz = if fz_cube > eps { fz_cube } else { (116.0 * fz_raw - 16.0) / kappa }
+    let x = 0.95047 * fx
+    let y = 1.0 * fy
+    let z = 1.08883 * fz
+    let r = 3.240969941904521 * x - 1.537383177570093 * y - 0.498610760293 * z
+    let g = -0.96924363628087 * x + 1.87596750150772 * y + 0.041555057407175 * z
+    let bb = 0.055630079696993 * x - 0.20397695888897 * y + 1.056971514242878 * z
+    Rgba {
+        r: clamp_channel(255.0 * srgb_encode_unit(r)),
+        g: clamp_channel(255.0 * srgb_encode_unit(g)),
+        b: clamp_channel(255.0 * srgb_encode_unit(bb)),
+        a: 255,
+    }
+}
+
+/// ImageMagick `-white-balance`: gray-world correction in Lab space. The mean
+/// `a`/`b` chroma of the image is removed, scaled by luminance, matching
+/// `WhiteBalanceImage()` in MagickCore/enhance.c. Alpha is preserved.
+pub fn apply_white_balance(img: view image.Image) -> image.Image {
+    let total = img.w.to_u64() * img.h.to_u64()
+    if total == 0 { return copy_image(img) }
+    let labs: Vec<f64> = Vec.with_capacity(total * 3)
+    let a_mean: f64 = 0.0
+    let b_mean: f64 = 0.0
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let (l, a, b) = rgb8_to_lab(img.pixels[base].to_f64(), img.pixels[base + 1].to_f64(), img.pixels[base + 2].to_f64())
+        labs.push(l)
+        labs.push(a)
+        labs.push(b)
+        a_mean += a - 0.5
+        b_mean += b - 0.5
+        p += 1
+    }
+    a_mean /= total.to_f64()
+    b_mean /= total.to_f64()
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < total {
+        let l = labs[i * 3]
+        let a = std.f64.clamp(labs[i * 3 + 1] - 1.1 * l * a_mean, 0.0, 1.0)
+        let b = std.f64.clamp(labs[i * 3 + 2] - 1.1 * l * b_mean, 0.0, 1.0)
+        let c = lab_to_rgb8(l, a, b)
+        let at = i * 4
+        dst[at] = c.r
+        dst[at + 1] = c.g
+        dst[at + 2] = c.b
+        dst[at + 3] = img.pixels[at + 3]
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

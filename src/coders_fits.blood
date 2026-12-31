@@ -1,0 +1,308 @@
+namespace app
+
+const FITS_BLOCK: u64 = 2880
+const FITS_CARD: u64 = 80
+
+fn fits_u64_be(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 56)
+        | (bytes[at + 1].to_u64() << 48)
+        | (bytes[at + 2].to_u64() << 40)
+        | (bytes[at + 3].to_u64() << 32)
+        | (bytes[at + 4].to_u64() << 24)
+        | (bytes[at + 5].to_u64() << 16)
+        | (bytes[at + 6].to_u64() << 8)
+        | bytes[at + 7].to_u64()
+}
+
+fn fits_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn fits_f32_bits(bits: u32) -> f64 {
+    let sign: f64 = if (bits >> 31) != 0 { -1.0 } else { 1.0 }
+    let exp = (bits >> 23) & 0xFF
+    let frac = bits & 0x7F_FFFF
+    if exp == 255 {
+        if frac == 0 {
+            if sign < 0.0 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return 0.0
+    }
+    if exp == 0 {
+        return sign * (frac.to_f64() / 8388608.0) * std.f64.exp2(-126.0)
+    }
+    sign * (1.0 + frac.to_f64() / 8388608.0) * std.f64.exp2((exp.to_i64() - 127).to_f64())
+}
+
+fn fits_f64_bits(bits: u64) -> f64 {
+    let sign: f64 = if (bits >> 63) != 0 { -1.0 } else { 1.0 }
+    let exp = (bits >> 52) & 0x7FF
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF
+    if exp == 2047 {
+        if frac == 0 {
+            if sign < 0.0 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return 0.0
+    }
+    if exp == 0 {
+        return sign * (frac.to_f64() / 4503599627370496.0) * std.f64.exp2(-1022.0)
+    }
+    sign * (1.0 + frac.to_f64() / 4503599627370496.0) * std.f64.exp2((exp.to_i64() - 1023).to_f64())
+}
+
+fn fits_read_sample(bytes: [u8], at: u64, bitpix: i32) -> f64 {
+    if bitpix == 8 { return bytes[at].to_f64() }
+    if bitpix == 16 {
+        let u = (bytes[at].to_u32() << 8) | bytes[at + 1].to_u32()
+        if u >= 32768 { return (u.to_i64() - 65536).to_f64() }
+        return u.to_f64()
+    }
+    if bitpix == 32 {
+        let u = fits_u32_be(bytes, at)
+        if u >= 2147483648 { return (u.to_i64() - 4294967296).to_f64() }
+        return u.to_f64()
+    }
+    if bitpix == 64 {
+        let u = fits_u64_be(bytes, at)
+        if (u >> 63) != 0 {
+            let mag = (u ^ 0xFFFF_FFFF_FFFF_FFFF) + 1
+            return -(mag.to_f64())
+        }
+        return u.to_f64()
+    }
+    if bitpix == -32 { return fits_f32_bits(fits_u32_be(bytes, at)) }
+    fits_f64_bits(fits_u64_be(bytes, at))
+}
+
+fn fits_display(raw: f64, bscale: f64, bzero: f64, minv: f64, maxv: f64, is_float: bool, int_scale: f64) -> u8 {
+    let physical = bzero + bscale * raw
+    if is_float {
+        if maxv > minv {
+            return clamp_channel((physical - minv) * 255.0 / (maxv - minv))
+        }
+        return 0
+    }
+    clamp_channel(physical * int_scale)
+}
+
+fn fits_parse_key_value(bytes: [u8], card_at: u64) -> (str, str) fails { Error } {
+    let card = std.text.from_utf8_slice(bytes[card_at .. card_at + FITS_CARD]) catch { _ => fail .Malformed }
+    let key = card[0..8].trim()
+    if !card.contains("=") { return (key, "") }
+    let eq = card.find("=") catch { _ => fail .Malformed }
+    let rest = card[eq + 1 .. FITS_CARD]
+    let slash = rest.len()
+    let si: u64 = 0
+    while si < rest.len() {
+        if rest.byte(si) == '/' { slash = si; break }
+        si += 1
+    }
+    (key, rest[0..slash].trim())
+}
+
+pub fn decode_fits(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < FITS_BLOCK { fail .Malformed }
+    let bitpix: i32 = 0
+    let naxis: u32 = 0
+    let width: u32 = 0
+    let height: u32 = 0
+    let planes: u32 = 1
+    let bscale: f64 = 1.0
+    let bzero: f64 = 0.0
+    let simple: bool = false
+    let seen_end: bool = false
+    let end_card: u64 = 0
+    let card_count = bytes.len() / FITS_CARD
+    let ci: u64 = 0
+    while ci < card_count {
+        let card_at = ci * FITS_CARD
+        let card = std.text.from_utf8_slice(bytes[card_at .. card_at + FITS_CARD]) catch { _ => fail .Malformed }
+        let key = card[0..8].trim()
+        if key == "END" {
+            seen_end = true
+            end_card = ci
+            break
+        }
+        if key == "SIMPLE" || key == "BITPIX" || key == "NAXIS" || key == "NAXIS1" || key == "NAXIS2"
+            || key == "NAXIS3" || key == "BSCALE" || key == "BZERO" {
+            let (_, value) = fits_parse_key_value(bytes, card_at)?
+            if key == "SIMPLE" {
+                if value == "T" || value == "t" { simple = true }
+            } else if key == "BITPIX" {
+                let parsed = std.num.parse_i64(value) catch { _ => fail .Malformed }
+                bitpix = parsed.to_i32()
+            } else if key == "NAXIS" {
+                let parsed = std.num.parse_u64(value) catch { _ => fail .Malformed }
+                naxis = parsed.to_u32()
+            } else if key == "NAXIS1" {
+                let parsed = std.num.parse_u64(value) catch { _ => fail .Malformed }
+                width = parsed.to_u32()
+            } else if key == "NAXIS2" {
+                let parsed = std.num.parse_u64(value) catch { _ => fail .Malformed }
+                height = parsed.to_u32()
+            } else if key == "NAXIS3" {
+                let parsed = std.num.parse_u64(value) catch { _ => fail .Malformed }
+                planes = parsed.to_u32()
+            } else if key == "BSCALE" {
+                bscale = std.num.parse_f64(value) catch { _ => fail .Malformed }
+            } else if key == "BZERO" {
+                bzero = std.num.parse_f64(value) catch { _ => fail .Malformed }
+            }
+        }
+        ci += 1
+    }
+    if !seen_end || !simple || naxis < 2 || width == 0 || height == 0 { fail .Malformed }
+    if bitpix != 8 && bitpix != 16 && bitpix != 32 && bitpix != 64 && bitpix != -32 && bitpix != -64 {
+        fail .UnsupportedFormat
+    }
+    if planes != 1 && planes != 3 { fail .UnsupportedFormat }
+    let bits: u32 = if bitpix < 0 { (-bitpix).to_u32() } else { bitpix.to_u32() }
+    let bytes_per = (bits / 8).to_u64()
+    let sample_count = width.to_u64() * height.to_u64()
+    let data_bytes = sample_count * planes.to_u64() * bytes_per
+    let header_bytes = ((end_card + 1) * FITS_CARD + FITS_BLOCK - 1) / FITS_BLOCK * FITS_BLOCK
+    if header_bytes + data_bytes > bytes.len() { fail .Malformed }
+    let is_float = bitpix < 0
+    let minv = std.f64.MAX
+    let maxv = -std.f64.MAX
+    if is_float {
+        let plane: u64 = 0
+        while plane < planes.to_u64() {
+            let s: u64 = 0
+            while s < sample_count {
+                let raw = fits_read_sample(bytes, header_bytes + (plane * sample_count + s) * bytes_per, bitpix)
+                let physical = bzero + bscale * raw
+                if physical < minv { minv = physical }
+                if physical > maxv { maxv = physical }
+                s += 1
+            }
+            plane += 1
+        }
+    }
+    let int_scale: f64 = if is_float {
+        0.0
+    } else if bits == 8 {
+        1.0
+    } else if bits == 16 {
+        255.0 / 65535.0
+    } else {
+        255.0 / 4294967295.0
+    }
+    let pixels: Vec<u8> = Vec.filled(sample_count * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    if planes == 1 {
+        let y: u64 = 0
+        while y < height.to_u64() {
+            let x: u64 = 0
+            while x < width.to_u64() {
+                let s = y * width.to_u64() + x
+                let raw = fits_read_sample(bytes, header_bytes + s * bytes_per, bitpix)
+                let v = fits_display(raw, bscale, bzero, minv, maxv, is_float, int_scale)
+                let base = s * 4
+                dst[base] = v
+                dst[base + 1] = v
+                dst[base + 2] = v
+                dst[base + 3] = 255
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        let y: u64 = 0
+        while y < height.to_u64() {
+            let x: u64 = 0
+            while x < width.to_u64() {
+                let s = y * width.to_u64() + x
+                let base = s * 4
+                let r = fits_display(fits_read_sample(bytes, header_bytes + s * bytes_per, bitpix), bscale, bzero, minv, maxv, is_float, int_scale)
+                let g = fits_display(fits_read_sample(bytes, header_bytes + (sample_count + s) * bytes_per, bitpix), bscale, bzero, minv, maxv, is_float, int_scale)
+                let b = fits_display(fits_read_sample(bytes, header_bytes + (2 * sample_count + s) * bytes_per, bitpix), bscale, bzero, minv, maxv, is_float, int_scale)
+                dst[base] = r
+                dst[base + 1] = g
+                dst[base + 2] = b
+                dst[base + 3] = 255
+                x += 1
+            }
+            y += 1
+        }
+    }
+    image.Image { w: width, h: height, pixels: move pixels }
+}
+
+fn fits_is_gray(img: view image.Image) -> bool {
+    let i: u64 = 0
+    while i < img.pixels.len() {
+        if img.pixels[i] != img.pixels[i + 1] || img.pixels[i] != img.pixels[i + 2] { return false }
+        i += 4
+    }
+    true
+}
+
+fn fits_push_card(mut out: std.bytes.Bytes, key: str, value: str) {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < key.len() && i < 8 {
+        out.push_byte(key.byte(i))
+        i += 1
+        col += 1
+    }
+    while col < 8 { out.push_byte(' '); col += 1 }
+    out.push_byte('='); col += 1
+    out.push_byte(' '); col += 1
+    let vpad: u64 = if value.len() < 20 { 20 - value.len() } else { 0 }
+    let p: u64 = 0
+    while p < vpad { out.push_byte(' '); col += 1; p += 1 }
+    let vi: u64 = 0
+    while vi < value.len() {
+        out.push_byte(value.byte(vi))
+        vi += 1
+        col += 1
+    }
+    while col < FITS_CARD { out.push_byte(' '); col += 1 }
+}
+
+pub fn encode_fits(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let gray = fits_is_gray(img)
+    let out = std.bytes.Bytes.with_capacity(FITS_BLOCK * 2)
+    fits_push_card(mut out, "SIMPLE", "T")
+    fits_push_card(mut out, "BITPIX", "8")
+    if gray {
+        fits_push_card(mut out, "NAXIS", "2")
+        fits_push_card(mut out, "NAXIS1", "${img.w}")
+        fits_push_card(mut out, "NAXIS2", "${img.h}")
+    } else {
+        fits_push_card(mut out, "NAXIS", "3")
+        fits_push_card(mut out, "NAXIS1", "${img.w}")
+        fits_push_card(mut out, "NAXIS2", "${img.h}")
+        fits_push_card(mut out, "NAXIS3", "3")
+    }
+    out.push_str("END")
+    while out.len() % FITS_CARD != 0 { out.push_byte(' ') }
+    while out.len() % FITS_BLOCK != 0 { out.push_byte(' ') }
+    if gray {
+        let i: u64 = 0
+        while i < img.pixels.len() {
+            let c = Rgba { r: img.pixels[i], g: img.pixels[i + 1], b: img.pixels[i + 2], a: img.pixels[i + 3] }
+            out.push_byte(clamp_channel(luma(c, true)))
+            i += 4
+        }
+    } else {
+        let plane: u64 = 0
+        while plane < 3 {
+            let i: u64 = plane
+            while i < img.pixels.len() {
+                out.push_byte(img.pixels[i])
+                i += 4
+            }
+            plane += 1
+        }
+    }
+    while out.len() % FITS_BLOCK != 0 { out.push_byte(0) }
+    out.into_vec()
+}

@@ -1,0 +1,96 @@
+namespace app
+
+fn stat_test_row(r: [u8; 4], g: [u8; 4], b: [u8; 4], a: [u8; 4]) -> image.Image {
+    let img = blank_image(4, 1, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let dst = img.pixels.slice_mut(0, 16)
+    let i: u64 = 0
+    while i < 4 {
+        let at = i * 4
+        dst[at] = r[i]
+        dst[at + 1] = g[i]
+        dst[at + 2] = b[i]
+        dst[at + 3] = a[i]
+        i += 1
+    }
+    img
+}
+
+test "statistic radius zero is identity" {
+    let src = stat_test_row([10, 200, 30, 60], [1, 2, 3, 4], [5, 6, 7, 8], [255, 254, 253, 252])
+    let out = apply_statistic(src, "median", 0.0)?
+    assert out.w == 4 && out.h == 1
+    let i: u64 = 0
+    while i < 16 {
+        assert out.pixels[i] == src.pixels[i]
+        i += 1
+    }
+}
+
+test "statistic maximum/minimum/mean/median/gradient on clamped window" {
+    let img = stat_test_row([10, 200, 30, 60], [10, 200, 30, 60], [10, 200, 30, 60], [255, 255, 255, 255])
+    let mx = apply_statistic(img, "Maximum", 1.0)?
+    assert px(mx, 0, 0).r == 200
+    assert px(mx, 1, 0).r == 200
+    assert px(mx, 2, 0).r == 200
+    assert px(mx, 3, 0).r == 60
+    let mn = apply_statistic(img, "minimum", 1.0)?
+    assert px(mn, 0, 0).r == 10
+    assert px(mn, 1, 0).r == 10
+    assert px(mn, 2, 0).r == 30
+    assert px(mn, 3, 0).r == 30
+    let mean = apply_statistic(img, "Mean", 1.0)?
+    assert px(mean, 0, 0).r == 73
+    assert px(mean, 1, 0).r == 80
+    assert px(mean, 2, 0).r == 97
+    assert px(mean, 3, 0).r == 50
+    let med = apply_statistic(img, "MEDIAN", 1.0)?
+    assert px(med, 0, 0).r == 10
+    assert px(med, 1, 0).r == 30
+    assert px(med, 2, 0).r == 60
+    assert px(med, 3, 0).r == 60
+    let grad = apply_statistic(img, "gradient", 1.0)?
+    assert px(grad, 0, 0).r == 190
+    assert px(grad, 1, 0).r == 190
+    assert px(grad, 2, 0).r == 170
+    assert px(grad, 3, 0).r == 30
+}
+
+test "statistic RMS and standard deviation" {
+    let img = stat_test_row([10, 200, 30, 60], [10, 200, 30, 60], [10, 200, 30, 60], [255, 255, 255, 255])
+    let rms = apply_statistic(img, "rms", 1.0)?
+    assert px(rms, 0, 0).r == 116
+    assert px(rms, 1, 0).r == 117
+    let sd = apply_statistic(img, "StandardDeviation", 1.0)?
+    assert px(sd, 0, 0).r == 90
+    assert px(sd, 1, 0).r == 85
+    assert px(sd, 2, 0).r == 74
+    assert px(sd, 3, 0).r == 14
+}
+
+test "statistic processes alpha independently" {
+    let img = stat_test_row([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [10, 20, 30, 40])
+    let mean = apply_statistic(img, "mean", 1.0)?
+    assert px(mean, 0, 0).a == 13
+    assert px(mean, 1, 0).a == 20
+    assert px(mean, 2, 0).a == 30
+    assert px(mean, 3, 0).a == 37
+    assert px(mean, 0, 0).r == 0
+}
+
+test "statistic constant image stays constant" {
+    let img = blank_image(3, 3, Rgba { r: 42, g: 99, b: 7, a: 255 })
+    let mean = apply_statistic(img, "mean", 1.0)?
+    let i: u64 = 0
+    while i < 36 {
+        assert mean.pixels[i] == img.pixels[i]
+        i += 1
+    }
+}
+
+test "statistic rejects unknown kind and invalid radius" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let bad_kind: Result<image.Image, Error> = try { .Ok(apply_statistic(img, "bogus", 1.0)?) } catch { err => .Err(err) }
+    assert bad_kind is .Err(.BadOption)
+    let bad_radius: Result<image.Image, Error> = try { .Ok(apply_statistic(img, "mean", -1.0)?) } catch { err => .Err(err) }
+    assert bad_radius is .Err(.BadOption)
+}

@@ -1,0 +1,120 @@
+namespace app
+
+fn evaluate_test_image() -> image.Image {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 100, g: 150, b: 200, a: 128 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 255, b: 128, a: 255 })
+    img
+}
+
+test "evaluate add subtract and alpha passthrough" {
+    let img = evaluate_test_image()
+    let added = apply_evaluate(img, "Add", 50.0)?
+    assert added.pixels[0] == 150 && added.pixels[1] == 200 && added.pixels[2] == 250
+    assert added.pixels[3] == 128
+    assert added.pixels[4] == 50 && added.pixels[5] == 255 && added.pixels[6] == 178
+    assert added.pixels[7] == 255
+    let sub = apply_evaluate(img, "subtract", 30.0)?
+    assert sub.pixels[0] == 70 && sub.pixels[1] == 120 && sub.pixels[2] == 170
+    assert sub.pixels[4] == 0 && sub.pixels[5] == 225 && sub.pixels[6] == 98
+}
+
+test "evaluate multiply divide and set" {
+    let img = evaluate_test_image()
+    let mul = apply_evaluate(img, "MULTIPLY", 2.0)?
+    assert mul.pixels[0] == 200 && mul.pixels[1] == 255 && mul.pixels[2] == 255
+    assert mul.pixels[4] == 0 && mul.pixels[5] == 255 && mul.pixels[6] == 255
+    let div = apply_evaluate(img, "Divide", 2.0)?
+    assert div.pixels[0] == 50 && div.pixels[1] == 75 && div.pixels[2] == 100
+    assert div.pixels[5] == 128 && div.pixels[6] == 64
+    let zero = apply_evaluate(img, "divide", 0.0)?
+    assert zero.pixels[0] == 100 && zero.pixels[1] == 150
+    let set = apply_evaluate(img, "set", 42.0)?
+    assert set.pixels[0] == 42 && set.pixels[1] == 42 && set.pixels[2] == 42
+    assert set.pixels[3] == 128 && set.pixels[7] == 255
+}
+
+test "evaluate min max threshold" {
+    let img = evaluate_test_image()
+    let lo = apply_evaluate(img, "min", 120.0)?
+    assert lo.pixels[0] == 100 && lo.pixels[1] == 120 && lo.pixels[2] == 120
+    assert lo.pixels[4] == 0 && lo.pixels[5] == 120 && lo.pixels[6] == 120
+    let hi = apply_evaluate(img, "max", 120.0)?
+    assert hi.pixels[0] == 120 && hi.pixels[1] == 150 && hi.pixels[2] == 200
+    assert hi.pixels[4] == 120 && hi.pixels[5] == 255 && hi.pixels[6] == 128
+    let th = apply_evaluate(img, "threshold", 120.0)?
+    assert th.pixels[0] == 0 && th.pixels[1] == 255 && th.pixels[2] == 255
+    assert th.pixels[4] == 0 && th.pixels[5] == 255 && th.pixels[6] == 255
+}
+
+test "evaluate pow modulus abs" {
+    let img = evaluate_test_image()
+    let pw = apply_evaluate(img, "Pow", 2.0)?
+    assert pw.pixels[0] == 39 && pw.pixels[1] == 88 && pw.pixels[2] == 157
+    assert pw.pixels[4] == 0 && pw.pixels[5] == 255 && pw.pixels[6] == 64
+    let md = apply_evaluate(img, "modulus", 70.0)?
+    assert md.pixels[0] == 30 && md.pixels[1] == 10 && md.pixels[2] == 60
+    assert md.pixels[4] == 0 && md.pixels[5] == 45 && md.pixels[6] == 58
+    let ab = apply_evaluate(img, "abs", 10.0)?
+    assert ab.pixels[0] == 110 && ab.pixels[1] == 160 && ab.pixels[2] == 210
+    assert ab.pixels[4] == 10 && ab.pixels[5] == 255 && ab.pixels[6] == 138
+}
+
+test "evaluate rejects unknown operator" {
+    let img = evaluate_test_image()
+    let r: Result<image.Image, Error> = try { .Ok(apply_evaluate(img, "bogus", 1.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "function polynomial identity and contrast" {
+    let img = evaluate_test_image()
+    let p1: Vec<f64> = [1.0f64, 0.0f64].to_vec()
+    let same = apply_function(img, "Polynomial", p1)?
+    assert same.pixels[0] == 100 && same.pixels[1] == 150 && same.pixels[2] == 200
+    assert same.pixels[3] == 128 && same.pixels[5] == 255
+    let p2: Vec<f64> = [0.5f64, 0.5f64].to_vec()
+    let flat = apply_function(img, "polynomial", p2)?
+    assert flat.pixels[0] == 178
+    assert flat.pixels[1] == 203
+    assert flat.pixels[2] == 227
+    assert flat.pixels[4] == 128 && flat.pixels[5] == 255 && flat.pixels[6] == 192
+}
+
+test "function sinusoid defaults and explicit" {
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 0, g: 64, b: 255, a: 255 })
+    let p0: Vec<f64> = Vec.new()
+    let def = apply_function(img, "sinusoid", p0)?
+    assert def.pixels[0] == 128
+    assert def.pixels[1] == 255
+    assert def.pixels[2] == 127
+    let p3: Vec<f64> = [0.25f64, 0.0f64, 0.5f64, 0.5f64].to_vec()
+    let low = apply_function(img, "Sinusoid", p3)?
+    assert low.pixels[0] == 128 && low.pixels[2] == 255
+    let p4: Vec<f64> = [0.25f64, 0.0f64, 0.5f64, 0.75f64].to_vec()
+    let swapped = apply_function(img, "sinusoid", p4)?
+    assert swapped.pixels[0] == 191
+}
+
+test "function arcsin and arctan" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let p0: Vec<f64> = Vec.new()
+    let arc = apply_function(img, "arcsin", p0)?
+    assert arc.pixels[0] == 0 && arc.pixels[4] == 255
+    let arct = apply_function(img, "arctan", p0)?
+    assert arct.pixels[0] == 46 && arct.pixels[4] == 209
+}
+
+test "function rejects unknown name" {
+    let img = evaluate_test_image()
+    let p0: Vec<f64> = Vec.new()
+    let r: Result<image.Image, Error> = try { .Ok(apply_function(img, "bogus", p0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+    let r2: Result<image.Image, Error> = try { .Ok(apply_function(img, "polynomial", p0)?) } catch { err => .Err(err) }
+    assert r2 is .Err(.BadOption)
+}

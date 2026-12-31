@@ -1,0 +1,100 @@
+namespace svg
+
+test "script elements are parsed and ignored without rendering their content" {
+    let image = scene(
+        "<script>alert('x')</script><rect width='2' height='2' fill='red'/>", 2, 2,
+    )?
+    assert pixel(image, 0, 0) == RED
+    let shapes = scene(
+        "<script><rect width='2' height='2' fill='red'/></script>", 2, 2,
+    )?
+    assert pixel(shapes, 0, 0) == 0
+    let with_script = scene(
+        "<text x='0' y='7' font-size='7' fill='red'><script>WWWW</script>I</text>", 32, 16,
+    )?
+    let without_script = scene(
+        "<text x='0' y='7' font-size='7' fill='red'>I</text>", 32, 16,
+    )?
+    assert std.bytes.eq(with_script.pixels.view_of(), without_script.pixels.view_of())
+}
+
+test "feBlend multiply and screen combine two inputs" {
+    let multiply = scene(
+        "<defs><filter id='f'><feFlood flood-color='blue' result='bg'/><feBlend in='SourceGraphic' in2='bg' mode='multiply'/></filter></defs><rect width='1' height='1' fill='red' filter='url(#f)'/>",
+        1, 1,
+    )?
+    assert pixel(multiply, 0, 0) == BLACK
+    let screen = scene(
+        "<defs><filter id='f'><feFlood flood-color='blue' result='bg'/><feBlend in='SourceGraphic' in2='bg' mode='screen'/></filter></defs><rect width='1' height='1' fill='red' filter='url(#f)'/>",
+        1, 1,
+    )?
+    assert pixel(screen, 0, 0) == 0xFFFF_00FF
+}
+
+test "feOffset shifts an element or group layer" {
+    let image = scene(
+        "<defs><filter id='f'><feOffset dx='2' dy='1'/></filter></defs><rect width='1' height='1' fill='red' filter='url(#f)'/>",
+        4, 3,
+    )?
+    assert pixel(image, 0, 0) == 0
+    assert pixel(image, 2, 1) == RED
+    let group = scene(
+        "<defs><filter id='f'><feOffset dx='2'/></filter></defs><g filter='url(#f)'><rect width='1' height='2' fill='red'/></g>",
+        4, 2,
+    )?
+    assert pixel(group, 2, 0) == RED
+    assert pixel(group, 2, 1) == RED
+}
+
+test "feColorMatrix saturate and matrix recolor the layer" {
+    let gray = scene(
+        "<defs><filter id='f'><feColorMatrix type='saturate' values='0'/></filter></defs><rect width='1' height='1' fill='red' filter='url(#f)'/>",
+        1, 1,
+    )?
+    assert pixel(gray, 0, 0) == 0xFF36_3636
+    let swapped = scene(
+        "<defs><filter id='f'><feColorMatrix type='matrix' values='0 0 1 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0 1 0'/></filter></defs><rect width='1' height='1' fill='red' filter='url(#f)'/>",
+        1, 1,
+    )?
+    assert pixel(swapped, 0, 0) == BLUE
+}
+
+test "feFlood and feComposite mask a flood with the source alpha" {
+    let masked = scene(
+        "<defs><filter id='f'><feFlood flood-color='red' flood-opacity='0.5' result='col'/><feComposite in='col' in2='SourceAlpha' operator='in'/></filter></defs><rect width='1' height='1' fill='black' filter='url(#f)'/>",
+        1, 1,
+    )?
+    assert pixel(masked, 0, 0) == 0x8000_00FF
+    let outside = scene(
+        "<defs><filter id='f'><feFlood flood-color='red' result='col'/><feComposite in='col' in2='SourceAlpha' operator='out'/></filter></defs><rect width='1' height='1' fill='black' filter='url(#f)'/>",
+        1, 1,
+    )?
+    assert pixel(outside, 0, 0) == 0
+}
+
+test "feMorphology dilates and erodes alpha edges" {
+    let dilated = scene(
+        "<defs><filter id='f'><feMorphology operator='dilate' radius='1'/></filter></defs><rect x='2' y='2' width='1' height='1' fill='red' filter='url(#f)'/>",
+        5, 5,
+    )?
+    assert pixel(dilated, 1, 1) == RED
+    assert pixel(dilated, 2, 2) == RED
+    assert pixel(dilated, 3, 3) == RED
+    assert pixel(dilated, 0, 0) == 0
+    let eroded = scene(
+        "<defs><filter id='f'><feMorphology operator='erode' radius='1'/></filter></defs><rect x='1' y='1' width='3' height='3' fill='red' filter='url(#f)'/>",
+        5, 5,
+    )?
+    assert pixel(eroded, 2, 2) == RED
+    assert pixel(eroded, 1, 1) == 0
+    assert pixel(eroded, 3, 3) == 0
+}
+
+test "feMerge chains named filter results in order" {
+    let image = scene(
+        "<defs><filter id='f'><feFlood flood-color='blue' result='bg'/><feMerge><feMergeNode in='bg'/><feMergeNode in='SourceGraphic'/></feMerge></filter></defs><rect x='1' y='1' width='1' height='1' fill='red' filter='url(#f)'/>",
+        2, 2,
+    )?
+    assert pixel(image, 0, 0) == BLUE
+    assert pixel(image, 1, 1) == RED
+}

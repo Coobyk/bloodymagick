@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Adapted from ImageMagick tests/cli/coders/{sun,pcx}.tap and FARBFELD coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 6
+
+for src in solid-red.png checker.png; do
+  stem=${src%.png}
+  for ext in sun pcx ff; do
+    "$MAGICK" "$FIXTURES/$src" "$TMP/$stem.ppm" >/dev/null 2>&1
+    "$MAGICK" "$FIXTURES/$src" "$TMP/$stem.$ext" >/dev/null 2>&1
+    "$MAGICK" "$TMP/$stem.$ext" "$TMP/$stem-$ext.ppm" >/dev/null 2>&1
+    tap_run "$stem $ext round trips" "$MAGICK" compare "$TMP/$stem.ppm" "$TMP/$stem-$ext.ppm"
+  done
+done
+
+tap_finish

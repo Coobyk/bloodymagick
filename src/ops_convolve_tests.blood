@@ -1,0 +1,183 @@
+namespace app
+
+fn conv_test_dot(size: u32) -> image.Image {
+    let img = blank_image(size, size, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, size.to_u64() * size.to_u64() * 4)
+    set_px(mut dst, size / 2, size / 2, size, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    img
+}
+
+test "convolve identity and kernel reflection" {
+    let img = blank_image(2, 2, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 1, 1, 2, Rgba { r: 200, g: 150, b: 100, a: 255 })
+    let ident: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let same = apply_convolve(img, ident, 3, 3, 0.0)?
+    let p = px(same, 1, 1)
+    assert p.r == 200 && p.g == 150 && p.b == 100 && p.a == 255
+    let q = px(same, 0, 0)
+    assert q.r == 10 && q.g == 20 && q.b == 30
+
+    let dot = conv_test_dot(5)
+    let top_left: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let shifted = apply_convolve(dot, top_left, 3, 3, 0.0)?
+    assert px(shifted, 1, 1).r == 255
+    assert px(shifted, 2, 2).r == 0
+    assert px(shifted, 3, 3).r == 0
+}
+
+test "convolve edge clamp" {
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let box: [f64; 3] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+    let out = apply_convolve(img, box, 3, 1, 0.0)?
+    assert px(out, 0, 0).r == 170
+    assert px(out, 1, 0).r == 85
+    assert px(out, 2, 0).r == 0
+    assert px(out, 0, 0).a == 255
+}
+
+test "convolve bias and opaque normalization" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let zeros: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let bi = apply_convolve(img, zeros, 3, 3, 42.0)?
+    assert px(bi, 0, 0).r == 42
+    assert px(bi, 0, 0).a == 255
+    let hi = apply_convolve(img, zeros, 3, 3, 300.0)?
+    assert px(hi, 0, 0).r == 255
+    let lo = apply_convolve(img, zeros, 3, 3, -5.0)?
+    assert px(lo, 0, 0).r == 0
+
+    // Without alpha, an unnormalized kernel is applied as-is.
+    let ones: [f64; 9] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let raw = apply_convolve(img, ones, 3, 3, 0.0)?
+    assert px(raw, 0, 0).r == 255
+}
+
+test "convolve alpha weighting and division" {
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 200, g: 0, b: 0, a: 128 })
+    let kernel: [f64; 3] = [0.25, 0.5, 0.25]
+    let out = apply_convolve(img, kernel, 3, 1, 0.0)?
+    let p = px(out, 1, 0)
+    assert p.r == 29
+    assert p.g == 0
+    assert p.b == 0
+    assert p.a == 223
+}
+
+test "convolve zero-sum kernel does not divide" {
+    let img = blank_image(3, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 12)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 0, g: 0, b: 0, a: 128 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 200, g: 0, b: 0, a: 128 })
+    let kernel: [f64; 3] = [0.5, 0.0, -0.5]
+    let out = apply_convolve(img, kernel, 3, 1, 0.0)?
+    assert px(out, 1, 0).r == 50
+    assert px(out, 1, 0).a == 0
+}
+
+test "convolve rejects malformed kernels" {
+    let img = blank_image(2, 2, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    let short: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    let bad_len = try {
+        let _ = apply_convolve(img, short, 3, 3, 0.0)?
+        true
+    } catch {
+        Error.Malformed => false,
+        _ => ?,
+    }
+    assert !bad_len
+    let bad_dim = try {
+        let _ = apply_convolve(img, short, 0, 3, 0.0)?
+        true
+    } catch {
+        Error.Malformed => false,
+        _ => ?,
+    }
+    assert !bad_dim
+}
+
+test "ordered dither threshold is binary at 50 percent" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 127, g: 127, b: 127, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let out = apply_ordered_dither(img, "threshold")?
+    assert px(out, 0, 0).r == 0 && px(out, 0, 0).g == 0 && px(out, 0, 0).b == 0
+    assert px(out, 1, 0).r == 255 && px(out, 1, 0).a == 255
+}
+
+test "ordered dither checks produces a checkerboard" {
+    let img = blank_image(2, 2, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let out = apply_ordered_dither(img, "checks")?
+    assert px(out, 0, 0).r == 255
+    assert px(out, 1, 0).r == 0
+    assert px(out, 0, 1).r == 0
+    assert px(out, 1, 1).r == 255
+    assert px(out, 0, 0).a == 255
+}
+
+test "ordered dither level counts" {
+    let img = blank_image(1, 1, Rgba { r: 128, g: 128, b: 128, a: 255 })
+    let four = apply_ordered_dither(img, "o2x2,4")?
+    assert px(four, 0, 0).r == 170
+    assert px(four, 0, 0).g == 170
+    assert px(four, 0, 0).b == 170
+    assert px(four, 0, 0).a == 255
+    let mixed = apply_ordered_dither(img, "o2x2,4,6")?
+    assert px(mixed, 0, 0).r == 153
+    assert px(mixed, 0, 0).g == 170
+    assert px(mixed, 0, 0).b == 170
+}
+
+test "ordered dither all maps and aliases" {
+    let names = ["threshold", "checks", "o2x2", "o3x3", "o4x4", "o8x8", "h4x4a", "h6x6a", "h8x8a"]
+    let black = blank_image(8, 8, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let white = blank_image(8, 8, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let i: u64 = 0
+    while i < names.len() {
+        let b = apply_ordered_dither(black, names[i])?
+        let w = apply_ordered_dither(white, names[i])?
+        assert px(b, 0, 0).r == 0 && px(b, 3, 5).r == 0
+        assert px(w, 0, 0).r == 255 && px(w, 3, 5).r == 255
+        i += 1
+    }
+    let img = blank_image(4, 4, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 64)
+    let y: u32 = 0
+    while y < 4 {
+        let x: u32 = 0
+        while x < 4 {
+            set_px(mut dst, x, y, 4, Rgba { r: (x * 70).to_u8(), g: (y * 70).to_u8(), b: 100, a: 255 })
+            x += 1
+        }
+        y += 1
+    }
+    let a = apply_ordered_dither(img, "o2x2")?
+    let b = apply_ordered_dither(img, "2x2")?
+    let p: u64 = 0
+    while p < 64 {
+        assert a.pixels[p] == b.pixels[p]
+        p += 1
+    }
+}
+
+test "ordered dither rejects unknown maps and zero levels" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let bad = try {
+        let _ = apply_ordered_dither(img, "bogus")?
+        true
+    } catch {
+        Error.BadOption => false,
+        _ => ?,
+    }
+    assert !bad
+    let plain = apply_ordered_dither(img, "o2x2,0")?
+    assert px(plain, 0, 0).r == 100
+    assert px(plain, 0, 0).g == 100
+    assert px(plain, 0, 0).b == 100
+    assert px(plain, 0, 0).a == 255
+}

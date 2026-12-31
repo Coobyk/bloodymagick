@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Extra filter and sequence operator coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/checker.png" -median 1 "$TMP/med.ppm" >/dev/null 2>&1
+tap_eq "median keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/med.ppm" 2>/dev/null)"
+
+"$MAGICK" -size 1x1 xc:red -size 1x1 xc:blue -evaluate-sequence Add "$TMP/seq.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/seq.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "evaluate-sequence Add sums channels" "255 0 255" "$pixel"
+
+"$MAGICK" "$FIXTURES/checker.png" -vignette 4x1 "$TMP/vig.ppm" >/dev/null 2>&1
+tap_eq "vignette keeps geometry" "64x64" "$(identify -format '%wx%h' "$TMP/vig.ppm" 2>/dev/null)"
+
+tap_finish

@@ -1,0 +1,114 @@
+namespace app
+
+test "pgx decode 8 bit big endian" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("PG ML + 8 3 1\n")
+    out.push_byte(0x00)
+    out.push_byte(0x80)
+    out.push_byte(0xFF)
+    let img = decode_pgx(out.into_vec())?
+    assert img.w == 3 && img.h == 1
+    assert px(img, 0, 0).r == 0 && px(img, 0, 0).a == 255
+    assert px(img, 1, 0).r == 128
+    assert px(img, 2, 0).r == 255 && px(img, 2, 0).g == 255 && px(img, 2, 0).b == 255
+}
+
+test "pgx decode 16 bit little endian" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("PG LM + 16 1 1\n")
+    out.push_byte(0x00)
+    out.push_byte(0x40)
+    let img = decode_pgx(out.view_of())?
+    assert img.w == 1 && img.h == 1
+    assert px(img, 0, 0).r == 64
+    let deep = decode_pgx16(out.into_vec())?
+    assert deep.w == 1 && deep.h == 1
+    assert deep.samples[0] == 16384 && deep.samples[3] == 65535
+}
+
+test "pgx decode signed samples" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("PG ML - 8 2 1\n")
+    out.push_byte(0x80)
+    out.push_byte(0x00)
+    let img = decode_pgx(out.into_vec())?
+    assert px(img, 0, 0).r == 0
+    assert px(img, 1, 0).r == 128
+}
+
+test "pgx decode header without space after sign" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("PG ML +8 2 1\n")
+    out.push_byte(0x40)
+    out.push_byte(0xC0)
+    let img = decode_pgx(out.into_vec())?
+    assert px(img, 0, 0).r == 64
+    assert px(img, 1, 0).r == 192
+}
+
+test "pgx decode 16 bit unsigned extremes" {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("PG ML + 16 2 1\n")
+    out.push_byte(0xFF)
+    out.push_byte(0xFF)
+    out.push_byte(0x80)
+    out.push_byte(0x00)
+    let img = decode_pgx(out.view_of())?
+    assert px(img, 0, 0).r == 255
+    assert px(img, 1, 0).r == 128
+    let deep = decode_pgx16(out.into_vec())?
+    assert deep.samples[0] == 65535 && deep.samples[4] == 32768
+}
+
+test "pgx encode and decode round trip" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 1, 0, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    let enc = encode_pgx(img)?
+    assert enc.len() == 14 + 2
+    assert enc[0] == 'P' && enc[1] == 'G' && enc[2] == ' ' && enc[3] == 'M' && enc[4] == 'L'
+    assert enc[5] == ' ' && enc[6] == '+' && enc[7] == ' ' && enc[8] == '8'
+    assert enc[14] == 0 && enc[15] == 255
+    let back = decode_pgx(enc)?
+    assert px(back, 0, 0).r == 0
+    assert px(back, 1, 0).r == 255
+}
+
+test "pgx encode and decode 16 bit round trip" {
+    let samples: Vec<u16> = Vec.filled(4, 0)
+    let dst = samples.slice_mut(0, 4)
+    dst[0] = 65535
+    dst[1] = 65535
+    dst[2] = 65535
+    dst[3] = 65535
+    let img = Image16 { w: 1, h: 1, samples: move samples }
+    let enc = encode_pgx16(img)?
+    assert enc.len() == 15 + 2
+    assert enc[8] == '1' && enc[9] == '6'
+    let back = decode_pgx16(enc)?
+    assert back.w == 1 && back.h == 1
+    assert back.samples[0] == 65535 && back.samples[1] == 65535
+    let flat = decode_pgx(enc)?
+    assert px(flat, 0, 0).r == 255
+}
+
+test "pgx rejects bad header and unsupported depth" {
+    let bad = std.bytes.Bytes.with_capacity(16)
+    bad.push_str("PX ML + 8 1 1\n")
+    bad.push_byte(0)
+    let bad_outcome: Result<image.Image, Error> = try { .Ok(decode_pgx(bad.into_vec())?) } catch { err => .Err(err) }
+    assert bad_outcome is .Err(.UnsupportedFormat)
+    let deep = std.bytes.Bytes.with_capacity(16)
+    deep.push_str("PG ML + 32 1 1\n")
+    deep.push_byte(0)
+    deep.push_byte(0)
+    deep.push_byte(0)
+    deep.push_byte(0)
+    let deep_outcome: Result<image.Image, Error> = try { .Ok(decode_pgx(deep.into_vec())?) } catch { err => .Err(err) }
+    assert deep_outcome is .Err(.Unsupported)
+    let short = std.bytes.Bytes.with_capacity(16)
+    short.push_str("PG ML + 8 2 1\n")
+    short.push_byte(0)
+    let short_outcome: Result<image.Image, Error> = try { .Ok(decode_pgx(short.into_vec())?) } catch { err => .Err(err) }
+    assert short_outcome is .Err(.Malformed)
+}

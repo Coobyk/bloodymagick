@@ -1,0 +1,662 @@
+namespace app
+
+fn meta_test_u8(o: Option<u8>) -> u8 {
+    match o {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+fn meta_test_tiff(orientation: u8, little: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(26)
+    if little {
+        out.push_byte(0x49)
+        out.push_byte(0x49)
+        out.push_u16_le(42)
+        out.push_u32_le(8)
+        out.push_u16_le(1)
+        out.push_u16_le(0x0112)
+        out.push_u16_le(3)
+        out.push_u32_le(1)
+        out.push_u16_le(orientation.to_u16())
+        out.push_u16_le(0)
+        out.push_u32_le(0)
+    } else {
+        out.push_byte(0x4D)
+        out.push_byte(0x4D)
+        out.push_u16_be(42)
+        out.push_u32_be(8)
+        out.push_u16_be(1)
+        out.push_u16_be(0x0112)
+        out.push_u16_be(3)
+        out.push_u32_be(1)
+        out.push_u16_be(orientation.to_u16())
+        out.push_u16_be(0)
+        out.push_u32_be(0)
+    }
+    out.into_vec()
+}
+
+fn meta_test_exif_payload(orientation: u8, little: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("Exif")
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_bytes(meta_test_tiff(orientation, little))
+    out.into_vec()
+}
+
+fn meta_test_push_segment(mut out: std.bytes.Bytes, marker: u8, payload: [u8]) {
+    out.push_byte(0xFF)
+    out.push_byte(marker)
+    out.push_u16_be((payload.len() + 2).to_u16())
+    out.push_bytes(payload)
+}
+
+fn meta_test_crc32(kind: [u8; 4], data: [u8]) -> u32 {
+    let table: [u32; 256] = [0u32; 256]
+    let n: u32 = 0
+    while n < 256 {
+        let c: u32 = n
+        let k: u32 = 0
+        while k < 8 {
+            if (c & 1) != 0 { c = 0xEDB8_8320 ^ (c >> 1) } else { c = c >> 1 }
+            k += 1
+        }
+        table[n.to_u64()] = c
+        n += 1
+    }
+    let crc: u32 = 0xFFFF_FFFF
+    for b in kind { crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8) }
+    for b in data { crc = table[((crc ^ b.to_u32()) & 255).to_u64()] ^ (crc >> 8) }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn meta_test_push_chunk(mut out: std.bytes.Bytes, kind: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    out.push_u32_be(meta_test_crc32(kind, data))
+}
+
+fn meta_test_sample_image() -> image.Image {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 24)
+    set_px(mut dst, 0, 0, 3, Rgba { r: 10, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 3, Rgba { r: 20, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 2, 0, 3, Rgba { r: 30, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 0, 1, 3, Rgba { r: 40, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 1, 3, Rgba { r: 50, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 60, g: 0, b: 0, a: 255 })
+    img
+}
+
+fn meta_test_icc(desc_text: str, use_mluc: bool) -> Vec<u8> {
+    let text_bytes = std.bytes.of_str(desc_text)
+    let tag_len: u64 = if use_mluc { 28 + text_bytes.len() * 2 } else { 12 + text_bytes.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(144 + tag_len)
+    out.push_u32_be((144 + tag_len).to_u32())
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_bytes([82, 71, 66, 32])
+    out.push_bytes([88, 89, 90, 32])
+    let z: u64 = 0
+    while z < 12 {
+        out.push_byte(0)
+        z += 1
+    }
+    out.push_bytes([97, 99, 115, 112])
+    let z2: u64 = 0
+    while z2 < 88 {
+        out.push_byte(0)
+        z2 += 1
+    }
+    out.push_u32_be(1)
+    out.push_bytes([100, 101, 115, 99])
+    out.push_u32_be(144)
+    out.push_u32_be(tag_len.to_u32())
+    if use_mluc {
+        out.push_bytes([109, 108, 117, 99])
+        out.push_u32_be(0)
+        out.push_u32_be(1)
+        out.push_u32_be(12)
+        out.push_bytes([101, 110, 85, 83])
+        out.push_u32_be((text_bytes.len() * 2).to_u32())
+        out.push_u32_be(28)
+        for b in text_bytes {
+            out.push_byte(0)
+            out.push_byte(b)
+        }
+    } else {
+        out.push_bytes([100, 101, 115, 99])
+        out.push_u32_be(0)
+        out.push_u32_be((text_bytes.len() + 1).to_u32())
+        out.push_bytes(text_bytes)
+        out.push_byte(0)
+    }
+    out.into_vec()
+}
+
+test "jpeg exif orientation little endian" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte(0xFF)
+        out.push_byte(0xD8)
+        meta_test_push_segment(mut out, 0xE0, [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+        meta_test_push_segment(mut out, 0xE1, meta_test_exif_payload(6, true))
+        out.push_byte(0xFF)
+        out.push_byte(0xD9)
+        let data = out.into_vec()
+        assert meta_test_u8(jpeg_orientation(data)) == 6
+        assert meta_test_u8(image_orientation(data)) == 6
+    }
+}
+
+test "jpeg exif orientation big endian" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte(0xFF)
+        out.push_byte(0xD8)
+        meta_test_push_segment(mut out, 0xE1, meta_test_exif_payload(8, false))
+        out.push_byte(0xFF)
+        out.push_byte(0xD9)
+        let data = out.into_vec()
+        assert meta_test_u8(jpeg_orientation(data)) == 8
+    }
+}
+
+test "jpeg without exif has no orientation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let xmp = std.bytes.Bytes.with_capacity(40)
+        xmp.push_str("http://ns.adobe.com/xap/1.0/")
+        xmp.push_byte(0)
+        xmp.push_str("<x:xmpmeta/>")
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte(0xFF)
+        out.push_byte(0xD8)
+        meta_test_push_segment(mut out, 0xE1, xmp.view_of())
+        out.push_byte(0xFF)
+        out.push_byte(0xD9)
+        let data = out.into_vec()
+        assert meta_test_u8(jpeg_orientation(data)) == 0
+        assert meta_test_u8(image_orientation(data)) == 0
+    }
+}
+
+test "png exif orientation chunk" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        meta_test_push_chunk(mut out, [73, 72, 68, 82], [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0])
+        meta_test_push_chunk(mut out, [101, 88, 73, 102], meta_test_tiff(3, true))
+        meta_test_push_chunk(mut out, [73, 69, 78, 68], [])
+        let data = out.into_vec()
+        assert meta_test_u8(png_orientation(data)) == 3
+        assert meta_test_u8(image_orientation(data)) == 3
+    }
+}
+
+test "png exif chunk with exif prefix" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        meta_test_push_chunk(mut out, [73, 72, 68, 82], [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0])
+        meta_test_push_chunk(mut out, [101, 88, 73, 102], meta_test_exif_payload(5, false))
+        meta_test_push_chunk(mut out, [73, 69, 78, 68], [])
+        let data = out.into_vec()
+        assert meta_test_u8(png_orientation(data)) == 5
+    }
+}
+
+test "auto orient transforms all eight orientations" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let o1 = auto_orient(meta_test_sample_image(), 1)
+        assert o1.w == 3 && o1.h == 2
+        assert px(o1, 0, 0).r == 10 && px(o1, 2, 1).r == 60
+
+        let o2 = auto_orient(meta_test_sample_image(), 2)
+        assert o2.w == 3 && o2.h == 2
+        assert px(o2, 0, 0).r == 30 && px(o2, 2, 1).r == 40
+
+        let o3 = auto_orient(meta_test_sample_image(), 3)
+        assert o3.w == 3 && o3.h == 2
+        assert px(o3, 0, 0).r == 60 && px(o3, 2, 1).r == 10
+
+        let o4 = auto_orient(meta_test_sample_image(), 4)
+        assert o4.w == 3 && o4.h == 2
+        assert px(o4, 0, 0).r == 40 && px(o4, 2, 1).r == 30
+
+        let o5 = auto_orient(meta_test_sample_image(), 5)
+        assert o5.w == 2 && o5.h == 3
+        assert px(o5, 0, 0).r == 10 && px(o5, 1, 0).r == 40
+        assert px(o5, 1, 2).r == 60
+
+        let o6 = auto_orient(meta_test_sample_image(), 6)
+        assert o6.w == 2 && o6.h == 3
+        assert px(o6, 0, 0).r == 40 && px(o6, 1, 0).r == 10
+        assert px(o6, 0, 2).r == 60 && px(o6, 1, 2).r == 30
+
+        let o7 = auto_orient(meta_test_sample_image(), 7)
+        assert o7.w == 2 && o7.h == 3
+        assert px(o7, 0, 0).r == 60 && px(o7, 1, 0).r == 30
+        assert px(o7, 0, 2).r == 40 && px(o7, 1, 2).r == 10
+
+        let o8 = auto_orient(meta_test_sample_image(), 8)
+        assert o8.w == 2 && o8.h == 3
+        assert px(o8, 0, 0).r == 30 && px(o8, 1, 0).r == 60
+        assert px(o8, 0, 2).r == 10 && px(o8, 1, 2).r == 40
+
+        let o0 = auto_orient(meta_test_sample_image(), 0)
+        assert o0.w == 3 && o0.h == 2
+        assert px(o0, 0, 0).r == 10 && px(o0, 2, 1).r == 60
+    }
+}
+
+test "strip jpeg metadata removes app and comment segments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let xmp = std.bytes.Bytes.with_capacity(40)
+        xmp.push_str("http://ns.adobe.com/xap/1.0/")
+        xmp.push_byte(0)
+        xmp.push_str("<x:xmpmeta/>")
+        let icc = std.bytes.Bytes.with_capacity(24)
+        icc.push_str("ICC_PROFILE")
+        icc.push_byte(0)
+        icc.push_byte(1)
+        icc.push_byte(1)
+        icc.push_bytes([1, 2, 3, 4])
+
+        let full = std.bytes.Bytes.with_capacity(512)
+        full.push_byte(0xFF)
+        full.push_byte(0xD8)
+        meta_test_push_segment(mut full, 0xE0, [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+        meta_test_push_segment(mut full, 0xE1, meta_test_exif_payload(6, true))
+        meta_test_push_segment(mut full, 0xE1, xmp.view_of())
+        meta_test_push_segment(mut full, 0xE2, icc.view_of())
+        meta_test_push_segment(mut full, 0xFE, std.bytes.of_str("a comment"))
+        meta_test_push_segment(mut full, 0xDB, [0, 1, 2, 3])
+        meta_test_push_segment(mut full, 0xC0, [8, 0, 1, 0, 2, 3, 6, 0])
+        meta_test_push_segment(mut full, 0xDA, [3, 1, 0, 2, 0, 63, 0])
+        full.push_bytes([0x12, 0x34, 0xFF, 0x00, 0x56])
+        full.push_byte(0xFF)
+        full.push_byte(0xD9)
+
+        let want = std.bytes.Bytes.with_capacity(256)
+        want.push_byte(0xFF)
+        want.push_byte(0xD8)
+        meta_test_push_segment(mut want, 0xE0, [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+        meta_test_push_segment(mut want, 0xDB, [0, 1, 2, 3])
+        meta_test_push_segment(mut want, 0xC0, [8, 0, 1, 0, 2, 3, 6, 0])
+        meta_test_push_segment(mut want, 0xDA, [3, 1, 0, 2, 0, 63, 0])
+        want.push_bytes([0x12, 0x34, 0xFF, 0x00, 0x56])
+        want.push_byte(0xFF)
+        want.push_byte(0xD9)
+        let expected = want.into_vec()
+
+        let stripped = strip_jpeg_metadata(full.view_of())
+        assert stripped.len() == expected.len()
+        for i in 0..expected.len() { assert stripped[i] == expected[i] }
+        assert strip_metadata(full.view_of()).len() == expected.len()
+    }
+}
+
+test "strip png metadata keeps image chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let ihdr: [u8; 13] = [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]
+        let idat: [u8; 8] = [0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]
+
+        let iccp = std.bytes.Bytes.with_capacity(16)
+        iccp.push_str("sRGB")
+        iccp.push_byte(0)
+        iccp.push_byte(0)
+        iccp.push_bytes([0x78, 0x9C, 0x03, 0x00])
+        let text = std.bytes.Bytes.with_capacity(16)
+        text.push_str("Comment")
+        text.push_byte(0)
+        text.push_str("hello")
+        let ztxt = std.bytes.Bytes.with_capacity(16)
+        ztxt.push_str("Comment")
+        ztxt.push_byte(0)
+        ztxt.push_byte(0)
+        ztxt.push_bytes([0x78, 0x9C, 0x03, 0x00])
+        let itxt = std.bytes.Bytes.with_capacity(20)
+        itxt.push_str("Comment")
+        itxt.push_byte(0)
+        itxt.push_byte(0)
+        itxt.push_byte(0)
+        itxt.push_byte(0)
+        itxt.push_byte(0)
+        itxt.push_str("hi")
+
+        let full = std.bytes.Bytes.with_capacity(256)
+        full.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        meta_test_push_chunk(mut full, [73, 72, 68, 82], ihdr)
+        meta_test_push_chunk(mut full, [105, 67, 67, 80], iccp.view_of())
+        meta_test_push_chunk(mut full, [101, 88, 73, 102], meta_test_tiff(6, true))
+        meta_test_push_chunk(mut full, [116, 69, 88, 116], text.view_of())
+        meta_test_push_chunk(mut full, [122, 84, 88, 116], ztxt.view_of())
+        meta_test_push_chunk(mut full, [105, 84, 88, 116], itxt.view_of())
+        meta_test_push_chunk(mut full, [116, 73, 77, 69], [7, 234, 12, 30, 12, 0, 0])
+        meta_test_push_chunk(mut full, [73, 68, 65, 84], idat)
+        meta_test_push_chunk(mut full, [73, 69, 78, 68], [])
+        let original = full.into_vec()
+
+        let want = std.bytes.Bytes.with_capacity(128)
+        want.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        meta_test_push_chunk(mut want, [73, 72, 68, 82], ihdr)
+        meta_test_push_chunk(mut want, [73, 68, 65, 84], idat)
+        meta_test_push_chunk(mut want, [73, 69, 78, 68], [])
+        let expected = want.into_vec()
+
+        let stripped = strip_png_metadata(original)
+        assert stripped.len() == expected.len()
+        for i in 0..expected.len() { assert stripped[i] == expected[i] }
+        assert strip_metadata(original).len() == expected.len()
+
+        let clean = strip_png_metadata(original)
+        assert strip_png_metadata(clean).len() == clean.len()
+    }
+}
+
+test "parse icc header colour space and desc description" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let profile = meta_test_icc("sRGB", false)
+        let info = match parse_icc(profile) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert info.color_space == "RGB"
+        assert info.pcs == "XYZ"
+        assert info.description == "sRGB"
+    }
+}
+
+test "parse icc mluc description" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let profile = meta_test_icc("Display P3", true)
+        let info = match parse_icc(profile) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert info.color_space == "RGB"
+        assert info.description == "Display P3"
+    }
+}
+
+test "jpeg icc profile reassembles chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let profile = meta_test_icc("sRGB", false)
+        let half = profile.len() / 2
+        let full = std.bytes.Bytes.with_capacity(256)
+        full.push_byte(0xFF)
+        full.push_byte(0xD8)
+        let part1 = std.bytes.Bytes.with_capacity(24)
+        part1.push_str("ICC_PROFILE")
+        part1.push_byte(0)
+        part1.push_byte(1)
+        part1.push_byte(2)
+        part1.push_bytes(profile[0..half])
+        meta_test_push_segment(mut full, 0xE2, part1.view_of())
+        let part2 = std.bytes.Bytes.with_capacity(24)
+        part2.push_str("ICC_PROFILE")
+        part2.push_byte(0)
+        part2.push_byte(2)
+        part2.push_byte(2)
+        part2.push_bytes(profile[half..])
+        meta_test_push_segment(mut full, 0xE2, part2.view_of())
+        full.push_byte(0xFF)
+        full.push_byte(0xD9)
+        let data = full.into_vec()
+
+        let assembled: Vec<u8> = match jpeg_icc_profile(data) {
+            .Some(p) => p,
+            .None => Vec.new(),
+        }
+        assert assembled.len() == profile.len()
+        for i in 0..profile.len() { assert assembled[i] == profile[i] }
+
+        let info = match jpeg_icc_info(data) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert info.color_space == "RGB" && info.description == "sRGB"
+
+        let via_any = match icc_info(data) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert via_any.description == "sRGB"
+    }
+}
+
+test "png icc profile name and info" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let profile = meta_test_icc("sRGB", false)
+        let compressed = std.compress.deflate.deflate_zlib(profile)
+        let chunk = std.bytes.Bytes.with_capacity(64 + compressed.len())
+        chunk.push_str("sRGB IEC61966-2.1")
+        chunk.push_byte(0)
+        chunk.push_byte(0)
+        chunk.push_bytes(compressed)
+
+        let full = std.bytes.Bytes.with_capacity(256)
+        full.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        meta_test_push_chunk(mut full, [73, 72, 68, 82], [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0])
+        meta_test_push_chunk(mut full, [105, 67, 67, 80], chunk.view_of())
+        meta_test_push_chunk(mut full, [73, 68, 65, 84], [0])
+        meta_test_push_chunk(mut full, [73, 69, 78, 68], [])
+        let data = full.into_vec()
+
+        let name = match png_icc_profile_name(data) {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+        assert name == "sRGB IEC61966-2.1"
+
+        let info = match png_icc_info(data) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert info.color_space == "RGB" && info.description == "sRGB"
+
+        let via_any = match icc_info(data) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert via_any.description == "sRGB"
+    }
+}
+
+test "strip metadata leaves other formats alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let data = std.bytes.of_str("not an image")
+        let got = strip_metadata(data)
+        assert got.len() == data.len()
+        for i in 0..data.len() { assert got[i] == data[i] }
+    }
+}
+
+test "orientation helper defaults to 1 and reads exif" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let plain = std.bytes.of_str("plain bytes")
+        assert orientation_from(plain) == 1
+
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte(0xFF)
+        out.push_byte(0xD8)
+        meta_test_push_segment(mut out, 0xE1, meta_test_exif_payload(6, true))
+        out.push_byte(0xFF)
+        out.push_byte(0xD9)
+        let data = out.into_vec()
+        assert orientation_from(data) == 6
+
+        let orientations: Vec<u8> = Vec.with_capacity(2)
+        orientations.push(8)
+        assert orientation_at(orientations, 0) == 8
+        assert orientation_at(orientations, 5) == 1
+    }
+}
+
+test "sepia threshold distinguishes raw q16 and percent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let raw = parse_sepia_threshold("32768") ?? 0.0
+        assert raw == 32768.0
+        let pct = parse_sepia_threshold("80%") ?? 0.0
+        assert pct == 80.0 * 65535.0 / 100.0
+        let high = parse_sepia_threshold("70000") ?? 0.0
+        assert high == 65535.0
+        let low = parse_sepia_threshold("-10") ?? 0.0
+        assert low == 0.0
+    }
+}
+
+test "jpeg insert and strip metadata round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = meta_test_sample_image()
+        let encoded = encode_image(img, .Jpeg, 85)?
+        assert !jpeg_has_metadata(encoded)
+
+        let icc = meta_test_icc("sRGB", false)
+        let icc_payload = std.bytes.Bytes.with_capacity(32 + icc.len())
+        icc_payload.push_str("ICC_PROFILE")
+        icc_payload.push_byte(0)
+        icc_payload.push_byte(1)
+        icc_payload.push_byte(1)
+        icc_payload.push_bytes(icc)
+
+        let original = std.bytes.Bytes.with_capacity(1024)
+        original.push_byte(0xFF)
+        original.push_byte(0xD8)
+        meta_test_push_segment(mut original, 0xE0, [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+        meta_test_push_segment(mut original, 0xE1, meta_test_exif_payload(6, true))
+        meta_test_push_segment(mut original, 0xE2, icc_payload.view_of())
+        meta_test_push_segment(mut original, 0xED, std.bytes.of_str("Photoshop 3.0\0iptc"))
+        meta_test_push_segment(mut original, 0xFE, std.bytes.of_str("hello comment"))
+        meta_test_push_segment(mut original, 0xDA, [3, 1, 0, 2, 0, 63, 0])
+        original.push_bytes([0x12, 0x34, 0xFF, 0x00, 0x56])
+        original.push_byte(0xFF)
+        original.push_byte(0xD9)
+        let source = original.into_vec()
+        assert jpeg_has_metadata(source)
+
+        let with_meta = insert_jpeg_metadata(encoded, source)
+        assert with_meta.len() > encoded.len()
+        assert jpeg_has_metadata(with_meta)
+        assert meta_test_u8(jpeg_orientation(with_meta)) == 6
+        let profile = match jpeg_icc_profile(with_meta) {
+            .Some(p) => p,
+            .None => Vec.new(),
+        }
+        assert profile.len() == icc.len()
+        let info = match jpeg_icc_info(with_meta) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert info.description == "sRGB"
+
+        let decoded = decode_image(with_meta, 0, 0)?
+        assert decoded.w == 3 && decoded.h == 2
+
+        let second = insert_jpeg_metadata(with_meta, source)
+        assert second.len() == with_meta.len()
+
+        let stripped = strip_jpeg_metadata(with_meta)
+        assert !jpeg_has_metadata(stripped)
+        assert stripped.len() == encoded.len()
+        for i in 0..encoded.len() { assert stripped[i] == encoded[i] }
+        let still = decode_image(stripped, 0, 0)?
+        assert still.w == 3 && still.h == 2
+    }
+}
+
+test "png insert and strip metadata round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let img = meta_test_sample_image()
+        let encoded = encode_image(img, .Png, 0)?
+        assert !png_has_metadata(encoded)
+
+        let profile = meta_test_icc("sRGB", false)
+        let compressed = std.compress.deflate.deflate_zlib(profile)
+        let iccp = std.bytes.Bytes.with_capacity(64 + compressed.len())
+        iccp.push_str("sRGB IEC61966-2.1")
+        iccp.push_byte(0)
+        iccp.push_byte(0)
+        iccp.push_bytes(compressed)
+        let text = std.bytes.Bytes.with_capacity(16)
+        text.push_str("Comment")
+        text.push_byte(0)
+        text.push_str("hello")
+        let phys: [u8; 9] = [0, 0, 11, 19, 0, 0, 11, 19, 1]
+
+        let original = std.bytes.Bytes.with_capacity(1024)
+        original.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        meta_test_push_chunk(mut original, [73, 72, 68, 82], [0, 0, 0, 3, 0, 0, 0, 2, 8, 6, 0, 0, 0])
+        meta_test_push_chunk(mut original, [105, 67, 67, 80], iccp.view_of())
+        meta_test_push_chunk(mut original, [101, 88, 73, 102], meta_test_tiff(6, true))
+        meta_test_push_chunk(mut original, [116, 69, 88, 116], text.view_of())
+        meta_test_push_chunk(mut original, [116, 73, 77, 69], [7, 234, 12, 30, 12, 0, 0])
+        meta_test_push_chunk(mut original, [112, 72, 89, 115], phys)
+        meta_test_push_chunk(mut original, [73, 68, 65, 84], [0x78, 0x9C, 0x03, 0x00])
+        meta_test_push_chunk(mut original, [73, 69, 78, 68], [])
+        let source = original.into_vec()
+        assert png_has_metadata(source)
+
+        let with_meta = insert_png_metadata(encoded, source)
+        assert with_meta.len() > encoded.len()
+        assert png_has_metadata(with_meta)
+        assert meta_test_u8(png_orientation(with_meta)) == 6
+        let info = match png_icc_info(with_meta) {
+            .Some(i) => i,
+            .None => IccInfo { color_space: "", pcs: "", description: "" },
+        }
+        assert info.color_space == "RGB" && info.description == "sRGB"
+
+        let at: u64 = 8
+        let chunks: u64 = 0
+        while at + 12 <= with_meta.len() {
+            let len = u32_be(with_meta, at).to_u64()
+            let end = at + 8 + len
+            assert end + 4 <= with_meta.len()
+            let kind: [u8; 4] = [with_meta[at + 4], with_meta[at + 5], with_meta[at + 6], with_meta[at + 7]]
+            let stored = u32_be(with_meta, end)
+            assert stored == meta_test_crc32(kind, with_meta[at + 8 .. end])
+            chunks += 1
+            if ascii_at(with_meta, at + 4, "IEND") { break }
+            at = end + 4
+        }
+        assert chunks > 2
+
+        let decoded = decode_image(with_meta, 0, 0)?
+        assert decoded.w == 3 && decoded.h == 2
+
+        let second = insert_png_metadata(with_meta, source)
+        assert second.len() == with_meta.len()
+
+        let stripped = strip_png_metadata(with_meta)
+        assert !png_has_metadata(stripped)
+        assert stripped.len() == encoded.len()
+        for i in 0..encoded.len() { assert stripped[i] == encoded[i] }
+        let still = decode_image(stripped, 0, 0)?
+        assert still.w == 3 && still.h == 2
+    }
+}
+
+test "insert metadata leaves non images unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LibHeif, RawLib, VideoFfi, std.Unsafe } {
+        let data = std.bytes.of_str("not an image")
+        let j = insert_jpeg_metadata(data, data)
+        assert j.len() == data.len()
+        for i in 0..data.len() { assert j[i] == data[i] }
+        let p = insert_png_metadata(data, data)
+        assert p.len() == data.len()
+        for i in 0..data.len() { assert p[i] == data[i] }
+        assert !jpeg_has_metadata(data)
+        assert !png_has_metadata(data)
+
+        let trunc = std.bytes.of_str("truncated")
+        let j2 = insert_jpeg_metadata(trunc, trunc)
+        assert j2.len() == trunc.len()
+        let p2 = insert_png_metadata(trunc, trunc)
+        assert p2.len() == trunc.len()
+    }
+}

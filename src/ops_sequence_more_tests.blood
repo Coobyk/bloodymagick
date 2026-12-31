@@ -1,0 +1,212 @@
+namespace app
+
+fn seqm_solid(r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    blank_image(1, 1, Rgba { r: r, g: g, b: b, a: a })
+}
+
+fn seqm_const(result: Result<Vec<image.Image>, Error>) -> bool {
+    result is .Ok(_)
+}
+
+fn seqm_two_px(alpha: u8) -> image.Image {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 10, g: 20, b: 30, a: alpha })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    img
+}
+
+test "separate splits opaque rgb into three gray images" {
+    let out = separate_channels(seqm_two_px(255))
+    assert out.len() == 3
+    assert out[0].w == 2 && out[0].h == 1
+    assert out[0].pixels[0] == 10 && out[0].pixels[1] == 10 && out[0].pixels[2] == 10
+    assert out[0].pixels[3] == 255
+    assert out[0].pixels[4] == 200 && out[0].pixels[5] == 200 && out[0].pixels[6] == 200
+    assert out[1].pixels[0] == 20 && out[1].pixels[4] == 100
+    assert out[2].pixels[0] == 30 && out[2].pixels[4] == 50
+}
+
+test "separate appends alpha channel when present" {
+    let out = separate_channels(seqm_two_px(200))
+    assert out.len() == 4
+    assert out[3].pixels[0] == 200 && out[3].pixels[1] == 200 && out[3].pixels[2] == 200
+    assert out[3].pixels[3] == 255
+    assert out[3].pixels[4] == 255
+}
+
+test "combine three images into rgb" {
+    let r = seqm_solid(10, 10, 10, 255)
+    let g = seqm_solid(30, 30, 30, 255)
+    let b = seqm_solid(50, 50, 50, 255)
+    let imgs: Vec<image.Image> = [r, g, b].to_vec()
+    let out = combine_channels(imgs)?
+    assert out.w == 1 && out.h == 1
+    assert out.pixels[0] == 10 && out.pixels[1] == 30 && out.pixels[2] == 50
+    assert out.pixels[3] == 255
+}
+
+test "combine four images into rgba and two into rg" {
+    let imgs: Vec<image.Image> = [
+        seqm_solid(10, 10, 10, 255),
+        seqm_solid(30, 30, 30, 255),
+        seqm_solid(50, 50, 50, 255),
+        seqm_solid(70, 70, 70, 255),
+    ].to_vec()
+    let out = combine_channels(imgs)?
+    assert out.pixels[0] == 10 && out.pixels[1] == 30 && out.pixels[2] == 50
+    assert out.pixels[3] == 70
+    let pair: Vec<image.Image> = [seqm_solid(11, 11, 11, 255), seqm_solid(22, 22, 22, 255)].to_vec()
+    let rg = combine_channels(pair)?
+    assert rg.pixels[0] == 11 && rg.pixels[1] == 22 && rg.pixels[2] == 0
+    assert rg.pixels[3] == 255
+}
+
+test "combine round-trips separate" {
+    let src = seqm_two_px(200)
+    let parts = separate_channels(src)
+    let back = combine_channels(parts)?
+    assert back.w == src.w && back.h == src.h
+    let i: u64 = 0
+    while i < 8 {
+        assert back.pixels[i] == src.pixels[i]
+        i += 1
+    }
+}
+
+test "combine rejects bad counts and mismatched sizes" {
+    let single: Vec<image.Image> = [seqm_solid(1, 1, 1, 255)].to_vec()
+    let one: Result<image.Image, Error> = try { .Ok(combine_channels(single)?) } catch { e => .Err(e) }
+    assert one is .Err(.BadOption)
+    let empty: Vec<image.Image> = []
+    let none: Result<image.Image, Error> = try { .Ok(combine_channels(empty)?) } catch { e => .Err(e) }
+    assert none is .Err(.NoInput)
+    let five: Vec<image.Image> = [
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(1, 1, 1, 255),
+    ].to_vec()
+    let too_many: Result<image.Image, Error> = try { .Ok(combine_channels(five)?) } catch { e => .Err(e) }
+    assert too_many is .Err(.BadOption)
+    let mismatched: Vec<image.Image> = [blank_image(2, 1, Rgba { r: 1, g: 1, b: 1, a: 255 }), seqm_solid(1, 1, 1, 255)].to_vec()
+    let bad: Result<image.Image, Error> = try { .Ok(combine_channels(mismatched)?) } catch { e => .Err(e) }
+    assert bad is .Err(.Malformed)
+}
+
+test "swap exchanges two positions" {
+    let a = seqm_solid(1, 1, 1, 255)
+    let b = seqm_solid(2, 2, 2, 255)
+    let c = seqm_solid(3, 3, 3, 255)
+    let imgs: Vec<image.Image> = [a, b, c].to_vec()
+    let out = swap_images(imgs, 0, 2)?
+    assert out.len() == 3
+    assert out[0].pixels[0] == 3 && out[1].pixels[0] == 2 && out[2].pixels[0] == 1
+    let same = swap_images(imgs, 1, 1)?
+    assert same[0].pixels[0] == 1 && same[1].pixels[0] == 2 && same[2].pixels[0] == 3
+    let range: Result<Vec<image.Image>, Error> = try { .Ok(swap_images(imgs, 0, 3)?) } catch { e => .Err(e) }
+    assert range is .Err(.BadOption)
+}
+
+test "duplicate inserts copies after index" {
+    let imgs: Vec<image.Image> = [
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(2, 2, 2, 255),
+        seqm_solid(3, 3, 3, 255),
+    ].to_vec()
+    let out = duplicate_image(imgs, 1, 2)?
+    assert out.len() == 5
+    let values: [u8; 5] = [1, 2, 2, 2, 3]
+    let i: u64 = 0
+    while i < 5 {
+        assert out[i].pixels[0] == values[i]
+        i += 1
+    }
+    let none = duplicate_image(imgs, 0, 0)?
+    assert none.len() == 3
+    let bad: Result<Vec<image.Image>, Error> = try { .Ok(duplicate_image(imgs, 5, 1)?) } catch { e => .Err(e) }
+    assert bad is .Err(.BadOption)
+}
+
+test "delete removes range and clamps" {
+    let imgs: Vec<image.Image> = [
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(2, 2, 2, 255),
+        seqm_solid(3, 3, 3, 255),
+        seqm_solid(4, 4, 4, 255),
+    ].to_vec()
+    let out = delete_images(imgs, 1, 2)
+    assert out.len() == 2
+    assert out[0].pixels[0] == 1 && out[1].pixels[0] == 4
+    let clamped = delete_images(imgs, 2, 10)
+    assert clamped.len() == 2
+    assert clamped[0].pixels[0] == 1 && clamped[1].pixels[0] == 2
+    let past = delete_images(imgs, 9, 1)
+    assert past.len() == 4
+    let zero = delete_images(imgs, 0, 0)
+    assert zero.len() == 4 && zero[0].pixels[0] == 1 && zero[3].pixels[0] == 4
+}
+
+test "reverse flips sequence order" {
+    let imgs: Vec<image.Image> = [
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(2, 2, 2, 255),
+        seqm_solid(3, 3, 3, 255),
+    ].to_vec()
+    let out = reverse_images(imgs)
+    assert out.len() == 3
+    assert out[0].pixels[0] == 3 && out[1].pixels[0] == 2 && out[2].pixels[0] == 1
+    let empty: Vec<image.Image> = []
+    assert reverse_images(empty).len() == 0
+}
+
+test "insert places image at index or appends" {
+    let imgs: Vec<image.Image> = [
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(2, 2, 2, 255),
+    ].to_vec()
+    let mid = insert_image(imgs, 1, seqm_solid(9, 9, 9, 255))
+    assert mid.len() == 3
+    assert mid[0].pixels[0] == 1 && mid[1].pixels[0] == 9 && mid[2].pixels[0] == 2
+    let front = insert_image(imgs, 0, seqm_solid(8, 8, 8, 255))
+    assert front[0].pixels[0] == 8 && front[1].pixels[0] == 1
+    let end = insert_image(imgs, 7, seqm_solid(7, 7, 7, 255))
+    assert end.len() == 3
+    assert end[0].pixels[0] == 1 && end[2].pixels[0] == 7
+}
+
+test "clone appends one image or all when out of range" {
+    let imgs: Vec<image.Image> = [
+        seqm_solid(1, 1, 1, 255),
+        seqm_solid(2, 2, 2, 255),
+    ].to_vec()
+    let one = clone_image(imgs, 1)
+    assert one.len() == 3
+    assert one[0].pixels[0] == 1 && one[1].pixels[0] == 2 && one[2].pixels[0] == 2
+    let all = clone_image(imgs, 9)
+    assert all.len() == 4
+    assert all[0].pixels[0] == 1 && all[1].pixels[0] == 2
+    assert all[2].pixels[0] == 1 && all[3].pixels[0] == 2
+    let empty: Vec<image.Image> = []
+    assert clone_image(empty, 0).len() == 0
+}
+
+test "sequence list ops deep copy pixels" {
+    let a = seqm_solid(1, 2, 3, 255)
+    let b = seqm_solid(4, 5, 6, 255)
+    let src: Vec<image.Image> = [a.clone(), b.clone()].to_vec()
+    let out = reverse_images(src)
+    let dst = a.pixels.slice_mut(0, 4)
+    dst[0] = 111
+    assert out[1].pixels[0] == 1
+    assert out[0].pixels[0] == 4
+}
+
+test "separate outputs do not alias source pixels" {
+    let src = seqm_two_px(255)
+    let out = separate_channels(src)
+    let dst = src.pixels.slice_mut(0, 8)
+    dst[0] = 77
+    assert out[0].pixels[0] == 10
+}

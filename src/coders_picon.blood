@@ -1,0 +1,15 @@
+namespace app
+
+// ImageMagick's PICON ("Personal Icon") coder is an XPM alias: picons are
+// 48x48 X PixMap icons, so ImageMagick decodes them with its XPM reader and
+// writes them as XPM (its writer remaps to a fixed picon palette, which the
+// in-tree XPM writer approximates with its own palette).  This module routes
+// PICON through the in-tree XPM codec.
+
+pub fn decode_picon(bytes: [u8]) -> image.Image fails { Error } {
+    decode_xpm(bytes)?
+}
+
+pub fn encode_picon(img: view image.Image) -> Vec<u8> fails { Error } {
+    encode_xpm(img, "picon")?
+}

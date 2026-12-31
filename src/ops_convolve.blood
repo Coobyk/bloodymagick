@@ -1,0 +1,295 @@
+namespace app
+
+/// Clamp a Q16 sample and scale it to 8 bits, matching ClampToQuantum
+/// followed by ScaleQuantumToChar in a non-HDRI Q16 build.
+fn convolve_q16_to_u8(value: f64) -> u8 {
+    if !(value > 0.0) { return 0 }
+    if value >= 65535.0 { return 255 }
+    let rounded = (value + 0.5).to_u64()
+    let shifted = rounded + 128
+    ((shifted - (shifted >> 8)) >> 8).to_u8()
+}
+
+fn convolve_clamp_index(value: i64, limit: u32) -> u32 {
+    if value < 0 { return 0 }
+    let max = limit.to_i64() - 1
+    if value > max { return max.to_u32() }
+    value.to_u32()
+}
+
+/// Convolution with a user-supplied kernel, matching ImageMagick's
+/// `ConvolveImage()` (via `MorphologyImage(..., ConvolveMorphology, ...)`):
+/// the kernel is reflected about its origin, outside pixels are clamped to
+/// the image edge, and `bias` is added to every updated channel. `bias` is in
+/// 8-bit channel units (0..255), like the rest of the pixel model.
+///
+/// When the image carries non-opaque alpha, colour channels are convolved
+/// premultiplied by alpha and then divided by the convolved alpha, and the
+/// kernel is treated as a zero-sum kernel (no division) when its weights
+/// cancel out, exactly as `ConvolveMorphology` does.
+pub fn apply_convolve(img: view image.Image, kernel: [f64], kw: u32, kh: u32, bias: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if kw == 0 || kh == 0 { fail .Malformed }
+    if kernel.len() != kw.to_u64() * kh.to_u64() { fail .Malformed }
+    let w = img.w
+    let h = img.h
+    let cx = (kw - 1) / 2
+    let cy = (kh - 1) / 2
+    let has_alpha = image_has_alpha(img)
+    let ksum: f64 = 0.0
+    let kmag: f64 = 0.0
+    let ki: u32 = 0
+    while ki < kw {
+        let kj: u32 = 0
+        while kj < kh {
+            let value = kernel[kj.to_u64() * kw.to_u64() + ki.to_u64()]
+            if !std.f64.is_nan(value) {
+                ksum += value
+                kmag += std.f64.abs(value)
+            }
+            kj += 1
+        }
+        ki += 1
+    }
+    let zero_sum = std.f64.abs(ksum) <= 1.0e-12 * std.f64.max(kmag, 1.0)
+    let bias_q = bias * 257.0
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let sum_r: f64 = 0.0
+            let sum_g: f64 = 0.0
+            let sum_b: f64 = 0.0
+            let sum_a: f64 = 0.0
+            let ky: u32 = 0
+            while ky < kh {
+                let sy = convolve_clamp_index(y.to_i64() + cy.to_i64() - ky.to_i64(), h)
+                let kx: u32 = 0
+                while kx < kw {
+                    let weight = kernel[ky.to_u64() * kw.to_u64() + kx.to_u64()]
+                    if !std.f64.is_nan(weight) {
+                        let sx = convolve_clamp_index(x.to_i64() + cx.to_i64() - kx.to_i64(), w)
+                        let at = (sy.to_u64() * w.to_u64() + sx.to_u64()) * 4
+                        let a_q = img.pixels[at + 3].to_f64() * 257.0
+                        let alpha_weight = if has_alpha { a_q * (1.0 / 65535.0) } else { 1.0 }
+                        sum_a += weight * a_q
+                        sum_r += weight * img.pixels[at].to_f64() * 257.0 * alpha_weight
+                        sum_g += weight * img.pixels[at + 1].to_f64() * 257.0 * alpha_weight
+                        sum_b += weight * img.pixels[at + 2].to_f64() * 257.0 * alpha_weight
+                    }
+                    kx += 1
+                }
+                ky += 1
+            }
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let gamma: f64 = if has_alpha && !zero_sum && std.f64.abs(sum_a * (1.0 / 65535.0)) >= 1.0e-12 {
+                65535.0 / sum_a
+            } else {
+                1.0
+            }
+            dst[base] = convolve_q16_to_u8(sum_r * gamma + bias_q)
+            dst[base + 1] = convolve_q16_to_u8(sum_g * gamma + bias_q)
+            dst[base + 2] = convolve_q16_to_u8(sum_b * gamma + bias_q)
+            dst[base + 3] = if has_alpha {
+                convolve_q16_to_u8(sum_a + bias_q)
+            } else {
+                img.pixels[base + 3]
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+struct DitherMap {
+    width: u32,
+    height: u32,
+    divisor: i64,
+    levels: Vec<i64>,
+}
+
+fn dither_map(width: u32, height: u32, divisor: i64, values: [i64]) -> DitherMap {
+    let levels: Vec<i64> = Vec.with_capacity(values.len())
+    let i: u64 = 0
+    while i < values.len() {
+        levels.push(values[i])
+        i += 1
+    }
+    DitherMap { width: width, height: height, divisor: divisor, levels: levels }
+}
+
+/// Threshold maps from ImageMagick's `config/thresholds.xml`.
+fn dither_lookup(name: str) -> Option<DitherMap> {
+    if name == "threshold" || name == "1x1" {
+        return Option.Some(dither_map(1, 1, 2, [1]))
+    }
+    if name == "checks" || name == "2x1" {
+        return Option.Some(dither_map(2, 2, 3, [1, 2, 2, 1]))
+    }
+    if name == "o2x2" || name == "2x2" {
+        return Option.Some(dither_map(2, 2, 5, [1, 3, 4, 2]))
+    }
+    if name == "o3x3" || name == "3x3" {
+        return Option.Some(dither_map(3, 3, 10, [3, 7, 4, 6, 1, 9, 2, 8, 5]))
+    }
+    if name == "o4x4" || name == "4x4" {
+        return Option.Some(dither_map(4, 4, 17, [
+            1, 9, 3, 11,
+            13, 5, 15, 7,
+            4, 12, 2, 10,
+            16, 8, 14, 6,
+        ]))
+    }
+    if name == "o8x8" || name == "8x8" {
+        return Option.Some(dither_map(8, 8, 65, [
+            1, 49, 13, 61, 4, 52, 16, 64,
+            33, 17, 45, 29, 36, 20, 48, 32,
+            9, 57, 5, 53, 12, 60, 8, 56,
+            41, 25, 37, 21, 44, 28, 40, 24,
+            3, 51, 15, 63, 2, 50, 14, 62,
+            35, 19, 47, 31, 34, 18, 46, 30,
+            11, 59, 7, 55, 10, 58, 6, 54,
+            43, 27, 39, 23, 42, 26, 38, 22,
+        ]))
+    }
+    if name == "h4x4a" || name == "4x1" {
+        return Option.Some(dither_map(4, 4, 9, [
+            4, 2, 7, 5,
+            3, 1, 8, 6,
+            7, 5, 4, 2,
+            8, 6, 3, 1,
+        ]))
+    }
+    if name == "h6x6a" || name == "6x1" {
+        return Option.Some(dither_map(6, 6, 19, [
+            14, 13, 10, 8, 2, 3,
+            16, 18, 12, 7, 1, 4,
+            15, 17, 11, 9, 6, 5,
+            8, 2, 3, 14, 13, 10,
+            7, 1, 4, 16, 18, 12,
+            9, 6, 5, 15, 17, 11,
+        ]))
+    }
+    if name == "h8x8a" || name == "8x1" {
+        return Option.Some(dither_map(8, 8, 33, [
+            13, 7, 8, 14, 17, 21, 22, 18,
+            6, 1, 3, 9, 28, 31, 29, 23,
+            5, 2, 4, 10, 27, 32, 30, 24,
+            16, 12, 11, 15, 20, 26, 25, 19,
+            17, 21, 22, 18, 13, 7, 8, 14,
+            28, 31, 29, 23, 6, 1, 3, 9,
+            27, 32, 30, 24, 5, 2, 4, 10,
+            20, 26, 25, 19, 16, 12, 11, 15,
+        ]))
+    }
+    Option.None
+}
+
+fn dither_parse_numbers(text: str) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = Vec.new()
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let n = bytes.len()
+    while at < n {
+        let c = bytes[at]
+        if c == ',' || c == ' ' || c == '\t' { at += 1; continue }
+        let start = at
+        while at < n {
+            let d = bytes[at]
+            if d == ',' || d == ' ' || d == '\t' { break }
+            at += 1
+        }
+        let tok = text[start..at].trim()
+        if tok.len() > 0 {
+            out.push(std.num.parse_f64(tok) ?? fail .BadOption)
+        }
+    }
+    out
+}
+
+/// Ordered dither using a named threshold map, matching ImageMagick's
+/// `OrderedDitherImage()`. The map may be followed by comma-separated level
+/// counts (e.g. `o3x3,6` or `o3x3,6,6,4`); with no counts a two-level
+/// (binary) dither is applied to every channel.
+pub fn apply_ordered_dither(img: view image.Image, threshold_map: str) -> image.Image fails { Error } {
+    validate_image(img)?
+    let spec = threshold_map.trim()
+    let bytes = std.bytes.of_str(spec)
+    let token_end: u64 = 0
+    while token_end < bytes.len() {
+        let c = bytes[token_end]
+        if c == ',' || c == ' ' || c == '\t' { break }
+        token_end += 1
+    }
+    if token_end == 0 { fail .BadOption }
+    let name = std.text.ascii_lower_str(spec[0..token_end].clone())
+    let map = dither_lookup(name) ?? fail .BadOption
+    let levels: [f64; 4] = [2.0, 2.0, 2.0, 2.0]
+    let comma = std.bytes.find_byte(bytes, 0, bytes.len(), ',')
+    if comma + 1 < bytes.len() {
+        let first = bytes[comma + 1]
+        if first >= '0' && first <= '9' {
+            let parsed = dither_parse_numbers(spec[comma + 1..])?
+            if parsed.len() > 0 {
+                let v = parsed[0]
+                let i: u64 = 0
+                while i < 4 {
+                    levels[i] = v
+                    i += 1
+                }
+                let j: u64 = 1
+                let idx: u64 = 0
+                while j < parsed.len() && idx < 4 {
+                    levels[idx] = parsed[j]
+                    j += 1
+                    idx += 1
+                }
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < 4 {
+        if std.f64.abs(levels[i]) >= 1.0 {
+            levels[i] = levels[i] - 1.0
+        }
+        i += 1
+    }
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let divisor = map.divisor - 1
+    let mw = map.width.to_u64()
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let base = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let ch: u64 = 0
+            while ch < 4 {
+                let lv = levels[ch]
+                if std.f64.abs(lv) < 1.0e-12 {
+                    dst[base + ch] = img.pixels[base + ch]
+                } else {
+                    let q = img.pixels[base + ch].to_f64() * 257.0
+                    let threshold = ((q / 65535.0) * (lv * divisor.to_f64() + 1.0)).to_i64()
+                    let level = threshold / divisor
+                    let rem = threshold - level * divisor
+                    let map_index = (x % map.width).to_u64() + mw * (y % map.height).to_u64()
+                    let compare: i64 = if rem >= map.levels[map_index] { 1 } else { 0 }
+                    let value = (level + compare).to_f64() * 65535.0 / lv
+                    dst[base + ch] = convolve_q16_to_u8(value)
+                }
+                ch += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

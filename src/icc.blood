@@ -1,0 +1,1110 @@
+namespace app
+
+//
+// ICC profile color management for matrix-shaper RGB/gray TRC profiles and
+// LUT-based RGB profiles.
+//
+// `parse_icc_profile` reads the 128-byte header (device class, data colour
+// space, PCS, version) and the tag table.  Matrix-shaper RGB profiles use the
+// `rXYZ`/`gXYZ`/`bXYZ` colorants and `rTRC`/`gTRC`/`bTRC` tone curves; gray
+// profiles use `kTRC` together with the media white point (`wtpt`).  Tone
+// curves may be `curv` (identity, gamma, or lookup table) or `para`
+// (parametricCurveType).  Chromatic adaptation matrices (`chad`) are parsed
+// and exposed, but not applied, because ICC colorants are already D50-adapted.
+//
+// LUT profiles are parsed when no matrix-shaper tags are present: `A2B0`
+// (device -> PCS) and `B2A0` (PCS -> device) may be `mft1`/`mft2`
+// (lut8/lut16) or `mAB `/`mBA ` (lutAToBType/lutBToAType).  The CLUT is
+// evaluated with trilinear interpolation for 3-channel RGB input.
+//
+// `apply_icc_transform` maps device -> PCS (D50 XYZ) -> device: decode the
+// source channels through the source TRCs, multiply by the source colorant
+// matrix, multiply by the inverse destination matrix, then encode through the
+// destination TRC inverse.  Profiles without matrix-shaper data use their
+// AToB/BToA LUTs instead.  Alpha is copied unchanged.
+//
+
+pub const ICC_TRC_IDENTITY: u8 = 0
+pub const ICC_TRC_GAMMA: u8 = 1
+pub const ICC_TRC_TABLE: u8 = 2
+pub const ICC_TRC_PARAMETRIC: u8 = 3
+
+pub const ICC_KIND_UNSUPPORTED: u8 = 0
+pub const ICC_KIND_RGB: u8 = 1
+pub const ICC_KIND_GRAY: u8 = 2
+
+pub const ICC_LUT_NONE: u8 = 0
+pub const ICC_LUT_LUT8: u8 = 1
+pub const ICC_LUT_LUT16: u8 = 2
+pub const ICC_LUT_MAB: u8 = 3
+pub const ICC_LUT_MBA: u8 = 4
+
+pub struct IccTrc {
+    pub kind: u8
+    pub gamma: f64
+    pub func_type: u8
+    pub params: Vec<f64>
+}
+
+pub struct IccLut {
+    pub kind: u8
+    pub has_matrix: bool
+    pub matrix: Vec<f64>
+    pub grid_r: u64
+    pub grid_g: u64
+    pub grid_b: u64
+    pub clut: Vec<f64>
+    pub first_curves: Vec<IccTrc>
+    pub mid_curves: Vec<IccTrc>
+    pub last_curves: Vec<IccTrc>
+}
+
+pub struct IccProfile {
+    pub color_space: str
+    pub pcs: str
+    pub device_class: str
+    pub version_major: u8
+    pub version_minor: u8
+    pub kind: u8
+    pub white_point: (f64, f64, f64)
+    pub red_xyz: (f64, f64, f64)
+    pub green_xyz: (f64, f64, f64)
+    pub blue_xyz: (f64, f64, f64)
+    pub red_trc: IccTrc
+    pub green_trc: IccTrc
+    pub blue_trc: IccTrc
+    pub gray_trc: IccTrc
+    pub chad: Vec<f64>
+    pub has_chad: bool
+    pub has_matrix_shaper: bool
+    pub has_lut_atob: bool
+    pub has_lut_btoa: bool
+    pub lut_atob: IccLut
+    pub lut_btoa: IccLut
+}
+
+@derive(Copy)
+struct IccTagRef {
+    off: u64
+    size: u64
+}
+
+priv fn icc_u16_be(bytes: [u8], at: u64) -> u16 {
+    if at + 2 > bytes.len() { return 0 }
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+priv fn icc_u32_be(bytes: [u8], at: u64) -> u32 {
+    if at + 4 > bytes.len() { return 0 }
+    (bytes[at].to_u32() << 24) |
+        (bytes[at + 1].to_u32() << 16) |
+        (bytes[at + 2].to_u32() << 8) |
+        bytes[at + 3].to_u32()
+}
+
+priv fn icc_sig_is(bytes: [u8], at: u64, sig: str) -> bool {
+    if at + 4 > bytes.len() || sig.len() != 4 { return false }
+    let i: u64 = 0
+    while i < 4 {
+        if bytes[at + i] != sig.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn icc_sig_str(bytes: [u8], at: u64) -> str {
+    if at + 4 > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[at .. at + 4]).trim()
+}
+
+priv fn icc_fixed(bytes: [u8], at: u64) -> f64 {
+    icc_u32_be(bytes, at).to_i32().to_f64() / 65536.0
+}
+
+priv fn icc_d50() -> (f64, f64, f64) {
+    (0.9642, 1.0, 0.8249)
+}
+
+priv fn icc_push_sig(mut out: std.bytes.Bytes, sig: str) {
+    let i: u64 = 0
+    while i < 4 {
+        let c: u8 = if i < sig.len() { sig.byte(i) } else { 32 }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+priv fn icc_push_fixed(mut out: std.bytes.Bytes, v: f64) {
+    let scaled = v * 65536.0
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    out.push_u32_be(rounded.to_i32().to_u32())
+}
+
+priv fn icc_build_xyz_bytes(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_str("XYZ ")
+    out.push_u32_be(0)
+    icc_push_fixed(mut out, x)
+    icc_push_fixed(mut out, y)
+    icc_push_fixed(mut out, z)
+    out.into_vec()
+}
+
+priv fn icc_build_srgb_para_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_str("para")
+    out.push_u32_be(0)
+    out.push_u16_be(3)
+    out.push_u16_be(0)
+    icc_push_fixed(mut out, 2.4)
+    icc_push_fixed(mut out, 0.9478672986)
+    icc_push_fixed(mut out, 0.0521327014)
+    icc_push_fixed(mut out, 0.0773993808)
+    icc_push_fixed(mut out, 0.04045)
+    out.into_vec()
+}
+
+struct IccBuildTag {
+    sig: str
+    data: Vec<u8>
+}
+
+priv fn icc_build_tag(move sig: str, move data: Vec<u8>) -> IccBuildTag {
+    IccBuildTag { sig: sig, data: data }
+}
+
+priv fn icc_build_rgb_profile(move tags: Vec<IccBuildTag>) -> Vec<u8> {
+    let count = tags.len()
+    let data_start = 132 + count * 12
+    let out = std.bytes.Bytes.with_capacity(data_start + 512)
+    out.push_u32_be(0)
+    out.push_str("    ")
+    out.push_byte(4)
+    out.push_byte(0x30)
+    out.push_byte(0)
+    out.push_byte(0)
+    icc_push_sig(mut out, "mntr")
+    icc_push_sig(mut out, "RGB ")
+    icc_push_sig(mut out, "XYZ ")
+    let i: u64 = 0
+    while i < 12 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_str("acsp")
+    i = 0
+    while i < 24 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_u32_be(0)
+    icc_push_fixed(mut out, 0.9642)
+    icc_push_fixed(mut out, 1.0)
+    icc_push_fixed(mut out, 0.8249)
+    i = 0
+    while i < 4 {
+        out.push_byte(0)
+        i += 1
+    }
+    i = 0
+    while i < 44 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_u32_be(count.to_u32())
+    let pos0 = data_start
+    for tag in tags {
+        icc_push_sig(mut out, tag.sig)
+        out.push_u32_be(pos0.to_u32())
+        out.push_u32_be(tag.data.len().to_u32())
+        pos0 += (tag.data.len() + 3) / 4 * 4
+    }
+    let mut_pos = data_start
+    for tag in tags {
+        while out.len() < mut_pos {
+            out.push_byte(0)
+        }
+        out.push_bytes(tag.data)
+        mut_pos += (tag.data.len() + 3) / 4 * 4
+    }
+    let total = out.len().to_u32()
+    let header = out.slice_mut(0, 4)
+    header[0] = (total >> 24).to_u8()
+    header[1] = (total >> 16).to_u8()
+    header[2] = (total >> 8).to_u8()
+    header[3] = total.to_u8()
+    out.into_vec()
+}
+
+pub fn srgb_icc_profile() -> Vec<u8> {
+    let tags: Vec<IccBuildTag> = Vec.with_capacity(7)
+    tags.push(icc_build_tag("wtpt", icc_build_xyz_bytes(0.9642, 1.0, 0.8249)))
+    tags.push(icc_build_tag("rXYZ", icc_build_xyz_bytes(0.4360747, 0.2225045, 0.0139322)))
+    tags.push(icc_build_tag("gXYZ", icc_build_xyz_bytes(0.3850649, 0.7168786, 0.0971045)))
+    tags.push(icc_build_tag("bXYZ", icc_build_xyz_bytes(0.1430804, 0.0606169, 0.7141733)))
+    tags.push(icc_build_tag("rTRC", icc_build_srgb_para_bytes()))
+    tags.push(icc_build_tag("gTRC", icc_build_srgb_para_bytes()))
+    tags.push(icc_build_tag("bTRC", icc_build_srgb_para_bytes()))
+    icc_build_rgb_profile(move tags)
+}
+
+priv fn icc_find_tag(bytes: [u8], count: u64, sig: str) -> Option<IccTagRef> {
+    let i: u64 = 0
+    while i < count {
+        let rec = 132 + i * 12
+        if icc_sig_is(bytes, rec, sig) {
+            let off = icc_u32_be(bytes, rec + 4).to_u64()
+            let size = icc_u32_be(bytes, rec + 8).to_u64()
+            if off > bytes.len() || size > bytes.len() - off { return .None }
+            return .Some(IccTagRef { off: off, size: size })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn icc_read_xyz(bytes: [u8], tag: IccTagRef) -> Option<(f64, f64, f64)> {
+    if tag.size < 20 || !icc_sig_is(bytes, tag.off, "XYZ ") { return .None }
+    .Some((icc_fixed(bytes, tag.off + 8), icc_fixed(bytes, tag.off + 12), icc_fixed(bytes, tag.off + 16)))
+}
+
+priv fn icc_read_xyz_tag(bytes: [u8], count: u64, sig: str) -> Option<(f64, f64, f64)> {
+    let .Some(tag) = icc_find_tag(bytes, count, sig) else { return .None }
+    icc_read_xyz(bytes, tag)
+}
+
+priv fn icc_read_chad(bytes: [u8], tag: IccTagRef) -> Option<Vec<f64>> {
+    if tag.size < 44 || !icc_sig_is(bytes, tag.off, "sf32") { return .None }
+    let out: Vec<f64> = Vec.with_capacity(9)
+    let i: u64 = 0
+    while i < 9 {
+        out.push(icc_fixed(bytes, tag.off + 8 + i * 4))
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn icc_identity_trc() -> IccTrc {
+    IccTrc { kind: ICC_TRC_IDENTITY, gamma: 1.0, func_type: 0, params: Vec.with_capacity(0) }
+}
+
+priv fn icc_read_trc(bytes: [u8], tag: IccTagRef) -> Option<IccTrc> {
+    if tag.size < 12 { return .None }
+    if icc_sig_is(bytes, tag.off, "curv") {
+        let count = icc_u32_be(bytes, tag.off + 8).to_u64()
+        if count == 0 { return .Some(icc_identity_trc()) }
+        if count == 1 {
+            if tag.size < 14 { return .None }
+            let raw = icc_u16_be(bytes, tag.off + 12)
+            return .Some(IccTrc {
+                kind: ICC_TRC_GAMMA,
+                gamma: raw.to_f64() / 256.0,
+                func_type: 0,
+                params: Vec.with_capacity(0),
+            })
+        }
+        if count > 65536 || tag.size < 12 + count * 2 { return .None }
+        let values: Vec<f64> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            values.push(icc_u16_be(bytes, tag.off + 12 + i * 2).to_f64() / 65535.0)
+            i += 1
+        }
+        return .Some(IccTrc {
+            kind: ICC_TRC_TABLE,
+            gamma: 1.0,
+            func_type: 0,
+            params: values,
+        })
+    }
+    if icc_sig_is(bytes, tag.off, "para") {
+        let func_type = icc_u16_be(bytes, tag.off + 8)
+        let nparams: u64 = if func_type == 0 {
+            1
+        } else if func_type == 1 || func_type == 3 {
+            5
+        } else if func_type == 2 || func_type == 4 {
+            7
+        } else {
+            return .None
+        }
+        if tag.size < 12 + nparams * 4 { return .None }
+        let params: Vec<f64> = Vec.with_capacity(nparams)
+        let i: u64 = 0
+        while i < nparams {
+            params.push(icc_fixed(bytes, tag.off + 12 + i * 4))
+            i += 1
+        }
+        return .Some(IccTrc {
+            kind: ICC_TRC_PARAMETRIC,
+            gamma: 1.0,
+            func_type: func_type.to_u8(),
+            params: params,
+        })
+    }
+    .None
+}
+
+priv fn icc_read_trc_tag(bytes: [u8], count: u64, sig: str) -> Option<IccTrc> {
+    let .Some(tag) = icc_find_tag(bytes, count, sig) else { return .None }
+    icc_read_trc(bytes, tag)
+}
+
+priv fn icc_empty_lut() -> IccLut {
+    IccLut {
+        kind: ICC_LUT_NONE,
+        has_matrix: false,
+        matrix: Vec.with_capacity(0),
+        grid_r: 0,
+        grid_g: 0,
+        grid_b: 0,
+        clut: Vec.with_capacity(0),
+        first_curves: Vec.with_capacity(0),
+        mid_curves: Vec.with_capacity(0),
+        last_curves: Vec.with_capacity(0),
+    }
+}
+
+priv fn icc_sampled_trc_u8(bytes: [u8], at: u64, count: u64) -> IccTrc {
+    let values: Vec<f64> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        values.push(bytes[at + i].to_f64() / 255.0)
+        i += 1
+    }
+    IccTrc { kind: ICC_TRC_TABLE, gamma: 1.0, func_type: 0, params: values }
+}
+
+priv fn icc_sampled_trc_u16(bytes: [u8], at: u64, count: u64) -> IccTrc {
+    let values: Vec<f64> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        values.push(icc_u16_be(bytes, at + i * 2).to_f64() / 65535.0)
+        i += 1
+    }
+    IccTrc { kind: ICC_TRC_TABLE, gamma: 1.0, func_type: 0, params: values }
+}
+
+priv fn icc_read_curve_at(bytes: [u8], at: u64, end: u64) -> Option<IccTrc> {
+    if at >= end || at >= bytes.len() { return .None }
+    icc_read_trc(bytes, IccTagRef { off: at, size: end - at })
+}
+
+priv fn icc_curve_padded_size(bytes: [u8], at: u64) -> u64 {
+    if icc_sig_is(bytes, at, "curv") {
+        if at + 12 > bytes.len() { return 0 }
+        let count = icc_u32_be(bytes, at + 8).to_u64()
+        let raw = 12 + count * 2
+        return (raw + 3) / 4 * 4
+    }
+    if icc_sig_is(bytes, at, "para") {
+        if at + 12 > bytes.len() { return 0 }
+        let func_type = icc_u16_be(bytes, at + 8).to_u64()
+        let nparams: u64 = if func_type == 0 {
+            1
+        } else if func_type == 1 || func_type == 3 {
+            5
+        } else if func_type == 2 || func_type == 4 {
+            7
+        } else {
+            return 0
+        }
+        return (12 + nparams * 4 + 3) / 4 * 4
+    }
+    0
+}
+
+priv fn icc_read_curve_set(bytes: [u8], tag_start: u64, tag_end: u64, rel: u64, channels: u64) -> Option<Vec<IccTrc>> {
+    let out: Vec<IccTrc> = Vec.with_capacity(channels)
+    if rel == 0 { return .Some(out) }
+    let at = tag_start + rel
+    let i: u64 = 0
+    while i < channels {
+        if at >= tag_end { return .None }
+        let .Some(trc) = icc_read_curve_at(bytes, at, tag_end) else { return .None }
+        out.push(trc)
+        let step = icc_curve_padded_size(bytes, at)
+        if step == 0 { return .None }
+        at += step
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn icc_read_clut_data(bytes: [u8], at: u64, end: u64, grid_r: u64, grid_g: u64, grid_b: u64, depth: u64) -> Option<Vec<f64>> {
+    let count = grid_r * grid_g * grid_b * 3
+    let needed = count * depth
+    if at + needed > end { return .None }
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        if depth == 2 {
+            out.push(icc_u16_be(bytes, at + i * 2).to_f64() / 65535.0)
+        } else {
+            out.push(bytes[at + i].to_f64() / 255.0)
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn icc_read_lut8(bytes: [u8], tag: IccTagRef) -> Option<IccLut> {
+    if tag.size < 48 || !icc_sig_is(bytes, tag.off, "mft1") { return .None }
+    let input_channels = bytes[tag.off + 8].to_u64()
+    let output_channels = bytes[tag.off + 9].to_u64()
+    let grid = bytes[tag.off + 10].to_u64()
+    if input_channels != 3 || output_channels != 3 || grid == 0 { return .None }
+    let clut_count = grid * grid * grid * output_channels
+    let required = 48 + input_channels * 256 + clut_count + output_channels * 256
+    if tag.size < required { return .None }
+
+    let matrix: Vec<f64> = Vec.with_capacity(9)
+    let m: u64 = 0
+    while m < 9 {
+        matrix.push(icc_fixed(bytes, tag.off + 12 + m * 4))
+        m += 1
+    }
+
+    let first: Vec<IccTrc> = Vec.with_capacity(3)
+    let ch: u64 = 0
+    while ch < 3 {
+        first.push(icc_sampled_trc_u8(bytes, tag.off + 48 + ch * 256, 256))
+        ch += 1
+    }
+
+    let clut_off = tag.off + 48 + input_channels * 256
+    let .Some(clut) = icc_read_clut_data(bytes, clut_off, tag.off + tag.size, grid, grid, grid, 1) else { return .None }
+
+    let out_off = clut_off + clut_count
+    let last: Vec<IccTrc> = Vec.with_capacity(3)
+    ch = 0
+    while ch < 3 {
+        last.push(icc_sampled_trc_u8(bytes, out_off + ch * 256, 256))
+        ch += 1
+    }
+
+    .Some(IccLut {
+        kind: ICC_LUT_LUT8,
+        has_matrix: true,
+        matrix: matrix,
+        grid_r: grid,
+        grid_g: grid,
+        grid_b: grid,
+        clut: clut,
+        first_curves: first,
+        mid_curves: Vec.with_capacity(0),
+        last_curves: last,
+    })
+}
+
+priv fn icc_read_lut16(bytes: [u8], tag: IccTagRef) -> Option<IccLut> {
+    if tag.size < 52 || !icc_sig_is(bytes, tag.off, "mft2") { return .None }
+    let input_channels = bytes[tag.off + 8].to_u64()
+    let output_channels = bytes[tag.off + 9].to_u64()
+    let grid = bytes[tag.off + 10].to_u64()
+    let in_entries = icc_u16_be(bytes, tag.off + 48).to_u64()
+    let out_entries = icc_u16_be(bytes, tag.off + 50).to_u64()
+    if input_channels != 3 || output_channels != 3 || grid == 0 { return .None }
+    if in_entries == 0 || out_entries == 0 { return .None }
+    let clut_count = grid * grid * grid * output_channels
+    let required = 52 + input_channels * in_entries * 2 + clut_count * 2 + output_channels * out_entries * 2
+    if tag.size < required { return .None }
+
+    let matrix: Vec<f64> = Vec.with_capacity(9)
+    let m: u64 = 0
+    while m < 9 {
+        matrix.push(icc_fixed(bytes, tag.off + 12 + m * 4))
+        m += 1
+    }
+
+    let in_off = tag.off + 52
+    let first: Vec<IccTrc> = Vec.with_capacity(3)
+    let ch: u64 = 0
+    while ch < 3 {
+        first.push(icc_sampled_trc_u16(bytes, in_off + ch * in_entries * 2, in_entries))
+        ch += 1
+    }
+
+    let clut_off = in_off + input_channels * in_entries * 2
+    let .Some(clut) = icc_read_clut_data(bytes, clut_off, tag.off + tag.size, grid, grid, grid, 2) else { return .None }
+
+    let out_off = clut_off + clut_count * 2
+    let last: Vec<IccTrc> = Vec.with_capacity(3)
+    ch = 0
+    while ch < 3 {
+        last.push(icc_sampled_trc_u16(bytes, out_off + ch * out_entries * 2, out_entries))
+        ch += 1
+    }
+
+    .Some(IccLut {
+        kind: ICC_LUT_LUT16,
+        has_matrix: true,
+        matrix: matrix,
+        grid_r: grid,
+        grid_g: grid,
+        grid_b: grid,
+        clut: clut,
+        first_curves: first,
+        mid_curves: Vec.with_capacity(0),
+        last_curves: last,
+    })
+}
+
+priv fn icc_read_mab_lut(bytes: [u8], tag: IccTagRef) -> Option<IccLut> {
+    if tag.size < 32 { return .None }
+    let is_atob = icc_sig_is(bytes, tag.off, "mAB ")
+    let is_btoa = icc_sig_is(bytes, tag.off, "mBA ")
+    if !is_atob && !is_btoa { return .None }
+    let input_channels = bytes[tag.off + 8].to_u64()
+    let output_channels = bytes[tag.off + 9].to_u64()
+    if input_channels != 3 || output_channels != 3 { return .None }
+
+    let tag_start = tag.off
+    let tag_end = tag.off + tag.size
+    let off_b = icc_u32_be(bytes, tag.off + 12).to_u64()
+    let off_mat = icc_u32_be(bytes, tag.off + 16).to_u64()
+    let off_m = icc_u32_be(bytes, tag.off + 20).to_u64()
+    let off_clut = icc_u32_be(bytes, tag.off + 24).to_u64()
+    let off_a = icc_u32_be(bytes, tag.off + 28).to_u64()
+
+    let first_rel = if is_atob { off_a } else { off_b }
+    let last_rel = if is_atob { off_b } else { off_a }
+    let .Some(first) = icc_read_curve_set(bytes, tag_start, tag_end, first_rel, 3) else { return .None }
+    let .Some(mid) = icc_read_curve_set(bytes, tag_start, tag_end, off_m, 3) else { return .None }
+    let .Some(last) = icc_read_curve_set(bytes, tag_start, tag_end, last_rel, 3) else { return .None }
+
+    let matrix: Vec<f64> = Vec.with_capacity(12)
+    let has_matrix = off_mat != 0
+    if has_matrix {
+        let mat_at = tag_start + off_mat
+        if mat_at + 48 > tag_end { return .None }
+        let m: u64 = 0
+        while m < 12 {
+            matrix.push(icc_fixed(bytes, mat_at + m * 4))
+            m += 1
+        }
+    }
+
+    let grid_r = 0
+    let grid_g = 0
+    let grid_b = 0
+    let clut: Vec<f64> = Vec.with_capacity(0)
+    if off_clut != 0 {
+        let clut_at = tag_start + off_clut
+        if clut_at + 20 > tag_end { return .None }
+        grid_r = bytes[clut_at].to_u64()
+        grid_g = bytes[clut_at + 1].to_u64()
+        grid_b = bytes[clut_at + 2].to_u64()
+        if grid_r == 0 || grid_g == 0 || grid_b == 0 { return .None }
+        let precision = bytes[clut_at + 16].to_u64()
+        if precision != 1 && precision != 2 { return .None }
+        let .Some(data) = icc_read_clut_data(bytes, clut_at + 20, tag_end, grid_r, grid_g, grid_b, precision) else { return .None }
+        clut = data
+    }
+
+    .Some(IccLut {
+        kind: if is_atob { ICC_LUT_MAB } else { ICC_LUT_MBA },
+        has_matrix: has_matrix,
+        matrix: matrix,
+        grid_r: grid_r,
+        grid_g: grid_g,
+        grid_b: grid_b,
+        clut: clut,
+        first_curves: first,
+        mid_curves: mid,
+        last_curves: last,
+    })
+}
+
+priv fn icc_read_lut_tag(bytes: [u8], count: u64, sig: str) -> Option<IccLut> {
+    let .Some(tag) = icc_find_tag(bytes, count, sig) else { return .None }
+    if tag.size < 12 { return .None }
+    if icc_sig_is(bytes, tag.off, "mft1") { return icc_read_lut8(bytes, tag) }
+    if icc_sig_is(bytes, tag.off, "mft2") { return icc_read_lut16(bytes, tag) }
+    if icc_sig_is(bytes, tag.off, "mAB ") || icc_sig_is(bytes, tag.off, "mBA ") {
+        return icc_read_mab_lut(bytes, tag)
+    }
+    .None
+}
+
+pub fn parse_icc_profile(bytes: [u8]) -> Option<IccProfile> {
+    if bytes.len() < 132 { return .None }
+    if !icc_sig_is(bytes, 36, "acsp") { return .None }
+    let declared = icc_u32_be(bytes, 0).to_u64()
+    if declared < 132 || declared > bytes.len() { return .None }
+    let count = icc_u32_be(bytes, 128).to_u64()
+    if count > 1024 || 132 + count * 12 > declared { return .None }
+
+    let color_space = icc_sig_str(bytes, 16)
+    let pcs = icc_sig_str(bytes, 20)
+    let device_class = icc_sig_str(bytes, 12)
+    let version_major = bytes[8]
+    let version_minor = bytes[9] >> 4
+    let white_point = icc_read_xyz_tag(bytes, count, "wtpt") ?? icc_d50()
+
+    let chad: Vec<f64> = Vec.with_capacity(9)
+    let has_chad = false
+    if icc_find_tag(bytes, count, "chad") is .Some(chad_tag) {
+        if icc_read_chad(bytes, chad_tag) is .Some(vals) {
+            chad = vals
+            has_chad = true
+        }
+    }
+
+    if color_space == "RGB" && pcs == "XYZ" {
+        let has_ms = icc_find_tag(bytes, count, "rXYZ").is_some() &&
+            icc_find_tag(bytes, count, "gXYZ").is_some() &&
+            icc_find_tag(bytes, count, "bXYZ").is_some() &&
+            icc_find_tag(bytes, count, "rTRC").is_some() &&
+            icc_find_tag(bytes, count, "gTRC").is_some() &&
+            icc_find_tag(bytes, count, "bTRC").is_some()
+        if has_ms {
+            let .Some(red_xyz) = icc_read_xyz_tag(bytes, count, "rXYZ") else { return .None }
+            let .Some(green_xyz) = icc_read_xyz_tag(bytes, count, "gXYZ") else { return .None }
+            let .Some(blue_xyz) = icc_read_xyz_tag(bytes, count, "bXYZ") else { return .None }
+            let .Some(red_trc) = icc_read_trc_tag(bytes, count, "rTRC") else { return .None }
+            let .Some(green_trc) = icc_read_trc_tag(bytes, count, "gTRC") else { return .None }
+            let .Some(blue_trc) = icc_read_trc_tag(bytes, count, "bTRC") else { return .None }
+            return .Some(IccProfile {
+                color_space: color_space,
+                pcs: pcs,
+                device_class: device_class,
+                version_major: version_major,
+                version_minor: version_minor,
+                kind: ICC_KIND_RGB,
+                white_point: white_point,
+                red_xyz: red_xyz,
+                green_xyz: green_xyz,
+                blue_xyz: blue_xyz,
+                red_trc: red_trc,
+                green_trc: green_trc,
+                blue_trc: blue_trc,
+                gray_trc: icc_identity_trc(),
+                chad: chad,
+                has_chad: has_chad,
+                has_matrix_shaper: true,
+                has_lut_atob: false,
+                has_lut_btoa: false,
+                lut_atob: icc_empty_lut(),
+                lut_btoa: icc_empty_lut(),
+            })
+        }
+        let atob_opt = icc_read_lut_tag(bytes, count, "A2B0")
+        let btoa_opt = icc_read_lut_tag(bytes, count, "B2A0")
+        if atob_opt.is_none() && btoa_opt.is_none() { return .None }
+        let has_lut_atob = atob_opt.is_some()
+        let has_lut_btoa = btoa_opt.is_some()
+        let lut_atob = if atob_opt is .Some(lut) { lut } else { icc_empty_lut() }
+        let lut_btoa = if btoa_opt is .Some(lut) { lut } else { icc_empty_lut() }
+        return .Some(IccProfile {
+            color_space: color_space,
+            pcs: pcs,
+            device_class: device_class,
+            version_major: version_major,
+            version_minor: version_minor,
+            kind: ICC_KIND_RGB,
+            white_point: white_point,
+            red_xyz: (0.0, 0.0, 0.0),
+            green_xyz: (0.0, 0.0, 0.0),
+            blue_xyz: (0.0, 0.0, 0.0),
+            red_trc: icc_identity_trc(),
+            green_trc: icc_identity_trc(),
+            blue_trc: icc_identity_trc(),
+            gray_trc: icc_identity_trc(),
+            chad: chad,
+            has_chad: has_chad,
+            has_matrix_shaper: false,
+            has_lut_atob: has_lut_atob,
+            has_lut_btoa: has_lut_btoa,
+            lut_atob: lut_atob,
+            lut_btoa: lut_btoa,
+        })
+    }
+
+    if color_space == "GRAY" && pcs == "XYZ" {
+        let .Some(gray_trc) = icc_read_trc_tag(bytes, count, "kTRC") else { return .None }
+        return .Some(IccProfile {
+            color_space: color_space,
+            pcs: pcs,
+            device_class: device_class,
+            version_major: version_major,
+            version_minor: version_minor,
+            kind: ICC_KIND_GRAY,
+            white_point: white_point,
+            red_xyz: (0.0, 0.0, 0.0),
+            green_xyz: (0.0, 0.0, 0.0),
+            blue_xyz: (0.0, 0.0, 0.0),
+            red_trc: icc_identity_trc(),
+            green_trc: icc_identity_trc(),
+            blue_trc: icc_identity_trc(),
+            gray_trc: gray_trc,
+            chad: chad,
+            has_chad: has_chad,
+            has_matrix_shaper: true,
+            has_lut_atob: false,
+            has_lut_btoa: false,
+            lut_atob: icc_empty_lut(),
+            lut_btoa: icc_empty_lut(),
+        })
+    }
+
+    .Some(IccProfile {
+        color_space: color_space,
+        pcs: pcs,
+        device_class: device_class,
+        version_major: version_major,
+        version_minor: version_minor,
+        kind: ICC_KIND_UNSUPPORTED,
+        white_point: white_point,
+        red_xyz: (0.0, 0.0, 0.0),
+        green_xyz: (0.0, 0.0, 0.0),
+        blue_xyz: (0.0, 0.0, 0.0),
+        red_trc: icc_identity_trc(),
+        green_trc: icc_identity_trc(),
+        blue_trc: icc_identity_trc(),
+        gray_trc: icc_identity_trc(),
+        chad: chad,
+        has_chad: has_chad,
+        has_matrix_shaper: false,
+        has_lut_atob: false,
+        has_lut_btoa: false,
+        lut_atob: icc_empty_lut(),
+        lut_btoa: icc_empty_lut(),
+    })
+}
+
+priv fn icc_safe_pow(base: f64, exponent: f64) -> f64 {
+    if base <= 0.0 {
+        if exponent == 0.0 { return 1.0 }
+        return 0.0
+    }
+    std.f64.pow(base, exponent)
+}
+
+priv fn icc_trc_eval(trc: IccTrc, x: f64) -> f64 {
+    let v = std.f64.clamp(x, 0.0, 1.0)
+    if trc.kind == ICC_TRC_IDENTITY { return v }
+    if trc.kind == ICC_TRC_GAMMA { return icc_safe_pow(v, trc.gamma) }
+    if trc.kind == ICC_TRC_TABLE {
+        let n = trc.params.len()
+        if n == 0 { return v }
+        if n == 1 { return trc.params[0] }
+        let pos = v * (n - 1).to_f64()
+        let i0f = std.f64.floor(pos)
+        let i0 = std.num.min(i0f.to_u64(), n - 1)
+        let i1 = std.num.min(i0 + 1, n - 1)
+        let frac = pos - i0f
+        return trc.params[i0] * (1.0 - frac) + trc.params[i1] * frac
+    }
+    if trc.kind == ICC_TRC_PARAMETRIC {
+        if trc.func_type == 0 {
+            if trc.params.len() < 1 { return v }
+            return icc_safe_pow(v, trc.params[0])
+        }
+        if trc.func_type == 1 || trc.func_type == 3 {
+            if trc.params.len() < 5 { return v }
+            if v >= trc.params[4] {
+                return icc_safe_pow(trc.params[1] * v + trc.params[2], trc.params[0])
+            }
+            return trc.params[3] * v
+        }
+        if trc.func_type == 2 || trc.func_type == 4 {
+            if trc.params.len() < 7 { return v }
+            if v >= trc.params[4] {
+                return icc_safe_pow(trc.params[1] * v + trc.params[2], trc.params[0]) + trc.params[5]
+            }
+            return trc.params[3] * v + trc.params[6]
+        }
+        return v
+    }
+    v
+}
+
+priv fn icc_decode_lut(profile: IccProfile, channel: u8) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(256)
+    let i: u64 = 0
+    while i < 256 {
+        let x = i.to_f64() / 255.0
+        let v = if profile.kind == ICC_KIND_GRAY {
+            icc_trc_eval(profile.gray_trc, x)
+        } else if channel == 0 {
+            icc_trc_eval(profile.red_trc, x)
+        } else if channel == 1 {
+            icc_trc_eval(profile.green_trc, x)
+        } else {
+            icc_trc_eval(profile.blue_trc, x)
+        }
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+priv fn icc_encode_thresholds(profile: IccProfile, channel: u8) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(255)
+    let k: u64 = 1
+    while k <= 255 {
+        let x = (k.to_f64() - 0.5) / 255.0
+        let v = if profile.kind == ICC_KIND_GRAY {
+            icc_trc_eval(profile.gray_trc, x)
+        } else if channel == 0 {
+            icc_trc_eval(profile.red_trc, x)
+        } else if channel == 1 {
+            icc_trc_eval(profile.green_trc, x)
+        } else {
+            icc_trc_eval(profile.blue_trc, x)
+        }
+        out.push(v)
+        k += 1
+    }
+    out
+}
+
+priv fn icc_encode_byte(thresholds: [f64], value: f64) -> u8 {
+    if value <= 0.0 { return 0 }
+    if value >= 1.0 { return 255 }
+    let lo: u64 = 0
+    let hi: u64 = thresholds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if thresholds[mid] <= value {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo.to_u8()
+}
+
+priv fn icc_matrix_invert(m: [f64]) -> Option<Vec<f64>> {
+    if m.len() < 9 { return .None }
+    let a = m[0]
+    let b = m[1]
+    let c = m[2]
+    let d = m[3]
+    let e = m[4]
+    let f = m[5]
+    let g = m[6]
+    let h = m[7]
+    let i = m[8]
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if std.f64.abs(det) < 1.0e-12 { return .None }
+    let inv: Vec<f64> = Vec.with_capacity(9)
+    inv.push((e * i - f * h) / det)
+    inv.push((c * h - b * i) / det)
+    inv.push((b * f - c * e) / det)
+    inv.push((f * g - d * i) / det)
+    inv.push((a * i - c * g) / det)
+    inv.push((c * d - a * f) / det)
+    inv.push((d * h - e * g) / det)
+    inv.push((b * g - a * h) / det)
+    inv.push((a * e - b * d) / det)
+    .Some(inv)
+}
+
+priv fn icc_xyz_to_matrix(profile: IccProfile) -> Vec<f64> {
+    let (rx, ry, rz) = profile.red_xyz
+    let (gx, gy, gz) = profile.green_xyz
+    let (bx, by, bz) = profile.blue_xyz
+    let m: Vec<f64> = Vec.with_capacity(9)
+    m.push(rx)
+    m.push(gx)
+    m.push(bx)
+    m.push(ry)
+    m.push(gy)
+    m.push(by)
+    m.push(rz)
+    m.push(gz)
+    m.push(bz)
+    m
+}
+
+priv fn icc_gray_scale(profile: IccProfile) -> (f64, f64) {
+    let (wx, wy, wz) = profile.white_point
+    if wy == 0.0 { return (0.9642, 0.8249) }
+    (wx / wy, wz / wy)
+}
+
+priv fn icc_apply_curve_set(curves: [IccTrc], r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    if curves.len() == 0 { return (r, g, b) }
+    let x = icc_trc_eval(curves[0], r)
+    let y = if curves.len() > 1 { icc_trc_eval(curves[1], g) } else { g }
+    let z = if curves.len() > 2 { icc_trc_eval(curves[2], b) } else { b }
+    (x, y, z)
+}
+
+priv fn icc_apply_matrix3(m: [f64], r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    if m.len() < 9 { return (r, g, b) }
+    let ox = if m.len() >= 12 { m[9] } else { 0.0 }
+    let oy = if m.len() >= 12 { m[10] } else { 0.0 }
+    let oz = if m.len() >= 12 { m[11] } else { 0.0 }
+    (
+        std.f64.clamp(m[0] * r + m[1] * g + m[2] * b + ox, 0.0, 1.0),
+        std.f64.clamp(m[3] * r + m[4] * g + m[5] * b + oy, 0.0, 1.0),
+        std.f64.clamp(m[6] * r + m[7] * g + m[8] * b + oz, 0.0, 1.0),
+    )
+}
+
+priv fn icc_trilinear(lut: IccLut, r0: u64, r1: u64, g0: u64, g1: u64, b0: u64, b1: u64, fr: f64, fg: f64, fb: f64, ch: u64) -> f64 {
+    let g = lut.grid_g
+    let b = lut.grid_b
+    let c000 = lut.clut[((r0 * g + g0) * b + b0) * 3 + ch]
+    let c001 = lut.clut[((r0 * g + g0) * b + b1) * 3 + ch]
+    let c010 = lut.clut[((r0 * g + g1) * b + b0) * 3 + ch]
+    let c011 = lut.clut[((r0 * g + g1) * b + b1) * 3 + ch]
+    let c100 = lut.clut[((r1 * g + g0) * b + b0) * 3 + ch]
+    let c101 = lut.clut[((r1 * g + g0) * b + b1) * 3 + ch]
+    let c110 = lut.clut[((r1 * g + g1) * b + b0) * 3 + ch]
+    let c111 = lut.clut[((r1 * g + g1) * b + b1) * 3 + ch]
+    let c00 = c000 + (c001 - c000) * fb
+    let c01 = c010 + (c011 - c010) * fb
+    let c10 = c100 + (c101 - c100) * fb
+    let c11 = c110 + (c111 - c110) * fb
+    let c0 = c00 + (c01 - c00) * fg
+    let c1 = c10 + (c11 - c10) * fg
+    c0 + (c1 - c0) * fr
+}
+
+priv fn icc_clut_eval(lut: IccLut, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    if lut.grid_r == 0 || lut.grid_g == 0 || lut.grid_b == 0 { return (r, g, b) }
+    if lut.clut.len() < lut.grid_r * lut.grid_g * lut.grid_b * 3 { return (r, g, b) }
+    let cr = std.f64.clamp(r, 0.0, 1.0)
+    let cg = std.f64.clamp(g, 0.0, 1.0)
+    let cb = std.f64.clamp(b, 0.0, 1.0)
+    let rr = cr * (lut.grid_r - 1).to_f64()
+    let rg = cg * (lut.grid_g - 1).to_f64()
+    let rb = cb * (lut.grid_b - 1).to_f64()
+    let r0f = std.f64.floor(rr)
+    let g0f = std.f64.floor(rg)
+    let b0f = std.f64.floor(rb)
+    let r0 = std.num.min(r0f.to_u64(), lut.grid_r - 1)
+    let g0 = std.num.min(g0f.to_u64(), lut.grid_g - 1)
+    let b0 = std.num.min(b0f.to_u64(), lut.grid_b - 1)
+    let r1 = std.num.min(r0 + 1, lut.grid_r - 1)
+    let g1 = std.num.min(g0 + 1, lut.grid_g - 1)
+    let b1 = std.num.min(b0 + 1, lut.grid_b - 1)
+    let fr = rr - r0f
+    let fg = rg - g0f
+    let fb = rb - b0f
+    (
+        icc_trilinear(lut, r0, r1, g0, g1, b0, b1, fr, fg, fb, 0),
+        icc_trilinear(lut, r0, r1, g0, g1, b0, b1, fr, fg, fb, 1),
+        icc_trilinear(lut, r0, r1, g0, g1, b0, b1, fr, fg, fb, 2),
+    )
+}
+
+priv fn icc_lut_apply(lut: IccLut, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    if lut.kind == ICC_LUT_NONE { return (r, g, b) }
+    let cr = std.f64.clamp(r, 0.0, 1.0)
+    let cg = std.f64.clamp(g, 0.0, 1.0)
+    let cb = std.f64.clamp(b, 0.0, 1.0)
+
+    if lut.kind == ICC_LUT_MAB {
+        let (x, y, z) = icc_apply_curve_set(lut.first_curves, cr, cg, cb)
+        let (x2, y2, z2) = icc_clut_eval(lut, x, y, z)
+        let (x3, y3, z3) = icc_apply_curve_set(lut.mid_curves, x2, y2, z2)
+        let (x4, y4, z4) = if lut.has_matrix { icc_apply_matrix3(lut.matrix, x3, y3, z3) } else { (x3, y3, z3) }
+        return icc_apply_curve_set(lut.last_curves, x4, y4, z4)
+    }
+
+    if lut.kind == ICC_LUT_MBA {
+        let (x, y, z) = icc_apply_curve_set(lut.first_curves, cr, cg, cb)
+        let (x2, y2, z2) = if lut.has_matrix { icc_apply_matrix3(lut.matrix, x, y, z) } else { (x, y, z) }
+        let (x3, y3, z3) = icc_apply_curve_set(lut.mid_curves, x2, y2, z2)
+        let (x4, y4, z4) = icc_clut_eval(lut, x3, y3, z3)
+        return icc_apply_curve_set(lut.last_curves, x4, y4, z4)
+    }
+
+    let (x, y, z) = if lut.has_matrix { icc_apply_matrix3(lut.matrix, cr, cg, cb) } else { (cr, cg, cb) }
+    let (x2, y2, z2) = icc_apply_curve_set(lut.first_curves, x, y, z)
+    let (x3, y3, z3) = icc_clut_eval(lut, x2, y2, z2)
+    icc_apply_curve_set(lut.last_curves, x3, y3, z3)
+}
+
+priv fn icc_unit_to_byte(v: f64) -> u8 {
+    (std.f64.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8()
+}
+
+pub fn apply_icc_transform(img: view image.Image, src_profile: [u8], dst_profile: [u8]) -> image.Image fails { Error } {
+    validate_image(img)?
+    let .Some(src) = parse_icc_profile(src_profile) else { fail .Malformed }
+    let .Some(dst) = parse_icc_profile(dst_profile) else { fail .Malformed }
+    if src.pcs != "XYZ" || dst.pcs != "XYZ" { fail .Unsupported }
+    if src.kind == ICC_KIND_UNSUPPORTED || dst.kind == ICC_KIND_UNSUPPORTED { fail .Unsupported }
+
+    let src_is_rgb = src.kind == ICC_KIND_RGB
+    let dst_is_rgb = dst.kind == ICC_KIND_RGB
+    let src_trc_path = src.kind == ICC_KIND_GRAY || src.has_matrix_shaper
+    let dst_trc_path = dst.kind == ICC_KIND_GRAY || dst.has_matrix_shaper
+    let src_lut_path = !src_trc_path && src.has_lut_atob
+    let dst_lut_path = !dst_trc_path && dst.has_lut_btoa
+    if !src_trc_path && !src_lut_path { fail .Unsupported }
+    if !dst_trc_path && !dst_lut_path { fail .Unsupported }
+
+    let src_mat = if src_is_rgb && src_trc_path { icc_xyz_to_matrix(src) } else { Vec.with_capacity(9) }
+    if src_is_rgb && src_trc_path {
+        let .Some(_) = icc_matrix_invert(src_mat) else { fail .Malformed }
+    }
+    let dst_inv: Vec<f64> = if dst_is_rgb && dst_trc_path {
+        let m = icc_xyz_to_matrix(dst)
+        let .Some(inv) = icc_matrix_invert(m) else { fail .Malformed }
+        inv
+    } else {
+        Vec.with_capacity(9)
+    }
+    let src_scale: (f64, f64) = if src_is_rgb { (1.0, 1.0) } else { icc_gray_scale(src) }
+    let (src_wx, src_wz) = src_scale
+
+    let dec_r = if src_trc_path { icc_decode_lut(src, 0) } else { Vec.with_capacity(256) }
+    let dec_g = if src_trc_path { icc_decode_lut(src, 1) } else { Vec.with_capacity(256) }
+    let dec_b = if src_trc_path { icc_decode_lut(src, 2) } else { Vec.with_capacity(256) }
+    let enc_r = if dst_trc_path { icc_encode_thresholds(dst, 0) } else { Vec.with_capacity(255) }
+    let enc_g = if dst_trc_path && dst_is_rgb { icc_encode_thresholds(dst, 1) } else { Vec.with_capacity(255) }
+    let enc_b = if dst_trc_path && dst_is_rgb { icc_encode_thresholds(dst, 2) } else { Vec.with_capacity(255) }
+
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let out = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = if src_trc_path { dec_r[img.pixels[i].to_u64()] } else { img.pixels[i].to_f64() / 255.0 }
+        let g = if src_trc_path { dec_g[img.pixels[i + 1].to_u64()] } else { img.pixels[i + 1].to_f64() / 255.0 }
+        let b = if src_trc_path { dec_b[img.pixels[i + 2].to_u64()] } else { img.pixels[i + 2].to_f64() / 255.0 }
+
+        let pcs: (f64, f64, f64) = if src_lut_path {
+            icc_lut_apply(src.lut_atob, r, g, b)
+        } else if src_is_rgb {
+            (
+                src_mat[0] * r + src_mat[1] * g + src_mat[2] * b,
+                src_mat[3] * r + src_mat[4] * g + src_mat[5] * b,
+                src_mat[6] * r + src_mat[7] * g + src_mat[8] * b,
+            )
+        } else {
+            (r * src_wx, r, r * src_wz)
+        }
+        let (px, py, pz) = pcs
+
+        let out_rgb: (u8, u8, u8) = if dst_lut_path {
+            let (dr, dg, db) = icc_lut_apply(dst.lut_btoa, px, py, pz)
+            (icc_unit_to_byte(dr), icc_unit_to_byte(dg), icc_unit_to_byte(db))
+        } else if dst_is_rgb {
+            (
+                icc_encode_byte(enc_r, std.f64.clamp(dst_inv[0] * px + dst_inv[1] * py + dst_inv[2] * pz, 0.0, 1.0)),
+                icc_encode_byte(enc_g, std.f64.clamp(dst_inv[3] * px + dst_inv[4] * py + dst_inv[5] * pz, 0.0, 1.0)),
+                icc_encode_byte(enc_b, std.f64.clamp(dst_inv[6] * px + dst_inv[7] * py + dst_inv[8] * pz, 0.0, 1.0)),
+            )
+        } else {
+            let v = icc_encode_byte(enc_r, std.f64.clamp(py, 0.0, 1.0))
+            (v, v, v)
+        }
+        let (out_r, out_g, out_b) = out_rgb
+
+        out[i] = out_r
+        out[i + 1] = out_g
+        out[i + 2] = out_b
+        out[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

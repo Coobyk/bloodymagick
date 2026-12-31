@@ -1,0 +1,62 @@
+namespace app
+
+fn dcx_u32_le(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) | (bytes[at + 2].to_u64() << 16) | (bytes[at + 3].to_u64() << 24)
+}
+
+pub fn decode_dcx_pages(bytes: [u8]) -> Vec<image.Image> fails { Error } {
+    if bytes.len() < 8 { fail .Malformed }
+    if bytes[0] != 0xB1 || bytes[1] != 0x68 || bytes[2] != 0xDE || bytes[3] != 0x3A { fail .Malformed }
+    let offsets: Vec<u64> = Vec.with_capacity(16)
+    let k: u64 = 0
+    while k < 1024 {
+        if 4 + (k + 1) * 4 > bytes.len() { break }
+        let off = dcx_u32_le(bytes, 4 + k * 4)
+        if off == 0 { break }
+        offsets.push(off)
+        k += 1
+    }
+    if offsets.len() == 0 { fail .Malformed }
+    let pages: Vec<image.Image> = Vec.with_capacity(offsets.len())
+    let i: u64 = 0
+    while i < offsets.len() {
+        let start = offsets[i]
+        let end = if i + 1 < offsets.len() { offsets[i + 1] } else { bytes.len() }
+        if start >= end || end > bytes.len() { fail .Malformed }
+        pages.push(decode_pcx(bytes[start..end])?)
+        i += 1
+    }
+    pages
+}
+
+pub fn encode_dcx(images: [image.Image]) -> Vec<u8> fails { Error } {
+    if images.len() == 0 { fail .NoInput }
+    if images.len() > 1024 { fail .PixelLimit }
+    let pages: Vec<Vec<u8>> = Vec.with_capacity(images.len())
+    let page: u64 = 0
+    while page < images.len() {
+        pages.push(encode_pcx(images[page])?)
+        page += 1
+    }
+    let base: u64 = 4 + 1024 * 4
+    let out = std.bytes.Bytes.with_capacity(base + pages[0].len())
+    out.push_byte(0xB1)
+    out.push_byte(0x68)
+    out.push_byte(0xDE)
+    out.push_byte(0x3A)
+    let cursor = base
+    let k: u64 = 0
+    while k < 1024 {
+        if k < pages.len() {
+            out.push_u32_le(cursor.to_u32())
+            cursor += pages[k].len()
+        } else {
+            out.push_u32_le(0)
+        }
+        k += 1
+    }
+    for page_data in pages {
+        out.push_bytes(page_data)
+    }
+    out.into_vec()
+}

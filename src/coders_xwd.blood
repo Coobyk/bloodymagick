@@ -1,0 +1,172 @@
+namespace app
+
+const XWD_HEADER_SIZE: u64 = 100
+const XWD_FILE_VERSION: u32 = 7
+const XWD_ZPIXMAP: u32 = 2
+const XWD_MSB_FIRST: u32 = 1
+
+fn xwd_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn xwd_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn xwd_read_pixel(bytes: [u8], at: u64, bpp: u32, byte_order: u32) -> u32 {
+    if bpp == 8 { return bytes[at].to_u32() }
+    if bpp == 16 {
+        if byte_order == 0 {
+            return bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+        }
+        return (bytes[at].to_u32() << 8) | bytes[at + 1].to_u32()
+    }
+    if bpp == 24 {
+        if byte_order == 0 {
+            return bytes[at].to_u32()
+                | (bytes[at + 1].to_u32() << 8)
+                | (bytes[at + 2].to_u32() << 16)
+        }
+        return (bytes[at].to_u32() << 16)
+            | (bytes[at + 1].to_u32() << 8)
+            | bytes[at + 2].to_u32()
+    }
+    if byte_order == 0 {
+        return bytes[at].to_u32()
+            | (bytes[at + 1].to_u32() << 8)
+            | (bytes[at + 2].to_u32() << 16)
+            | (bytes[at + 3].to_u32() << 24)
+    }
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+fn xwd_scale(value: u32, mask: u32) -> u8 {
+    if mask == 0 { return 0 }
+    let m = mask
+    let shift: u32 = 0
+    while (m & 1) == 0 {
+        m = m >> 1
+        shift += 1
+    }
+    let v = (value >> shift) & m
+    let max = m.to_u64()
+    ((v.to_u64() * 255 + max / 2) / max).to_u8()
+}
+
+fn xwd_scale_u16(value: u16) -> u8 {
+    ((value.to_u64() * 255 + 32767) / 65535).to_u8()
+}
+
+pub fn encode_xwd(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    if img.w > 65535 || img.h > 65535 { fail .Unsupported }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let bytes_per_line = w * 4
+    let out = std.bytes.Bytes.with_capacity(XWD_HEADER_SIZE + bytes_per_line * h)
+    out.push_u32_be(XWD_HEADER_SIZE.to_u32())
+    out.push_u32_be(XWD_FILE_VERSION)
+    out.push_u32_be(XWD_ZPIXMAP)
+    out.push_u32_be(24)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_u32_be(0)
+    out.push_u32_be(XWD_MSB_FIRST)
+    out.push_u32_be(32)
+    out.push_u32_be(XWD_MSB_FIRST)
+    out.push_u32_be(32)
+    out.push_u32_be(32)
+    out.push_u32_be(bytes_per_line.to_u32())
+    out.push_u32_be(4)
+    out.push_u32_be(0x00ff_0000)
+    out.push_u32_be(0x0000_ff00)
+    out.push_u32_be(0x0000_00ff)
+    out.push_u32_be(24)
+    out.push_u32_be(256)
+    out.push_u32_be(0)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let base = (y * w + x) * 4
+            out.push_byte(0)
+            out.push_byte(img.pixels[base])
+            out.push_byte(img.pixels[base + 1])
+            out.push_byte(img.pixels[base + 2])
+            x += 1
+        }
+        y += 1
+    }
+    out.into_vec()
+}
+
+pub fn decode_xwd(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < XWD_HEADER_SIZE { fail .Malformed }
+    let header_size = xwd_u32_be(bytes, 0).to_u64()
+    let file_version = xwd_u32_be(bytes, 4)
+    let pixmap_format = xwd_u32_be(bytes, 8)
+    let w = xwd_u32_be(bytes, 16).to_u64()
+    let h = xwd_u32_be(bytes, 20).to_u64()
+    let byte_order = xwd_u32_be(bytes, 28)
+    let bpp = xwd_u32_be(bytes, 44)
+    let bytes_per_line = xwd_u32_be(bytes, 48).to_u64()
+    let red_mask = xwd_u32_be(bytes, 56)
+    let green_mask = xwd_u32_be(bytes, 60)
+    let blue_mask = xwd_u32_be(bytes, 64)
+    let ncolors = xwd_u32_be(bytes, 76).to_u64()
+    if file_version != XWD_FILE_VERSION { fail .UnsupportedFormat }
+    if pixmap_format != XWD_ZPIXMAP { fail .UnsupportedFormat }
+    if header_size < XWD_HEADER_SIZE || header_size > bytes.len() { fail .Malformed }
+    if w == 0 || h == 0 { fail .Malformed }
+    if byte_order != 0 && byte_order != 1 { fail .Malformed }
+    if bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32 { fail .UnsupportedFormat }
+    let pixel_bytes = (bpp / 8).to_u64()
+    let min_bpl = w * pixel_bytes
+    let bpl = if bytes_per_line == 0 { min_bpl } else { bytes_per_line }
+    if bpl < min_bpl { fail .Malformed }
+    let pixel_at = header_size + ncolors * 12
+    if pixel_at + bpl * h > bytes.len() { fail .Malformed }
+    let truecolor = red_mask != 0 || green_mask != 0 || blue_mask != 0
+    if !truecolor && ncolors == 0 { fail .UnsupportedFormat }
+    if !truecolor && bpp != 8 { fail .UnsupportedFormat }
+    let total = w * h
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let y: u64 = 0
+    while y < h {
+        let row_base = pixel_at + y * bpl
+        let x: u64 = 0
+        while x < w {
+            let value = xwd_read_pixel(bytes, row_base + x * pixel_bytes, bpp, byte_order)
+            let base = (y * w + x) * 4
+            if truecolor {
+                dst[base] = xwd_scale(value, red_mask)
+                dst[base + 1] = xwd_scale(value, green_mask)
+                dst[base + 2] = xwd_scale(value, blue_mask)
+                dst[base + 3] = 255
+            } else {
+                let idx = value.to_u64()
+                if idx >= ncolors { fail .Malformed }
+                let cbase = header_size + idx * 12
+                dst[base] = xwd_scale_u16(xwd_u16_be(bytes, cbase + 4))
+                dst[base + 1] = xwd_scale_u16(xwd_u16_be(bytes, cbase + 6))
+                dst[base + 2] = xwd_scale_u16(xwd_u16_be(bytes, cbase + 8))
+                dst[base + 3] = 255
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}

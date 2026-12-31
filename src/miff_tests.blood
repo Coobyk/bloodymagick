@@ -1,0 +1,152 @@
+namespace app
+
+fn miff_test_bytes(header: str, tail: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(header.len() + 5 + tail.len())
+    out.push_str(header)
+    out.push_byte(12)
+    out.push_byte(10)
+    out.push_byte(':')
+    out.push_byte(26)
+    out.push_bytes(tail)
+    out.into_vec()
+}
+
+test "miff header field parsing" {
+    let header = "id=ImageMagick version=1.0\nclass=DirectClass colors=0 alpha-trait=Blend\nnumber-channels=4 number-meta-channels=0 channel-mask=0x0000000007ffffff\nmatte=True\ncolumns=2 rows=1 depth=8\ncolorspace=sRGB\ncompression=None quality=0\ncomment={hello world}\n"
+    let tail: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80]
+    let bytes = miff_test_bytes(header, tail)
+    let parsed = parse_miff_header(bytes, 0)?
+    assert parsed.id == "ImageMagick"
+    assert parsed.storage_class == "DirectClass"
+    assert parsed.columns == 2
+    assert parsed.rows == 1
+    assert parsed.depth == 8
+    assert parsed.colorspace == "sRGB"
+    assert parsed.has_alpha
+    assert parsed.compression == "none"
+    assert parsed.colors == 0
+    assert parsed.data_offset == bytes.len() - 8
+    let decoded = decode_miff(bytes)?
+    assert decoded.w == 2 && decoded.h == 1
+    let c0 = px(decoded, 0, 0)
+    assert c0.r == 10 && c0.g == 20 && c0.b == 30 && c0.a == 40
+    let c1 = px(decoded, 1, 0)
+    assert c1.r == 50 && c1.g == 60 && c1.b == 70 && c1.a == 80
+}
+
+test "miff rgb round trip" {
+    let img = blank_image(3, 2, Rgba { r: 12, g: 34, b: 56, a: 255 })
+    let bytes = encode_miff(img)?
+    let header = parse_miff_header(bytes, 0)?
+    assert header.columns == 3 && header.rows == 2
+    assert header.colorspace == "sRGB"
+    assert !header.has_alpha
+    assert header.number_channels == 3
+    let decoded = decode_miff(bytes)?
+    assert decoded.w == 3 && decoded.h == 2
+    let c = px(decoded, 2, 1)
+    assert c.r == 12 && c.g == 34 && c.b == 56 && c.a == 255
+}
+
+test "miff rgba round trip" {
+    let img = blank_image(2, 2, Rgba { r: 200, g: 100, b: 50, a: 128 })
+    let bytes = encode_miff(img)?
+    let header = parse_miff_header(bytes, 0)?
+    assert header.has_alpha
+    let decoded = decode_miff(bytes)?
+    let c = px(decoded, 1, 1)
+    assert c.r == 200 && c.g == 100 && c.b == 50 && c.a == 128
+}
+
+test "miff gray and gray alpha round trip" {
+    let gray = blank_image(2, 2, Rgba { r: 77, g: 77, b: 77, a: 255 })
+    let bytes = encode_miff(gray)?
+    let header = parse_miff_header(bytes, 0)?
+    assert header.colorspace == "Gray"
+    assert !header.has_alpha
+    let decoded = decode_miff(bytes)?
+    let c = px(decoded, 1, 0)
+    assert c.r == 77 && c.g == 77 && c.b == 77 && c.a == 255
+    let graya = blank_image(2, 1, Rgba { r: 44, g: 44, b: 44, a: 99 })
+    let bytes_a = encode_miff(graya)?
+    let header_a = parse_miff_header(bytes_a, 0)?
+    assert header_a.colorspace == "Gray"
+    assert header_a.has_alpha
+    let decoded_a = decode_miff(bytes_a)?
+    let ca = px(decoded_a, 0, 0)
+    assert ca.r == 44 && ca.a == 99
+}
+
+test "miff depth 16 round trip" {
+    let img = blank_image(2, 1, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let bytes = encode_miff_depth(img, 16)?
+    let header = parse_miff_header(bytes, 0)?
+    assert header.depth == 16
+    let decoded = decode_miff(bytes)?
+    let c = px(decoded, 1, 0)
+    assert c.r == 10 && c.g == 20 && c.b == 30 && c.a == 255
+}
+
+test "miff multi frame round trip" {
+    let first = blank_image(2, 2, Rgba { r: 250, g: 10, b: 20, a: 255 })
+    let second = blank_image(1, 3, Rgba { r: 5, g: 6, b: 7, a: 200 })
+    let frames: Vec<image.Image> = Vec.new<image.Image>()
+    frames.push(first)
+    frames.push(second)
+    let bytes = encode_miff_frames(frames.view_of())?
+    let decoded = decode_miff_frames(bytes)?
+    assert decoded.len() == 2
+    let d0 = decoded.get(0)?
+    assert d0.w == 2 && d0.h == 2
+    let c0 = px(d0, 1, 1)
+    assert c0.r == 250 && c0.g == 10 && c0.b == 20 && c0.a == 255
+    let d1 = decoded.get(1)?
+    assert d1.w == 1 && d1.h == 3
+    let c1 = px(d1, 0, 2)
+    assert c1.r == 5 && c1.g == 6 && c1.b == 7 && c1.a == 200
+    let single = decode_miff(bytes)?
+    assert single.w == 2 && single.h == 2
+}
+
+test "miff rle decode" {
+    let header = "id=ImageMagick version=1.0\nclass=DirectClass colors=0 alpha-trait=Undefined\ncolumns=4 rows=1 depth=8\ncolorspace=sRGB\ncompression=RLE quality=0\n"
+    let tail: [u8; 4] = [255, 0, 0, 3]
+    let bytes = miff_test_bytes(header, tail)
+    let parsed = parse_miff_header(bytes, 0)?
+    assert parsed.compression == "rle"
+    let decoded = decode_miff(bytes)?
+    assert decoded.w == 4 && decoded.h == 1
+    let c = px(decoded, 3, 0)
+    assert c.r == 255 && c.g == 0 && c.b == 0 && c.a == 255
+}
+
+test "miff pseudoclass decode" {
+    let header = "id=ImageMagick version=1.0\nclass=PseudoClass colors=2 alpha-trait=Undefined\ncolumns=2 rows=1 depth=8\ncolorspace=sRGB\ncompression=None\n"
+    let tail: [u8; 8] = [255, 0, 0, 0, 0, 255, 0, 1]
+    let bytes = miff_test_bytes(header, tail)
+    let parsed = parse_miff_header(bytes, 0)?
+    assert parsed.storage_class == "PseudoClass"
+    assert parsed.colors == 2
+    let decoded = decode_miff(bytes)?
+    let left = px(decoded, 0, 0)
+    assert left.r == 255 && left.g == 0 && left.b == 0
+    let right = px(decoded, 1, 0)
+    assert right.r == 0 && right.g == 0 && right.b == 255
+}
+
+test "miff header without sub terminator" {
+    let header = "id=ImageMagick version=1.0\nclass=DirectClass colors=0\ncolumns=1 rows=1 depth=8\ncolorspace=Gray\n"
+    let out = std.bytes.Bytes.with_capacity(header.len() + 4)
+    out.push_str(header)
+    out.push_byte(12)
+    out.push_byte(10)
+    out.push_byte(':')
+    out.push_byte(99)
+    let bytes = out.into_vec()
+    let parsed = parse_miff_header(bytes, 0)?
+    assert parsed.colorspace == "Gray"
+    assert parsed.data_offset == bytes.len() - 1
+    let decoded = decode_miff(bytes)?
+    let c = px(decoded, 0, 0)
+    assert c.r == 99 && c.g == 99 && c.b == 99 && c.a == 255
+}

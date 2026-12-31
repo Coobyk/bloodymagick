@@ -1,0 +1,275 @@
+namespace app
+
+/// Channel selection mask used for future `-channel` scoping.
+@derive(Eq, Show, Copy)
+pub enum ChannelMask {
+    R
+    G
+    B
+    A
+    RGB
+    RGBA
+    Gray
+    All
+}
+
+priv fn parse_channel_mask(text: str) -> Option<ChannelMask> {
+    let lower = std.text.ascii_lower_str(text.trim())
+    if lower == "r" || lower == "red" { return .Some(.R) }
+    if lower == "g" || lower == "green" { return .Some(.G) }
+    if lower == "b" || lower == "blue" { return .Some(.B) }
+    if lower == "a" || lower == "alpha" { return .Some(.A) }
+    if lower == "rgb" { return .Some(.RGB) }
+    if lower == "rgba" || lower == "default" { return .Some(.RGBA) }
+    if lower == "gray" || lower == "grey" { return .Some(.Gray) }
+    if lower == "all" || lower == "*" { return .Some(.All) }
+    .None
+}
+
+/// Which of (R, G, B, A) a channel mask selects.
+fn channel_keep(mask: ChannelMask) -> (bool, bool, bool, bool) {
+    match mask {
+        .R => (true, false, false, false),
+        .G => (false, true, false, false),
+        .B => (false, false, true, false),
+        .A => (false, false, false, true),
+        .RGB | .Gray => (true, true, true, false),
+        .RGBA => (true, true, true, true),
+        .All => (true, true, true, true),
+    }
+}
+
+/// Restore the channels not selected by `mask` from `original`, keeping the
+/// transformed values only for selected channels.
+pub fn apply_channel_mask(original: view image.Image, result: view image.Image, mask: ChannelMask) -> image.Image {
+    let (keep_r, keep_g, keep_b, keep_a) = channel_keep(mask)
+    let count = result.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = if keep_r { result.pixels[i] } else { original.pixels[i] }
+        dst[i + 1] = if keep_g { result.pixels[i + 1] } else { original.pixels[i + 1] }
+        dst[i + 2] = if keep_b { result.pixels[i + 2] } else { original.pixels[i + 2] }
+        dst[i + 3] = if keep_a { result.pixels[i + 3] } else { original.pixels[i + 3] }
+        i += 4
+    }
+    image.Image { w: result.w, h: result.h, pixels: move pixels }
+}
+
+/// Keep only the selected channels; every other channel is zeroed.
+priv fn mask_channels(img: view image.Image, mask: ChannelMask) -> image.Image {
+    let (keep_r, keep_g, keep_b, keep_a) = channel_keep(mask)
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        if keep_r { dst[i] = img.pixels[i] }
+        if keep_g { dst[i + 1] = img.pixels[i + 1] }
+        if keep_b { dst[i + 2] = img.pixels[i + 2] }
+        if keep_a { dst[i + 3] = img.pixels[i + 3] }
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// ImageMagick `-color-matrix`: apply a 3x3 (RGB), 4x4 (RGBA), or 5x5
+/// (RGBA with normalized offset column) matrix to each pixel.
+///
+/// Rows are laid out in channel order (R, G, B, A). For the 5x5 form the
+/// fifth column holds additive offsets in normalized 0.0..1.0 units, which
+/// are scaled by the quantum range (255) like MagickCore's ColorMatrixImage;
+/// the fifth row is the homogeneous row and is ignored.
+pub fn apply_color_matrix(img: view image.Image, matrix: [f64]) -> image.Image fails { Error } {
+    validate_image(img)?
+    let len = matrix.len()
+    let n: u32 = if len == 9 { 3 } else if len == 16 { 4 } else if len == 25 { 5 } else { fail .BadGeometry }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i].to_f64()
+        let g = img.pixels[i + 1].to_f64()
+        let b = img.pixels[i + 2].to_f64()
+        let a = img.pixels[i + 3].to_f64()
+        let (rr, gg, bb, aa): (f64, f64, f64, f64) = if n == 3 {
+            (
+                matrix[0] * r + matrix[1] * g + matrix[2] * b,
+                matrix[3] * r + matrix[4] * g + matrix[5] * b,
+                matrix[6] * r + matrix[7] * g + matrix[8] * b,
+                a,
+            )
+        } else if n == 4 {
+            (
+                matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a,
+                matrix[4] * r + matrix[5] * g + matrix[6] * b + matrix[7] * a,
+                matrix[8] * r + matrix[9] * g + matrix[10] * b + matrix[11] * a,
+                matrix[12] * r + matrix[13] * g + matrix[14] * b + matrix[15] * a,
+            )
+        } else {
+            (
+                matrix[0] * r + matrix[1] * g + matrix[2] * b + matrix[3] * a + matrix[4] * 255.0,
+                matrix[5] * r + matrix[6] * g + matrix[7] * b + matrix[8] * a + matrix[9] * 255.0,
+                matrix[10] * r + matrix[11] * g + matrix[12] * b + matrix[13] * a + matrix[14] * 255.0,
+                matrix[15] * r + matrix[16] * g + matrix[17] * b + matrix[18] * a + matrix[19] * 255.0,
+            )
+        }
+        dst[i] = clamp_channel(rr)
+        dst[i + 1] = clamp_channel(gg)
+        dst[i + 2] = clamp_channel(bb)
+        dst[i + 3] = clamp_channel(aa)
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn clut_diagonal_pixel(clut: view image.Image, t: f64) -> Rgba {
+    let last_x = clut.w.to_f64() - 1.0
+    let last_y = clut.h.to_f64() - 1.0
+    let cx = (t * last_x + 0.5).to_u32()
+    let cy = (t * last_y + 0.5).to_u32()
+    px(clut, cx, cy)
+}
+
+/// ImageMagick `-clut`: index each channel through the diagonal gradient of
+/// the lookup image, so horizontal or vertical gradient images both work.
+pub fn apply_clut(img: view image.Image, clut: view image.Image) -> image.Image fails { Error } {
+    validate_image(img)?
+    validate_image(clut)?
+    let map_size: u64 = 256 * 4
+    let map: Vec<u8> = Vec.filled(map_size, 0)
+    let table = map.slice_mut(0, map_size)
+    let v: u32 = 0
+    while v < 256 {
+        let c = clut_diagonal_pixel(clut, v.to_f64() / 255.0)
+        let base = v.to_u64() * 4
+        table[base] = c.r
+        table[base + 1] = c.g
+        table[base + 2] = c.b
+        table[base + 3] = c.a
+        v += 1
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i].to_u64() * 4
+        let g = img.pixels[i + 1].to_u64() * 4
+        let b = img.pixels[i + 2].to_u64() * 4
+        let a = img.pixels[i + 3].to_u64() * 4
+        dst[i] = table[r]
+        dst[i + 1] = table[g + 1]
+        dst[i + 2] = table[b + 2]
+        dst[i + 3] = table[a + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn histogram_bar_start(rows: u32, scale: f64, count: u32) -> u32 {
+    let raw = std.f64.ceil(rows.to_f64() - scale * count.to_f64() - 0.5)
+    if raw < 0.0 { return 0 }
+    if raw >= rows.to_f64() { return rows }
+    raw.to_u32()
+}
+
+/// ImageMagick `-histogram` coder: a 256x200 image with the red, green, and
+/// blue channel histograms overlaid on a black background.
+pub fn histogram_image(img: view image.Image) -> image.Image {
+    let width: u32 = 256
+    let height: u32 = 200
+    let red: [u32; 256] = [0u32; 256]
+    let green: [u32; 256] = [0u32; 256]
+    let blue: [u32; 256] = [0u32; 256]
+    let total = img.w.to_u64() * img.h.to_u64()
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let ri = img.pixels[base].to_u64()
+        let gi = img.pixels[base + 1].to_u64()
+        let bi = img.pixels[base + 2].to_u64()
+        red[ri] += 1
+        green[gi] += 1
+        blue[bi] += 1
+        p += 1
+    }
+    let maximum: u32 = 0
+    let x: u32 = 0
+    while x < width {
+        let x_u = x.to_u64()
+        if red[x_u] > maximum { maximum = red[x_u] }
+        if green[x_u] > maximum { maximum = green[x_u] }
+        if blue[x_u] > maximum { maximum = blue[x_u] }
+        x += 1
+    }
+    let scale: f64 = if maximum > 0 { height.to_f64() / maximum.to_f64() } else { 0.0 }
+    let count = width.to_u64() * height.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let cx: u32 = 0
+    while cx < width {
+        let cx_u = cx.to_u64()
+        let start_r = histogram_bar_start(height, scale, red[cx_u])
+        let start_g = histogram_bar_start(height, scale, green[cx_u])
+        let start_b = histogram_bar_start(height, scale, blue[cx_u])
+        let y: u32 = 0
+        while y < height {
+            let at = (y.to_u64() * width.to_u64() + cx_u) * 4
+            if y >= start_r && red[cx_u] > 0 { dst[at] = 255 }
+            if y >= start_g && green[cx_u] > 0 { dst[at + 1] = 255 }
+            if y >= start_b && blue[cx_u] > 0 { dst[at + 2] = 255 }
+            dst[at + 3] = 255
+            y += 1
+        }
+        cx += 1
+    }
+    image.Image { w: width, h: height, pixels: move pixels }
+}
+
+/// ImageMagick `-unique-colors`: a 1-row image containing every distinct
+/// RGBA pixel value, ordered by channel value.
+pub fn unique_colors(img: view image.Image) -> image.Image {
+    let total = img.w.to_u64() * img.h.to_u64()
+    let seen: Map<u32, u64> = Map.new<u32, u64>()
+    let colors: Vec<Rgba> = Vec.with_capacity(16)
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        let key = (c.rgb_u32() << 8) | c.a.to_u32()
+        if seen.lookup(key) is .None {
+            seen.insert(key, colors.len())
+            colors.push(c)
+        }
+        p += 1
+    }
+    colors.sort_by(|a: Rgba, b: Rgba| -> std.Ordering {
+        if a.r < b.r { return std.Ordering.Less }
+        if a.r > b.r { return std.Ordering.Greater }
+        if a.g < b.g { return std.Ordering.Less }
+        if a.g > b.g { return std.Ordering.Greater }
+        if a.b < b.b { return std.Ordering.Less }
+        if a.b > b.b { return std.Ordering.Greater }
+        if a.a < b.a { return std.Ordering.Less }
+        if a.a > b.a { return std.Ordering.Greater }
+        std.Ordering.Equal
+    })
+    let width = colors.len()
+    let count = width * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < width {
+        let c = colors[i]
+        let at = i * 4
+        dst[at] = c.r
+        dst[at + 1] = c.g
+        dst[at + 2] = c.b
+        dst[at + 3] = c.a
+        i += 1
+    }
+    image.Image { w: width.to_u32(), h: 1, pixels: move pixels }
+}

@@ -1,0 +1,162 @@
+namespace app
+
+const CIN_MAGIC: u32 = 0x802A_5FD7
+const CIN_HEADER_SIZE: u64 = 1024
+const CIN_REF_BLACK: f64 = 95.0
+const CIN_REF_WHITE: f64 = 685.0
+const CIN_LOG_K: f64 = 0.0033333333333333335
+const CIN_BLACK_LEVEL: f64 = 0.010797751623277094
+
+fn cin_read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+fn cin_srgb_encode(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055
+    }
+}
+
+fn cin_srgb_decode(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        std.f64.pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Build the standard Cineon code-value -> 8-bit display lookup table.
+fn cin_build_lut() -> Vec<u8> {
+    let lut: Vec<u8> = Vec.filled(1024, 0)
+    let dst = lut.slice_mut(0, 1024)
+    let i: u64 = 0
+    while i < 1024 {
+        let code = i.to_f64()
+        let linear: f64 = if code <= CIN_REF_BLACK {
+            0.0
+        } else if code >= CIN_REF_WHITE {
+            1.0
+        } else {
+            let raw = (std.f64.pow(10.0, (code - CIN_REF_WHITE) * CIN_LOG_K) - CIN_BLACK_LEVEL) / (1.0 - CIN_BLACK_LEVEL)
+            if raw < 0.0 { 0.0 } else { raw }
+        }
+        let display = cin_srgb_encode(linear)
+        dst[i] = std.f64.clamp(display * 255.0, 0.0, 255.0).round().to_u8()
+        i += 1
+    }
+    lut
+}
+
+fn cin_byte_to_code(value: u8) -> u32 {
+    let display = value.to_f64() / 255.0
+    let linear = cin_srgb_decode(display)
+    let scaled = linear * (1.0 - CIN_BLACK_LEVEL) + CIN_BLACK_LEVEL
+    if scaled <= CIN_BLACK_LEVEL { return 0 }
+    let code = CIN_REF_WHITE + std.f64.ln(scaled) / std.f64.ln(10.0) / CIN_LOG_K
+    std.f64.clamp(code, 0.0, 1023.0).round().to_u32()
+}
+
+pub fn encode_cin(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let row_bytes = w * 4
+    let out = std.bytes.Bytes.with_capacity(CIN_HEADER_SIZE + row_bytes * h)
+    out.push_byte(0x80)
+    out.push_byte(0x2a)
+    out.push_byte(0x5f)
+    out.push_byte(0xd7)
+    out.push_u32_be(CIN_HEADER_SIZE.to_u32())
+    out.push_byte(0) // orientation: top-left
+    out.push_byte(3) // number of channels
+    out.push_u16_be(0)
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    out.push_byte(10) // pixel depth
+    out.push_byte(5) // packing: 3 x 10-bit in 32-bit word
+    out.push_u16_be(0)
+    let pad: u64 = CIN_HEADER_SIZE - 24
+    let z: u64 = 0
+    while z < pad {
+        out.push_byte(0)
+        z += 1
+    }
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let base = (y * w + x) * 4
+            let r = cin_byte_to_code(img.pixels[base])
+            let g = cin_byte_to_code(img.pixels[base + 1])
+            let b = cin_byte_to_code(img.pixels[base + 2])
+            let word = (r << 22) | (g << 12) | (b << 2)
+            out.push_u32_be(word)
+            x += 1
+        }
+        y += 1
+    }
+    out.into_vec()
+}
+
+pub fn decode_cin(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < CIN_HEADER_SIZE { fail .Malformed }
+    if cin_read_u32_be(bytes, 0) != CIN_MAGIC { fail .UnsupportedFormat }
+    let image_offset = cin_read_u32_be(bytes, 4).to_u64()
+    let channels = bytes[9].to_u32()
+    let w = cin_read_u32_be(bytes, 12)
+    let h = cin_read_u32_be(bytes, 16)
+    let depth = bytes[20]
+    if image_offset < CIN_HEADER_SIZE || image_offset > bytes.len() { fail .Malformed }
+    if depth != 10 { fail .UnsupportedFormat }
+    if channels != 1 && channels != 3 { fail .UnsupportedFormat }
+    if w == 0 || h == 0 { fail .Malformed }
+    if w > 100_000 || h > 100_000 { fail .PixelLimit }
+    let ch = channels.to_u64()
+    let samples = w.to_u64() * ch
+    let words_per_row = (samples + 2) / 3
+    let row_bytes = words_per_row * 4
+    let total = w.to_u64() * h.to_u64()
+    if image_offset + row_bytes * h.to_u64() > bytes.len() { fail .Malformed }
+    let lut = cin_build_lut()
+    let luts = lut.view_of()
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let y: u64 = 0
+    while y < h.to_u64() {
+        let row_at = image_offset + y * row_bytes
+        let x: u64 = 0
+        while x < w.to_u64() {
+            if ch == 1 {
+                let sample = x
+                let word_at = row_at + (sample / 3) * 4
+                let word = cin_read_u32_be(bytes, word_at)
+                let shift = 22 - (sample % 3).to_u32() * 10
+                let code = (word >> shift) & 0x3ff
+                let v = luts[code.to_u64()]
+                let base = (y * w.to_u64() + x) * 4
+                dst[base] = v
+                dst[base + 1] = v
+                dst[base + 2] = v
+                dst[base + 3] = 255
+            } else {
+                let base = (y * w.to_u64() + x) * 4
+                let c: u64 = 0
+                while c < 3 {
+                    let sample = x * 3 + c
+                    let word_at = row_at + (sample / 3) * 4
+                    let word = cin_read_u32_be(bytes, word_at)
+                    let shift = 22 - (sample % 3).to_u32() * 10
+                    let code = (word >> shift) & 0x3ff
+                    dst[base + c] = luts[code.to_u64()]
+                    c += 1
+                }
+                dst[base + 3] = 255
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

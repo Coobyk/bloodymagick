@@ -1,0 +1,803 @@
+/// Reads frames: their headers, their groups, and those that hold parts to repeat. After libjxl's
+/// frame_header.cc, dec_frame.cc, and dec_modular.cc.
+namespace jxl
+
+/// What a frame is for.
+@derive(Copy, Eq)
+priv enum Role {
+    Picture,
+    /// The means of the blocks of a later frame. 1 is for pictures, 2 for the means of means, and so on.
+    Means(u64),
+    /// Parts for later frames to repeat, kept in one of four places.
+    Parts(u64),
+}
+
+priv struct Frame {
+    priv role: Role,
+    /// Whether the pixels are whole numbers, coded like those of a lossless file. Else there are blocks.
+    priv whole: bool,
+    priv width: u64,
+    priv height: u64,
+    /// How much wider and higher to make it, and its size then.
+    priv larger: u64,
+    priv shown: (u64, u64),
+    /// The same for each channel besides color.
+    priv extras_larger: Vec<u64>,
+    /// Where in the picture it goes, and how. Without layers, it is the whole picture.
+    priv layered: bool,
+    priv x: i64,
+    priv y: i64,
+    /// For the colors, then for each other channel.
+    priv blendings: Vec<Blending>,
+    priv last: bool,
+    /// Whether to keep the picture so far for later frames, and where.
+    priv kept: bool,
+    priv place: u64,
+    /// Whether it is kept with the colors of the file, for its parts, instead of as it is shown.
+    priv early: bool,
+    /// How long to show the picture so far. The next frame goes on top at once if this is 0.
+    priv ticks: u64,
+    /// Whether parts of stored frames get added, and lines, and grain.
+    priv patches: bool,
+    priv splines: bool,
+    priv grain: bool,
+    /// Whether a frame before has the means of the blocks, and else whether to even them out.
+    priv means_apart: bool,
+    priv even_out: bool,
+    /// The side of a group.
+    priv side: u64,
+    priv x_scale: u64,
+    priv b_scale: u64,
+    /// Colors are Cb, Y and Cr, of which some can have half the width or height: 1 where they do.
+    priv ycc: bool,
+    priv thin: bool,
+    priv thinned: [(u64, u64); 3],
+    /// The sides of what the blocks of all three cover at least.
+    priv unit: (u64, u64),
+    priv passes: Vec<Pass>,
+    priv filters: Filters,
+}
+
+/// Passes add detail to the whole picture in turn.
+@derive(Copy)
+priv struct Pass {
+    /// How many times at most the channels it adds were halved both ways, and the least.
+    priv most: i32,
+    priv least: i32,
+    /// Low bits of coefficients that it leaves to later ones.
+    priv late_bits: u32,
+}
+
+/// What to do to pixels once they are decoded.
+@derive(Copy)
+priv struct Filters {
+    /// Whether to blur a little, and how much a neighbor at the side and one at the corner count, for X, Y
+    /// and B.
+    priv soften: bool,
+    priv kernel: [f32; 6],
+    /// How many times to filter edges, and how strongly if there are no blocks to tell.
+    priv smooth: u32,
+    priv sigma: f32,
+    /// What the softness of a block means, how much differences in X, Y and B count, how strong the filter
+    /// is, also the first and the last time, and at the edges of blocks.
+    priv softness: [f32; 8],
+    priv scales: [f32; 3],
+    priv reach: f32,
+    priv first: f32,
+    priv last: f32,
+    priv border: f32,
+}
+
+priv fn read_frame_header(header: Header, max_pixels: u64, mut r: BitReader) -> Frame fails { DecodeError } {
+    // Nothing more to say, and blocks with the usual scales and filters.
+    let usual = r.read(1) == 1
+    let kind = if usual { 0 } else { r.read(2) }
+    if kind == 3 { kind = 0 } // like others, but not to be shown before it is whole
+    let whole = !usual && r.read(1) == 1
+    let flags = if usual { 0 } else { r.read_long() }
+    r.need(flags & ~179u64 == 0)?
+    let out = Frame {
+        role: .Picture, whole, width: header.width, height: header.height, larger: 1, shown: (header.width, header.height),
+        extras_larger: [], layered: false, x: 0, y: 0, last: true, kept: false, place: 0, early: false, ticks: 0,
+        blendings: Vec.filled<Blending>(1 + header.extras.len(), REPLACE), patches: flags & 2 != 0, splines: flags & 16 != 0,
+        grain: flags & 1 != 0, means_apart: flags & 32 != 0, even_out: flags & 160 == 0,
+        side: GROUP, x_scale: if header.lossy { 3 } else { 2 }, b_scale: 2, ycc: false, thin: false, thinned: [(0, 0); 3], unit: (8, 8),
+        passes: [Pass { most: 2, least: 0, late_bits: 0 }], filters: usual_filters(),
+    }
+    for e in header.extras { out.extras_larger.push(1u64 << e.halvings) }
+    if usual { return out }
+    if !header.lossy {
+        out.ycc = r.read(1) == 1
+        if out.ycc && !out.means_apart { read_thinning(mut out, mut r) }
+    }
+    if !out.means_apart {
+        out.larger = 1u64 << r.read(2)
+        for n in mut out.extras_larger {
+            n <<= r.read(2)
+            if n < out.larger || n > 8 { fail .Malformed }
+        }
+    }
+    if whole {
+        out.side = 128u64 << r.read(2)
+    } else if header.lossy {
+        out.x_scale = r.read(3)
+        out.b_scale = r.read(3)
+    }
+    if kind != 2 { out.passes = read_passes(mut r)? }
+    let partial = false
+    if kind == 1 {
+        let level = r.read(2) + 1
+        out.role = .Means(level)
+        out.shown = (count_for(header.width, 1u64 << 3 * level), count_for(header.height, 1u64 << 3 * level))
+    } else if r.read(1) == 1 {
+        // Its own size, and where it goes in the picture.
+        let ranges: [(u64, u64); 4] = [(8, 0), (11, 256), (14, 2304), (30, 18_688)]
+        if kind == 0 {
+            out.layered = true
+            out.x = unpack_signed(r.pick(ranges).to_u32()).to_i64()
+            out.y = unpack_signed(r.pick(ranges).to_u32()).to_i64()
+        }
+        let (w, h) = (r.pick(ranges), r.pick(ranges))
+        if w == 0 || h == 0 { fail .Malformed }
+        if w > max_pixels / h || w * h * header.extras.len() / 8 > max_pixels { fail .TooLarge }
+        let (right, bottom) = (out.x + w.to_i64(), out.y + h.to_i64())
+        partial = out.x > 0 || out.y > 0 || right < header.width.to_i64() || bottom < header.height.to_i64()
+        out.shown = (w, h)
+    }
+    out.width = count_for(out.shown.0, out.larger)
+    out.height = count_for(out.shown.1, out.larger)
+    if kind == 0 {
+        for way in mut out.blendings {
+            way = read_blending(header.extras.len(), partial, mut r)?
+            out.layered = out.layered || way.mode != .Replace
+        }
+        if header.clock is .Some(clock) {
+            out.ticks = r.pick([(0, 0), (0, 1), (8, 0), (32, 0)])
+            if clock.coded { let _ = r.read(32) }
+        }
+        out.last = r.read(1) == 1
+        if !out.last {
+            out.place = r.read(2)
+            out.kept = out.ticks == 0 || out.place != 0
+            if out.kept && out.blendings[0].mode == .Replace && !partial { out.early = r.read(1) == 1 }
+        }
+    }
+    if kind == 2 {
+        out.role = .Parts(r.read(2))
+        out.early = r.read(1) == 1
+        if !out.early && (out.shown.0 < header.width || out.shown.1 < header.height) { fail .Malformed }
+    }
+    out.filters = read_filters(whole, mut r)?
+    out
+}
+
+/// Reads how many samples Cb, Y and Cr have, compared to the most of them.
+priv fn read_thinning(mut f: Frame, mut r: BitReader) {
+    let samples = [(0u64, 0u64); 3]
+    let (across, down) = (0u64, 0u64)
+    for c in 0..3u64 {
+        samples[c] = [(0u64, 0u64), (1, 1), (1, 0), (0, 1)][r.read(2)]
+        across = std.num.max(across, samples[c].0)
+        down = std.num.max(down, samples[c].1)
+    }
+    f.unit = (8 << across, 8 << down)
+    for c in 0..3u64 {
+        f.thinned[c] = (across - samples[c].0, down - samples[c].1)
+        f.thin = f.thin || f.thinned[c] != (0, 0)
+    }
+}
+
+/// Undoes how a frame header lists passes.
+priv fn read_passes(mut r: BitReader) -> Vec<Pass> fails { DecodeError } {
+    let count = r.pick([(0, 1), (0, 2), (0, 3), (3, 4)])
+    if count == 1 { return [Pass { most: 2, least: 0, late_bits: 0 }] }
+    let marks = r.pick([(0, 0), (0, 1), (0, 2), (1, 3)])
+    if marks >= count { fail .Malformed }
+    let late_bits: Vec<u32> = []
+    for _ in 1..count { late_bits.push(r.read(2).to_u32()) }
+    late_bits.push(0)
+    // After which passes the picture is good enough for being shown smaller, and how much.
+    let halvings: Vec<i32> = []
+    for _ in 0..marks { halvings.push(r.read(2).to_i32()) }
+    let least = Vec.filled<i32>(count, 3)
+    for halving in halvings {
+        let pass = r.pick([(0, 0), (0, 1), (0, 2), (3, 0)])
+        if pass >= count { fail .Malformed }
+        least[pass] = halving
+    }
+    least[count - 1] = 0
+    let out: Vec<Pass> = []
+    let most: i32 = 2
+    let reached: i32 = 3
+    for n in 0..count {
+        reached = std.num.min(reached, least[n])
+        out.push(Pass { most, least: reached, late_bits: late_bits[n] })
+        most = reached - 1
+    }
+    out
+}
+
+/// What a frame has if it doesn't say.
+priv fn usual_filters() -> Filters {
+    let out = Filters {
+        soften: true, kernel: [0.115169525, 0.061248593, 0.115169525, 0.061248593, 0.115169525, 0.061248593], smooth: 2, sigma: 1.0,
+        softness: [0.0; 8], scales: [40.0, 5.0, 3.5], reach: 0.46, first: 0.9, last: 6.5, border: 0.6666667,
+    }
+    for i in 0..8u64 { out.softness[i] = i.to_f32() / 7.0 }
+    out
+}
+
+/// Reads the last fields of a frame header.
+priv fn read_filters(whole: bool, mut r: BitReader) -> Filters fails { DecodeError } {
+    skip_name(mut r)
+    let out = usual_filters()
+    if r.read(1) == 0 {
+        out.soften = r.read(1) == 1
+        if out.soften && r.read(1) == 1 {
+            for i in 0..6u64 { out.kernel[i] = read_half(mut r)? }
+            for c in 0..3u64 {
+                if (1.0 + 4.0 * (out.kernel[c * 2] + out.kernel[c * 2 + 1])).abs() < 1.0e-8 { fail .Malformed }
+            }
+        }
+        out.smooth = r.read(2).to_u32()
+        if out.smooth > 0 {
+            if !whole && r.read(1) == 1 {
+                for i in 0..8u64 { out.softness[i] = read_half(mut r)? }
+            }
+            if r.read(1) == 1 {
+                for i in 0..3u64 { out.scales[i] = read_half(mut r)? }
+                let _ = r.read(32) // two numbers that nothing uses
+            }
+            if r.read(1) == 1 {
+                if !whole { out.reach = read_half(mut r)? }
+                out.first = read_half(mut r)?
+                out.last = read_half(mut r)?
+                out.border = read_half(mut r)?
+            }
+            if whole {
+                out.sigma = read_half(mut r)?
+                if out.sigma < 1e-8 { fail .Malformed }
+            }
+        }
+        skip_extensions(mut r)?
+    }
+    skip_extensions(mut r)?
+    out
+}
+
+/// Moves past a preview.
+priv fn skip_preview(header: Header, max_pixels: u64, mut r: BitReader) fails { DecodeError } {
+    let .Some((width, height)) = header.preview else { return }
+    let small = Header {
+        width, height, orientation: 1, lossy: header.lossy, gray: header.gray, depth: header.depth, extras: header.extras.clone(),
+        alpha: header.alpha, meaning: Meaning.srgb(), icc: [], stored_icc: [], clock: header.clock, preview: .None, mix: header.mix,
+        biases: header.biases, restored: header.restored, enlarging: [[], [], []],
+    }
+    let _ = read_sections(section_count(read_frame_header(small, max_pixels, mut r)?), false, mut r)?
+}
+
+/// Counts the pictures that an animation shows.
+priv fn count_shown(header: Header, max_pixels: u64, mut r: BitReader) -> u32 fails { DecodeError } {
+    let shown: u32 = 0
+    loop {
+        let frame = read_frame_header(header, max_pixels, mut r)?
+        let _ = read_sections(section_count(frame), false, mut r)?
+        if !(frame.role is .Picture) { continue }
+        if frame.last || frame.ticks > 0 { shown += 1 }
+        if frame.last { return shown }
+    }
+}
+
+/// How many parts a frame comes in.
+priv fn section_count(frame: Frame) -> u64 {
+    let groups = count_for(frame.width, frame.side) * count_for(frame.height, frame.side)
+    if groups == 1 && frame.passes.len() == 1 { return 1 }
+    2 + count_for(frame.width, frame.side * 8) * count_for(frame.height, frame.side * 8) + groups * frame.passes.len()
+}
+
+/// How many squares cover a length.
+@inline
+priv fn count_for(length: u64, side: u64) -> u64 { (length + side - 1) / side }
+
+/// The parts of a frame, and whether each is there.
+priv struct Sections { priv readers: Vec<BitReader>, priv there: Vec<bool> }
+
+/// Reads the size of each section, then takes them all out of the file. Only a `partial` file can lack some.
+priv fn read_sections(count: u64, partial: bool, mut r: BitReader) -> Sections fails { DecodeError } {
+    // Each takes at least 12 bits here.
+    if count > r.bytes.len() { fail .Malformed }
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    if r.read(1) == 1 {
+        // Where in the file each section is, as they are out of order.
+        let book = read_codebook(8, true, mut r)?
+        let values = Values.start(book, 0, mut r)
+        order = read_order(book, mut values, 0, move order, mut r)?
+        values.finish()?
+    }
+    r.align()?
+    let sizes: Vec<u64> = []
+    for _ in 0..count { sizes.push(r.pick([(10, 0), (14, 1024), (22, 17_408), (30, 4_211_712)])) }
+    r.check()?
+    r.align()?
+    let starts: Vec<u64> = []
+    let at = r.position() / 8
+    for size in sizes {
+        if !partial && size > r.bytes.len() - at { fail .Malformed }
+        starts.push(at)
+        at += size
+    }
+    let out = Sections { readers: [], there: [] }
+    for i in order {
+        let end = starts[i] + sizes[i]
+        out.there.push(end <= r.bytes.len())
+        out.readers.push(BitReader.new(if end <= r.bytes.len() { r.bytes[starts[i]..end] } else { r.bytes[0..0] }))
+    }
+    r.seek(at * 8)
+    out
+}
+
+/// Reads which of `left` comes next, over and over. They come as they are if there is nothing more to
+/// say, as the first `kept` always do.
+priv fn read_order(book: Codebook, mut values: Values, kept: u64, move left: Vec<u64>, mut r: BitReader) -> Vec<u64> fails { DecodeError } {
+    let moved = values.next(book, order_context(left.len()), mut r)?.to_u64()
+    if moved > left.len() - kept { fail .Malformed }
+    let out: Vec<u64> = []
+    let skipped: u64 = 0
+    for i in 0..kept + moved {
+        // How many of those left to skip.
+        if i >= kept { skipped = values.next(book, order_context(skipped), mut r)?.to_u64() }
+        out.push(try { left.remove(skipped)? } catch { std.NotFound { .. } => fail .Malformed })
+    }
+    r.check()?
+    out.append_copy(left)
+    out
+}
+
+priv fn order_context(n: u64) -> u64 { if n == 0 { 0 } else { std.num.min(floor_log2(n.to_u32()).to_u64() + 1, 7) } }
+
+/// Fractions of a channel, row by row.
+priv struct Shade { priv px: Vec<f32>, priv w: u64, priv h: u64 }
+
+/// What a frame holds.
+priv struct Content {
+    /// Its size, which is 0 if there is none.
+    priv w: u64,
+    priv h: u64,
+    /// X, Y and B of a lossy file, and otherwise Cb, Y and Cr or red, green and blue. And limits for [[smooth]].
+    priv sheet: Sheet,
+    priv limits: Vec<f32>,
+    /// The other channels.
+    priv extras: Vec<Shade>,
+    priv patches: Patches,
+    /// Lines, how much finer than usual they are, and how strong grain is.
+    priv splines: Vec<Spline>,
+    priv finer: i32,
+    priv grain: [f32; 8],
+    /// How much of Y to add to X and to B in those.
+    priv base: [f32; 2],
+    /// The groups of a partial file without any pixels, by where they start.
+    priv gaps: Vec<(u64, u64)>,
+    /// Instead of pixels, if those were wanted.
+    priv blocks: Coefficients,
+}
+
+pub fn Content.empty() -> Content {
+    Content {
+        w: 0, h: 0, sheet: Sheet { px: [], stride: 0, size: 0 }, limits: [], extras: [], patches: Patches { list: [], ways: [] },
+        splines: [], finer: 0, grain: [0.0; 8], base: [0.0, 1.0], gaps: [], blocks: Coefficients.empty(),
+    }
+}
+
+/// What to read a frame for. With `Rows`, a picture of blocks comes a row of groups at a time if it can.
+@derive(Copy, Eq)
+priv enum Aim { Picture, Rows, Part, Blocks }
+
+/// What is left to do for a picture that comes a row of groups at a time. The sheet only has those rows.
+pub struct Strips {
+    priv field: Field,
+    priv scales: Scales,
+    priv coder: Coder,
+    /// The next group, and the row of the picture that the sheet starts with.
+    priv from: u64,
+    priv top: u64,
+    /// The last rows as they were before filters, which the next strip starts with.
+    priv kept: Vec<f32>,
+}
+
+/// Soften, wide, usual and narrow reach 1 + 3 + 2 + 1 rows. Keep a block either side of the join so the filter's
+/// block boundaries don't move.
+priv const OVERLAP: u64 = 8
+
+/// Whole numbers left to read after the blocks: extra channels, or the entire picture for a modular frame.
+priv struct Modular {
+    priv set: Set,
+    priv small: u64,
+    priv data: PassData,
+    priv steps: [f32; 3],
+}
+
+/// Readers shared by the coarse channels and the final row details of progressive alpha.
+priv struct PassData {
+    priv shared: Option<Tree>,
+    priv sections: Vec<BitReader>,
+    priv ready: Vec<u64>,
+}
+
+/// Reads a frame up to its modular passes, or up to its blocks if those come in strips. `stored` holds those kept for
+/// their parts, and `means` those of the blocks if they came before. Of a file that isn't all there, only groups can
+/// be missing.
+priv fn read_frame(header: Header, frame: Frame, stored: Vec<Content>, move means: Vec<f32>, aim: Aim, mut r: BitReader) -> (Content, Modular, Option<Strips>) needs { std.tasks.Tasks } fails { DecodeError } {
+    let (w, h, side) = (frame.width, frame.height, frame.side)
+    let across = count_for(w, side)
+    let groups = across * count_for(h, side)
+    let dc_across = count_for(w, side * 8)
+    let dc_groups = dc_across * count_for(h, side * 8)
+    let Sections { readers: sections, there } = read_sections(section_count(frame), aim == .Part, mut r)?
+    // The sections now own all the bytes the last picture needs.
+    if frame.role is .Picture && frame.last { r.bytes = [] }
+    let one = sections.len() == 1
+    for i in 0..(if one { 1 } else { 1 + dc_groups }) {
+        if !there[i] { fail .Malformed }
+    }
+    // How many passes there are of each group. Each needs the ones before it.
+    let ready: Vec<u64> = []
+    for i in 0..groups {
+        let n: u64 = 0
+        while n < frame.passes.len() && (one || there[1 + dc_groups] && there[2 + dc_groups + groups * n + i]) { n += 1 }
+        ready.push(n)
+    }
+
+    let out = Content.empty()
+    out.w = w
+    out.h = h
+    if frame.patches { out.patches = read_patches(header, w, h, stored, mut sections[0])? }
+    if frame.splines {
+        let (splines, finer) = read_splines(w * h, mut sections[0])?
+        out.splines = move splines
+        out.finer = finer
+    }
+    if frame.grain {
+        for i in 0..8u64 { out.grain[i] = sections[0].read(10).to_f32() / 1024.0 }
+    }
+    let steps = read_mean_steps(mut sections[0])?
+    let scales: Option<Scales> = if frame.whole { .None } else { .Some(read_scales(steps, mut sections[0])?) }
+    if aim == .Blocks { scales = .Some(plain_scales(scales ?? fail .Malformed)?) }
+    if scales is .Some(s) { out.base = s.base }
+    let field = Field.new(0, 0)
+    if !frame.whole {
+        let (across, down) = frame.unit
+        field = Field.new(count_for(w, across) * across / 8, count_for(h, down) * down / 8)
+        if frame.means_apart {
+            if means.len() != field.means.len() { fail .Malformed }
+            field.means = move means
+        }
+    }
+    let colors: u64 = if header.gray && !header.lossy && !frame.ycc { 1 } else { 3 }
+    let extra = header.extras.len()
+    let shared: Option<Tree> = if sections[0].read(1) == 1 { .Some(read_tree(w * h * (colors + extra) / 16, mut sections[0])?) } else { .None }
+    let set = Set { channels: [], palettes: 0, bits: header.depth.bits, changes: [], tuning: USUAL_TUNING }
+    if frame.whole {
+        for c in 0..colors {
+            let (across, down) = frame.thinned[c]
+            set.channels.push(Channel { w: count_for(w, 1u64 << across), h: count_for(h, 1u64 << down), across: across.to_i32(), down: down.to_i32(), px: [] })
+        }
+    }
+    for larger in frame.extras_larger {
+        let halvings = (larger / frame.larger).trailing_zeros().to_i32()
+        set.channels.push(Channel { w: count_for(frame.shown.0, larger), h: count_for(frame.shown.1, larger), across: halvings, down: halvings, px: [] })
+    }
+    // Small channels come whole, and groups hold squares of the others.
+    let small = read_set(mut set, side, 0, shared, mut sections[0])?
+    // Only channels halved at least three times both ways have squares in the DC groups.
+    for c in mut set.channels {
+        if c.px.len() == 0 && c.across >= 3 && c.down >= 3 { c.px = Vec.filled<i32>(c.w * c.h, 0) }
+    }
+    let tops = Vec.filled<u64>(set.channels.len(), 0)
+    for i in 0..dc_groups {
+        let n: u64 = if one { 0 } else { 1 + i }
+        let (x, y) = (i % dc_across * side * 8, i / dc_across * side * 8)
+        if scales is .Some(s) && !frame.means_apart { read_means(frame, s, shared, 1 + i, x / 8, y / 8, mut field, mut sections[n])? }
+        put_squares(squares_of(set, small, x, y, side * 8, 1000, 3, 1 + dc_groups + i, shared, mut sections[n])?, tops, mut set)
+        if !frame.whole { read_field(frame, shared, 1 + 2 * dc_groups + i, x / 8, y / 8, mut field, mut sections[n])? }
+    }
+
+    let sheet = Sheet { px: [], stride: field.bw * 8, size: field.bw * field.bh * 64 }
+    if move scales is .Some(s) {
+        if frame.even_out && aim != .Blocks {
+            // Only one that isn't thinned out can be.
+            if !frame.thin { smooth_means(s.means, mut field) }
+        }
+        // Other channels than the colors come later, so parts can't be mixed with those.
+        let strips = aim == .Rows && out.patches.only_color(extra)
+        if strips { sheet.size = sheet.stride * (GROUP + 2 * OVERLAP) }
+        if aim != .Blocks { sheet.px = Vec.filled<f32>(3 * sheet.size, 0.0) }
+        let (none, some) = (ready.contains(0), one || there[1 + dc_groups])
+        if none {
+            // Until its first pass is there, a group shows the means of its blocks, without edges between them.
+            let kernel = enlarging_kernel([[], [], []], 8)
+            let blocks = field.bw * field.bh
+            for c in 0..3u64 { enlarge(kernel, 8, field.means, c * blocks, field.bw, field.bw, field.bh, field.bw * 8, field.bh * 8, mut sheet.px, c * sheet.size) }
+        }
+        let coder: Option<Coder> = if some { .Some(read_coder(frame, field, s.contexts, groups, shared, 1 + 3 * dc_groups, mut sections[if one { 0 } else { 1 + dc_groups }])?) } else { .None }
+        if aim == .Blocks {
+            let .Some(c) = coder else { fail .Malformed }
+            out.blocks = Coefficients.new(field, frame, c.steps[0])?
+        }
+        out.limits = edge_limits(field, s.scale, frame.filters)
+        if move coder is .Some(coder) {
+            for i in 0..(if aim == .Blocks { groups } else { 0 }) {
+                if ready[i] == 0 { continue }
+                let readers: Vec<BitReader> = []
+                for n in 0..ready[i] { readers.push(sections[if one { 0 } else { 2 + dc_groups + groups * n + i }].clone()) }
+                let _ = read_group(header, frame, field, s, coder, i % across * SIDE, i / across * SIDE, mut readers, mut out.blocks)?
+                // Transparency follows.
+                for n in 0..readers.len() { sections[if one { 0 } else { 2 + dc_groups + groups * n + i }] = readers[n].clone() }
+            }
+            let data = PassData { shared, sections, ready }
+            if strips {
+                out.sheet = move sheet
+                return (out, Modular { set, small, data, steps }, .Some(Strips { field, scales: move s, coder: move coder, from: 0, top: 0, kept: [] }))
+            }
+            if aim != .Blocks { draw_groups(header, frame, field, s, coder, 0, groups, 0, mut data, mut sheet)? }
+            out.sheet = move sheet
+            return (out, Modular { set, small, data, steps }, .None)
+        }
+    }
+    out.sheet = move sheet
+    (out, Modular { set, small, data: PassData { shared, sections, ready }, steps }, .None)
+}
+
+/// Draws `count` groups of blocks, from the one with the number `first` on. The sheet starts with the row `top`.
+priv fn draw_groups(header: Header, frame: Frame, field: Field, scales: Scales, coder: Coder, first: u64, count: u64, top: u64, mut data: PassData, mut sheet: Sheet) needs { std.tasks.Tasks } fails { DecodeError } {
+    let across = count_for(frame.width, GROUP)
+    let groups = data.ready.len()
+    let one = data.sections.len() == 1
+    let before = 2 + count_for(frame.width, GROUP * 8) * count_for(frame.height, GROUP * 8)
+    // Each result owns its pixels until the batch is copied into the frame. Wasm runs one at a time.
+    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
+    let from = first
+    while from < first + count {
+        let batch = std.num.min(parallel, first + count - from)
+        let drawn = std.tasks.for_n_bounded<std.Result<(Vec<f32>, Vec<BitReader>), DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<(Vec<f32>, Vec<BitReader>), DecodeError> {
+            let i = from + k
+            let readers: Vec<BitReader> = []
+            for n in 0..data.ready[i] { readers.push(data.sections[if one { 0 } else { before + groups * n + i }].clone()) }
+            if data.ready[i] == 0 { return .Ok(([], readers)) }
+            let none = Coefficients.empty()
+            try { .Ok((read_group(header, frame, field, scales, coder, i % across * SIDE, i / across * SIDE, mut readers, mut none)?, readers)) } catch { e => .Err(e) }
+        })
+        for k in 0..batch {
+            let i = from + k
+            match drawn[k] {
+                .Err(e) => fail e,
+                .Ok((px, readers)) => {
+                    if px.len() > 0 { put_group(px, frame.thinned, i % across * GROUP, i / across * GROUP - top, mut sheet) }
+                    for n in 0..readers.len() {
+                        // Only what other channels have in a section still needs to be there after the colors.
+                        let rest = BitReader.new(b"")
+                        if header.extras.len() > 0 {
+                            let bit = readers[n].position()
+                            rest = BitReader.new(readers[n].bytes[bit / 8..])
+                            rest.seek(bit % 8)
+                        }
+                        data.sections[if one { 0 } else { before + groups * n + i }] = move rest
+                    }
+                },
+            }
+        }
+        from += batch
+    }
+}
+
+/// Finishes the colors of the next rows. Returns the first of them in the sheet, and how many there are.
+pub fn Strips.next(mut s: Strips, header: Header, frame: Frame, stored: Vec<Content>, mut data: PassData, mut content: Content) -> (u64, u64) needs { std.tasks.Tasks } fails { DecodeError } {
+    let (w, h, stride, size) = (frame.width, frame.height, content.sheet.stride, content.sheet.size)
+    let n = 2 * OVERLAP * stride
+    if s.from > 0 {
+        for c in 0..3u64 { copy_samples(s.kept, c * n, n, mut content.sheet.px, c * size) }
+        s.kept = []
+    }
+    let across = count_for(w, GROUP)
+    draw_groups(header, frame, s.field, s.scales, s.coder, s.from, across, s.top, mut data, mut content.sheet)?
+    s.from += across
+    let top = s.top
+    let end = std.num.min(h, s.from / across * GROUP)
+    let first = if top == 0 { 0 } else { OVERLAP }
+    let to = if end == h { h } else { end - OVERLAP }
+    if end < h {
+        // The last block row has to wait for the next groups.
+        s.kept = Vec.filled<f32>(3 * n, 0.0)
+        for c in 0..3u64 { copy_samples(content.sheet.px, c * size + (end - top) * stride - n, n, mut s.kept, c * n) }
+        s.top = end - 2 * OVERLAP
+    }
+    let start = top / 8 * s.field.bw
+    smooth(content.limits[start..start + count_for(end - top, 8) * s.field.bw], frame.filters, w, end - top, mut content.sheet)
+    apply_patches(header, stored, top, top + first, to, mut content)
+    (first, to - top - first)
+}
+
+/// Reads what a pass has of the group `i`, from the section that `r` starts with.
+priv fn pass_squares(frame: Frame, data: PassData, set: Set, small: u64, pass: u64, i: u64, mut r: BitReader) -> Vec<Square> fails { DecodeError } {
+    if data.ready[i] <= pass { return [] }
+    let side = frame.side
+    let across = count_for(frame.width, side)
+    let dc_groups = count_for(frame.width, side * 8) * count_for(frame.height, side * 8)
+    let n = data.ready.len() * pass + i
+    let p = frame.passes[pass]
+    squares_of(set, small, i % across * side, i / across * side, side, p.most, p.least, 18 + 3 * dc_groups + n, data.shared, mut r)?
+}
+
+/// Reads what a pass has of `count` groups, from the one with the number `first` on. The channels start with the rows `tops`.
+priv fn read_squares(frame: Frame, data: PassData, small: u64, pass: u64, first: u64, count: u64, tops: Vec<u64>, mut set: Set) needs { std.tasks.Tasks } fails { DecodeError } {
+    let before = data.sections.len() - data.ready.len() * (frame.passes.len() - pass)
+    let parallel = std.num.clamp(std.tasks.Tasks.width(), 1, GROUP_BATCH)
+    let from = first
+    while from < first + count {
+        let batch = std.num.min(parallel, first + count - from)
+        let read = std.tasks.for_n_bounded<std.Result<Vec<Square>, DecodeError>>(batch, GROUP_BATCH, |k| -> std.Result<Vec<Square>, DecodeError> {
+            let own = data.sections[before + from + k].clone()
+            try { .Ok(pass_squares(frame, data, set, small, pass, from + k, mut own)?) } catch { e => .Err(e) }
+        })
+        for result in read {
+            match result {
+                .Err(e) => fail e,
+                .Ok(squares) => put_squares(squares, tops, mut set),
+            }
+        }
+        from += batch
+    }
+}
+
+priv fn read_channels(frame: Frame, data: PassData, move set: Set, small: u64, mut out: Content) -> Vec<Channel> needs { std.tasks.Tasks } fails { DecodeError } {
+    if set.channels.len() == 0 { return [] }
+    let groups = data.ready.len()
+    // Allocate together before group scratch space can fragment the heap. Missing passes leave zeros.
+    // The largest alpha detail is last. Give it first use of the released strip.
+    for i in 0..set.channels.len() {
+        let n = if frame.whole { i } else { set.channels.len() - 1 - i }
+        if set.channels[n].px.len() == 0 { set.channels[n].px = Vec.filled<i32>(set.channels[n].w * set.channels[n].h, 0) }
+    }
+    let tops = Vec.filled<u64>(set.channels.len(), 0)
+    for pass in 0..frame.passes.len() { read_squares(frame, data, small, pass, 0, groups, tops, mut set)? }
+    if frame.whole {
+        // Halved channels give all groups some pixels, as the smallest ones come first.
+        let halved = for change in set.changes {
+            if change is .Halve(_) { break true }
+        } else { false }
+        let side = frame.side
+        let across = count_for(frame.width, side)
+        for i in 0..groups { if data.ready[i] == 0 && !halved { out.gaps.push((i % across * side, i / across * side)) } }
+    }
+    undo_changes(move set)?
+}
+
+priv fn read_modular(header: Header, frame: Frame, move modular: Modular, mut out: Content) needs { std.tasks.Tasks } fails { DecodeError } {
+    let Modular { set, small, data, steps } = move modular
+    let channels = read_channels(frame, data, move set, small, mut out)?
+    if frame.whole {
+        out.sheet = sheet_of(header, frame, channels, steps)
+        out.limits = Vec.filled<f32>(out.sheet.size / 64, -1.1715729 / frame.filters.sigma)
+    }
+    let extra = header.extras.len()
+    for i in 0..extra {
+        let c = channels[channels.len() - extra + i]
+        let px = Vec.filled<f32>(c.px.len(), 0.0)
+        to_fractions(c.px, 0, c.px.len(), header.extras[i].depth, mut px, 0)
+        out.extras.push(Shade { px: move px, w: c.w, h: c.h })
+    }
+}
+
+/// Reads one group: of each channel from `first` on, the part in the square of the picture at `x`, `y`,
+/// if it was halved both ways between `least` and `most` times.
+priv fn squares_of(set: Set, first: u64, x: u64, y: u64, side: u64, most: i32, least: i32, stream: u64, shared: Option<Tree>, mut r: BitReader) -> Vec<Square> fails { DecodeError } {
+    let places: Vec<(u64, u64, u64)> = []
+    let part = Set { channels: [], palettes: 0, bits: set.bits, changes: [], tuning: USUAL_TUNING }
+    for n in first..set.channels.len() {
+        let c = set.channels[n]
+        let halvings = std.num.min(c.across, c.down)
+        if halvings < least || halvings > most { continue }
+        let (x0, y0) = (x >> c.across.to_u64(), y >> c.down.to_u64())
+        if x0 >= c.w || y0 >= c.h { continue }
+        let w = std.num.min(side >> c.across.to_u64(), c.w - x0)
+        let h = std.num.min(side >> c.down.to_u64(), c.h - y0)
+        if w == 0 || h == 0 { continue }
+        part.channels.push(Channel { w, h, across: c.across, down: c.down, px: [] })
+        places.push((n, x0, y0))
+    }
+    let _ = read_set(mut part, std.u64.MAX, stream, shared, mut r)?
+    let done = undo_changes(move part)?
+    let out: Vec<Square> = []
+    for i in 0..places.len() {
+        let (channel, x0, y0) = places[i]
+        let px = std.mem.replace<Vec<i32>>(mut done[i].px, [])
+        out.push(Square { channel, x: x0, y: y0, w: done[i].w, h: done[i].h, px: move px })
+    }
+    out
+}
+
+/// A part of a channel, and where it goes.
+priv struct Square { priv channel: u64, priv x: u64, priv y: u64, priv w: u64, priv h: u64, priv px: Vec<i32> }
+
+/// Copies squares to their places in channels that start with the rows `tops`.
+priv fn put_squares(squares: Vec<Square>, tops: Vec<u64>, mut set: Set) {
+    for s in squares {
+        let wide = set.channels[s.channel].w
+        for row in 0..s.h {
+            let at = (s.y - tops[s.channel] + row) * wide + s.x
+            let _ = std.slice.copy_from<i32>(mut set.channels[s.channel].px[at..at + s.w], s.px[row * s.w..(row + 1) * s.w])
+        }
+    }
+}
+
+/// How many groups to read before putting them in the picture, which bounds the room they take.
+priv const GROUP_BATCH: u64 = 32
+
+/// Copies a group that [[read_group]] drew to its place, but for what is outside of the picture. Channels that are
+/// thinned out fill less of the group, and of the picture.
+priv fn put_group(px: [f32], thinned: [(u64, u64); 3], x: u64, y: u64, mut s: Sheet) {
+    for c in 0..3u64 {
+        let (across, down) = thinned[c]
+        let (w, h) = (std.num.min(GROUP, s.stride - x) >> across, std.num.min(GROUP, s.size / s.stride - y) >> down)
+        for row in 0..h {
+            let (from, to) = (c * PLANE + row * GROUP, c * s.size + ((y >> down) + row) * s.stride + (x >> across))
+            copy_samples(px, from, w, mut s.px, to)
+        }
+    }
+}
+
+/// The colors of a frame coded as whole numbers. Covers whole blocks.
+priv fn sheet_of(header: Header, frame: Frame, channels: Vec<Channel>, steps: [f32; 3]) -> Sheet {
+    let (stride, rows) = (count_for(frame.width, 8) * 8, count_for(frame.height, 8) * 8)
+    let out = Sheet { px: Vec.filled<f32>(3 * stride * rows, 0.0), stride, size: stride * rows }
+    if !header.lossy {
+        for c in 0..3u64 {
+            let from = channels[if header.gray && !frame.ycc { 0 } else { c }]
+            for y in 0..from.h { to_fractions(from.px, y * from.w, from.w, header.depth, mut out.px, c * out.size + y * stride) }
+        }
+        return out
+    }
+    // Y, X and what B has more than Y.
+    let w = frame.width
+    for i in 0..w * frame.height {
+        let to = i / w * stride + i % w
+        let y = channels[0].px[i].to_f32()
+        out.px[to] = channels[1].px[i].to_f32() * steps[0]
+        out.px[out.size + to] = y * steps[1]
+        out.px[2 * out.size + to] = (channels[2].px[i].to_f32() + y) * steps[2]
+    }
+    out
+}
+
+/// Turns `n` whole numbers of a file into fractions, mostly from 0 to 1.
+priv fn to_fractions(px: [i32], from: u64, n: u64, depth: Depth, mut out: [f32], to: u64) {
+    if depth.exponent == 0 {
+        let unit = 1.0 / ((1u64 << depth.bits) - 1).to_f64()
+        if depth.bits > 22 {
+            for i in 0..n { out[to + i] = (px[from + i].to_f64() * unit).to_f32() }
+        } else {
+            let small = unit.to_f32()
+            for i in 0..n { out[to + i] = px[from + i].to_f32() * small }
+        }
+        return
+    }
+    // The bits of a number with a sign, an exponent and a mantissa.
+    let mantissa_bits = depth.bits - depth.exponent - 1
+    let bias = (1i32 << (depth.exponent - 1).to_i32()) - 1
+    let one = (1u32 << mantissa_bits).to_f32()
+    for i in 0..n {
+        let bits = px[from + i].to_u32()
+        let exponent = (bits >> mantissa_bits & ((1u32 << depth.exponent) - 1)).to_i32()
+        let mantissa = (bits & ((1u32 << mantissa_bits) - 1)).to_f32() / one
+        // Nothing sensible can be done with infinity, or what isn't a number.
+        let size = if exponent == (1i32 << depth.exponent.to_i32()) - 1 {
+            if mantissa == 0.0 { std.f32.MAX } else { 0.0 }
+        } else if exponent == 0 {
+            mantissa * power_of_two(1 - bias)
+        } else { (1.0 + mantissa) * power_of_two(exponent - bias) }
+        out[to + i] = if bits >> (depth.bits - 1) & 1 == 1 { -size } else { size }
+    }
+}
+
+@inline
+priv fn power_of_two(n: i32) -> f32 { if n < -126 { 0.0 } else { std.f32.from_bits((n + 127).to_u32() << 23) } }

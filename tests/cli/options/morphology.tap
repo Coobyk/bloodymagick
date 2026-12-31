@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# -morphology operator coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 2
+
+"$MAGICK" -size 3x3 xc:white -draw $'fill black\npoint 1,1' "$TMP/dot.ppm" >/dev/null 2>&1
+"$MAGICK" "$TMP/dot.ppm" -morphology Erode Square:1 "$TMP/eroded.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/eroded.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "erode spreads the dark pixel to the corner" "0 0 0" "$pixel"
+
+"$MAGICK" "$TMP/eroded.ppm" -morphology Dilate Square:1 "$TMP/dilated.ppm" >/dev/null 2>&1
+tap_eq "dilate after erode restores size" "3x3" \
+  "$(identify -format '%wx%h' "$TMP/dilated.ppm" 2>/dev/null)"
+
+tap_finish

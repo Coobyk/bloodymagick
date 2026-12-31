@@ -1,0 +1,220 @@
+namespace app
+
+fn dpx_test_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(0)
+        i += 1
+    }
+}
+
+fn dpx_test_header(
+    w: u32,
+    h: u32,
+    descriptor: u8,
+    bit_size: u8,
+    packing: u16,
+    offset: u32,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("SDPX")
+    out.push_u32_be(offset)
+    out.push_str("V2.0")
+    dpx_test_zeros(mut out, 4)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(1664)
+    out.push_u32_be(384)
+    out.push_u32_be(0)
+    dpx_test_zeros(mut out, 100 + 24 + 100 + 200 + 200)
+    out.push_u32_be(0xFFFF_FFFF)
+    dpx_test_zeros(mut out, 104)
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_byte(descriptor)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(bit_size)
+    out.push_u16_be(packing)
+    out.push_u16_be(0)
+    out.push_u32_be(offset)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    dpx_test_zeros(mut out, 32)
+    dpx_test_zeros(mut out, 7 * 72)
+    dpx_test_zeros(mut out, 52 + 256 + 384)
+    out
+}
+
+test "dpx decode 10 bit rgb packed" {
+    let out = dpx_test_header(2, 1, 50, 10, 0, 2048)
+    out.push_u32_be((0 << 22) | (1023 << 12) | (512 << 2))
+    out.push_u32_be((1023 << 22) | (1023 << 12) | (0 << 2))
+    let img = decode_dpx(out.into_vec())?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 0 && a.g == 255 && a.b == 128 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 255 && b.g == 255 && b.b == 0 && b.a == 255
+}
+
+test "dpx decode 10 bit rgb single pixel padding word" {
+    let out = dpx_test_header(1, 1, 50, 10, 1, 2048)
+    out.push_u32_be((100 << 22) | (200 << 12) | (300 << 2))
+    let img = decode_dpx(out.into_vec())?
+    let a = px(img, 0, 0)
+    assert a.r == 25 && a.g == 50 && a.b == 75 && a.a == 255
+}
+
+test "dpx decode 10 bit rgba" {
+    let out = dpx_test_header(1, 1, 51, 10, 1, 2048)
+    out.push_u32_be((1023 << 22) | (512 << 12) | (0 << 2))
+    out.push_u32_be(512 << 22)
+    let img = decode_dpx(out.into_vec())?
+    let a = px(img, 0, 0)
+    assert a.r == 255 && a.g == 128 && a.b == 0 && a.a == 128
+}
+
+test "dpx decode 8 bit rgb with row padding" {
+    let out = dpx_test_header(1, 2, 50, 8, 0, 2048)
+    out.push_byte(10)
+    out.push_byte(20)
+    out.push_byte(30)
+    out.push_byte(0)
+    out.push_byte(40)
+    out.push_byte(50)
+    out.push_byte(60)
+    out.push_byte(0)
+    let img = decode_dpx(out.into_vec())?
+    assert img.w == 1 && img.h == 2
+    let a = px(img, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30 && a.a == 255
+    let b = px(img, 0, 1)
+    assert b.r == 40 && b.g == 50 && b.b == 60 && b.a == 255
+}
+
+test "dpx decode 8 bit rgba" {
+    let out = dpx_test_header(2, 1, 51, 8, 0, 2048)
+    out.push_byte(1)
+    out.push_byte(2)
+    out.push_byte(3)
+    out.push_byte(4)
+    out.push_byte(5)
+    out.push_byte(6)
+    out.push_byte(7)
+    out.push_byte(8)
+    let img = decode_dpx(out.into_vec())?
+    let a = px(img, 0, 0)
+    assert a.r == 1 && a.g == 2 && a.b == 3 && a.a == 4
+    let b = px(img, 1, 0)
+    assert b.r == 5 && b.g == 6 && b.b == 7 && b.a == 8
+}
+
+test "dpx decode 10 bit luma" {
+    let out = dpx_test_header(2, 1, 6, 10, 1, 2048)
+    out.push_u32_be((1023 << 22) | (0 << 12) | (512 << 2))
+    let img = decode_dpx(out.into_vec())?
+    assert img.w == 2 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 255 && a.g == 255 && a.b == 255 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 0 && b.g == 0 && b.b == 0 && b.a == 255
+}
+
+test "dpx encode header fields and round trip" {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 2, Rgba { r: 255, g: 128, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    let enc = encode_dpx(img)?
+    assert enc.len() == 2048 + 8
+    assert enc[0] == 0x53 && enc[1] == 0x44 && enc[2] == 0x50 && enc[3] == 0x58
+    let off = (enc[4].to_u32() << 24) | (enc[5].to_u32() << 16) | (enc[6].to_u32() << 8) | enc[7].to_u32()
+    assert off == 2048
+    assert enc[772] == 0 && enc[773] == 0 && enc[774] == 0 && enc[775] == 2
+    assert enc[776] == 0 && enc[777] == 0 && enc[778] == 0 && enc[779] == 1
+    assert enc[800] == 50
+    assert enc[803] == 10
+    assert enc[804] == 0 && enc[805] == 1
+    let back = decode_dpx(enc)?
+    let a = px(back, 0, 0)
+    assert a.r == 255 && a.g == 128 && a.b == 0 && a.a == 255
+    let b = px(back, 1, 0)
+    assert b.r == 0 && b.g == 0 && b.b == 255 && b.a == 255
+}
+
+test "dpx encode round trip gradient" {
+    let img = blank_image(5, 3, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    let y: u32 = 0
+    while y < 3 {
+        let x: u32 = 0
+        while x < 5 {
+            set_px(mut dst, x, y, 5, Rgba {
+                r: (x * 60).to_u8(),
+                g: (y * 100 + 17).to_u8(),
+                b: ((x + y) * 31).to_u8(),
+                a: 255,
+            })
+            x += 1
+        }
+        y += 1
+    }
+    let back = decode_dpx(encode_dpx(img)?)?
+    assert back.w == 5 && back.h == 3
+    let y2: u32 = 0
+    while y2 < 3 {
+        let x2: u32 = 0
+        while x2 < 5 {
+            let a = px(img, x2, y2)
+            let b = px(back, x2, y2)
+            assert a.r == b.r && a.g == b.g && a.b == b.b && b.a == 255
+            x2 += 1
+        }
+        y2 += 1
+    }
+}
+
+test "dpx encode round trip with alpha" {
+    let img = blank_image(3, 2, Rgba { r: 0, g: 0, b: 0, a: 0 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 3, Rgba { r: 10, g: 20, b: 30, a: 40 })
+    set_px(mut dst, 2, 1, 3, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    let enc = encode_dpx(img)?
+    assert enc[800] == 51
+    let back = decode_dpx(enc)?
+    let a = px(back, 0, 0)
+    assert a.r == 10 && a.g == 20 && a.b == 30 && a.a == 40
+    let b = px(back, 2, 1)
+    assert b.r == 200 && b.g == 100 && b.b == 50 && b.a == 255
+}
+
+test "dpx rejects bad magic" {
+    let out = dpx_test_header(1, 1, 50, 10, 0, 2048)
+    out.push_u32_be(0)
+    let bad = out.into_vec()
+    bad[0] = 0x58
+    let r: Result<image.Image, Error> = try { .Ok(decode_dpx(bad)?) } catch { err => .Err(err) }
+    assert r is .Err
+}
+
+test "dpx rejects truncated raster" {
+    let out = dpx_test_header(4, 4, 50, 10, 0, 2048)
+    out.push_u32_be(0)
+    let r: Result<image.Image, Error> = try { .Ok(decode_dpx(out.into_vec())?) } catch { err => .Err(err) }
+    assert r is .Err
+}
+
+test "dpx rejects unsupported bit size" {
+    let out = dpx_test_header(1, 1, 50, 16, 0, 2048)
+    out.push_u32_be(0)
+    let r: Result<image.Image, Error> = try { .Ok(decode_dpx(out.into_vec())?) } catch { err => .Err(err) }
+    assert r is .Err
+}

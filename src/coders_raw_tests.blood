@@ -1,0 +1,90 @@
+namespace app
+
+fn raw_test_entry(mut out: std.bytes.Bytes, tag: u16, kind: u16, count: u32, value: u32) {
+    out.push_u16_le(tag)
+    out.push_u16_le(kind)
+    out.push_u32_le(count)
+    out.push_u32_le(value)
+}
+
+// Minimal uncompressed 32x32 RGGB CFA DNG (16-bit samples), TIFF little-endian.
+fn raw_test_dng() -> Vec<u8> {
+    let w: u32 = 32
+    let h: u32 = 32
+    let out = std.bytes.Bytes.with_capacity(2256)
+    out.push_str("II")
+    out.push_u16_le(42)
+    out.push_u32_le(8)
+    out.push_u16_le(15)
+    raw_test_entry(mut out, 0x00fe, 4, 1, 0)
+    raw_test_entry(mut out, 0x0100, 4, 1, 32)
+    raw_test_entry(mut out, 0x0101, 4, 1, 32)
+    raw_test_entry(mut out, 0x0102, 3, 1, 16)
+    raw_test_entry(mut out, 0x0103, 3, 1, 1)
+    raw_test_entry(mut out, 0x0106, 3, 1, 32803)
+    raw_test_entry(mut out, 0x010f, 2, 5, 194)
+    raw_test_entry(mut out, 0x0110, 2, 8, 200)
+    raw_test_entry(mut out, 0x0111, 4, 1, 208)
+    raw_test_entry(mut out, 0x0115, 3, 1, 1)
+    raw_test_entry(mut out, 0x0116, 4, 1, 32)
+    raw_test_entry(mut out, 0x0117, 4, 1, 2048)
+    raw_test_entry(mut out, 0x828d, 3, 2, 0x0002_0002)
+    raw_test_entry(mut out, 0x828e, 1, 4, 0x0201_0100)
+    raw_test_entry(mut out, 0xc612, 1, 4, 0x0000_0401)
+    out.push_u32_le(0)
+    out.push_str("OIIO")
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_str("Testcam")
+    out.push_byte(0)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let v = (((x * 4 + y * 7) % 256) << 6).to_u16()
+            out.push_u16_le(v)
+            x += 1
+        }
+        y += 1
+    }
+    out.into_vec()
+}
+
+test "synthetic DNG decodes through libraw" {
+    let dng = raw_test_dng()
+    provide { std.Unsafe, RawLib } {
+        let img = decode_camera_raw(dng)?
+        assert img.w == 32 && img.h == 32
+        let a = px(img, 0, 0)
+        assert a.r == 0 && a.g == 24 && a.b == 43 && a.a == 255
+        let b = px(img, 1, 0)
+        assert b.r == 18 && b.g == 18 && b.b == 43 && b.a == 255
+        let c = px(img, 31, 31)
+        assert c.r == 136 && c.g == 141 && c.b == 146 && c.a == 255
+    }
+}
+
+test "truncated DNG fails cleanly" {
+    let dng = raw_test_dng()
+    let cut = dng.slice(0, 1024)
+    provide { std.Unsafe, RawLib } {
+        let r: Result<image.Image, Error> = try { decode_camera_raw(cut)? }
+        assert r.is_err()
+    }
+}
+
+test "non-image bytes fail cleanly" {
+    let bad: Vec<u8> = Vec.filled(64, 0x41)
+    provide { std.Unsafe, RawLib } {
+        let r: Result<image.Image, Error> = try { decode_camera_raw(bad)? }
+        assert r.is_err()
+    }
+}
+
+test "empty buffer fails cleanly" {
+    let empty: Vec<u8> = Vec.filled(0, 0)
+    provide { std.Unsafe, RawLib } {
+        let r: Result<image.Image, Error> = try { decode_camera_raw(empty)? }
+        assert r.is_err()
+    }
+}

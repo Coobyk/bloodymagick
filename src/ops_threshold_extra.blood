@@ -1,0 +1,406 @@
+namespace app
+
+//
+// Threshold and effect operators following ImageMagick:
+//   adaptive-threshold - MagickCore/threshold.c (AdaptiveThresholdImage)
+//   auto-threshold     - MagickCore/threshold.c (AutoThresholdImage,
+//                        OTSUThreshold, KapurThreshold, TriangleThreshold,
+//                        BilevelImage)
+//   spread             - MagickCore/effect.c (SpreadImage)
+//   cycle              - MagickCore/colormap.c (CycleColormapImage)
+//
+// The image representation is 8-bit RGBA, so thresholds and bias values are
+// expressed in 0..255 channel units.  Alpha is always preserved.
+//
+
+fn thx_copy(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = img.pixels[i]
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn thx_clamp_coord(v: i64, max: i64) -> i64 {
+    if v < 0 { 0 } else if v > max { max } else { v }
+}
+
+/// ImageMagick `-adaptive-threshold width x height + offset`.
+///
+/// Each pixel is compared against the mean of its `width` x `height`
+/// neighbourhood (edge-clamped virtual pixels), independently for the red,
+/// green and blue channels.  Values at or below `mean + offset` become 0,
+/// otherwise 255, matching `AdaptiveThresholdImage()` in
+/// MagickCore/threshold.c.  A zero width or height copies the image.
+pub fn apply_adaptive_threshold(img: view image.Image, width: u32, height: u32, offset: f64) -> image.Image {
+    let count = img.pixels.len()
+    if count == 0 { return thx_copy(img) }
+    if width == 0 || height == 0 { return thx_copy(img) }
+    let w = img.w
+    let h = img.h
+    let w_i = w.to_i64()
+    let h_i = h.to_i64()
+    let width_i = width.to_i64()
+    let height_i = height.to_i64()
+    let half_w = width_i / 2
+    let half_h = height_i / 2
+    let area = width.to_f64() * height.to_f64()
+    let bias = if std.f64.is_finite(offset) { offset } else { 0.0 }
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let sr: f64 = 0.0
+            let sg: f64 = 0.0
+            let sb: f64 = 0.0
+            let dy: i64 = 0
+            while dy < height_i {
+                let sy = y.to_i64() - half_h + dy
+                let cy = thx_clamp_coord(sy, h_i - 1)
+                let row = cy.to_u64() * w.to_u64()
+                let dx: i64 = 0
+                while dx < width_i {
+                    let sx = x.to_i64() - half_w + dx
+                    let cx = thx_clamp_coord(sx, w_i - 1)
+                    let idx = (row + cx.to_u64()) * 4
+                    sr += img.pixels[idx].to_f64()
+                    sg += img.pixels[idx + 1].to_f64()
+                    sb += img.pixels[idx + 2].to_f64()
+                    dx += 1
+                }
+                dy += 1
+            }
+            let out_idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            dst[out_idx] = if img.pixels[out_idx].to_f64() <= sr / area + bias { 0 } else { 255 }
+            dst[out_idx + 1] = if img.pixels[out_idx + 1].to_f64() <= sg / area + bias { 0 } else { 255 }
+            dst[out_idx + 2] = if img.pixels[out_idx + 2].to_f64() <= sb / area + bias { 0 } else { 255 }
+            dst[out_idx + 3] = img.pixels[out_idx + 3]
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn thx_kapur(hist: view [f64; 256]) -> f64 {
+    let eps = 1.0e-15
+    let cumulative: [f64; 256] = [0.0; 256]
+    cumulative[0] = hist[0]
+    let i: u64 = 1
+    while i < 256 {
+        cumulative[i] = cumulative[i - 1] + hist[i]
+        i += 1
+    }
+    let black: [f64; 256] = [0.0; 256]
+    let white: [f64; 256] = [0.0; 256]
+    let j: u64 = 0
+    while j < 256 {
+        if cumulative[j] > eps {
+            let entropy: f64 = 0.0
+            let k: u64 = 0
+            while k <= j {
+                if hist[k] > eps {
+                    let p = hist[k] / cumulative[j]
+                    entropy -= p * std.f64.ln(p)
+                }
+                k += 1
+            }
+            black[j] = entropy
+        }
+        if 1.0 - cumulative[j] > eps {
+            let entropy: f64 = 0.0
+            let k: u64 = j + 1
+            while k < 256 {
+                if hist[k] > eps {
+                    let p = hist[k] / (1.0 - cumulative[j])
+                    entropy -= p * std.f64.ln(p)
+                }
+                k += 1
+            }
+            white[j] = entropy
+        }
+        j += 1
+    }
+    let maximum: f64 = black[0] + white[0]
+    let threshold: u64 = 0
+    let j2: u64 = 1
+    while j2 < 256 {
+        let total = black[j2] + white[j2]
+        if total > maximum {
+            maximum = total
+            threshold = j2
+        }
+        j2 += 1
+    }
+    100.0 * threshold.to_f64() / 255.0
+}
+
+fn thx_otsu(hist: view [f64; 256]) -> f64 {
+    let omega: [f64; 256] = [0.0; 256]
+    let myu: [f64; 256] = [0.0; 256]
+    omega[0] = hist[0]
+    myu[0] = 0.0
+    let i: u64 = 1
+    while i < 256 {
+        omega[i] = omega[i - 1] + hist[i]
+        myu[i] = myu[i - 1] + i.to_f64() * hist[i]
+        i += 1
+    }
+    let total_myu = myu[255]
+    let maximum: f64 = 0.0
+    let threshold: u64 = 0
+    let j: u64 = 0
+    while j < 255 {
+        if omega[j] != 0.0 && omega[j] != 1.0 {
+            let diff = total_myu * omega[j] - myu[j]
+            let sigma = diff * diff / (omega[j] * (1.0 - omega[j]))
+            if sigma > maximum {
+                maximum = sigma
+                threshold = j
+            }
+        }
+        j += 1
+    }
+    100.0 * threshold.to_f64() / 255.0
+}
+
+fn thx_triangle(hist: view [f64; 256]) -> f64 {
+    let start: i64 = 0
+    let k: u64 = 0
+    while k < 256 {
+        if hist[k] > 0.0 {
+            start = k.to_i64()
+            break
+        }
+        k += 1
+    }
+    let end: i64 = 0
+    let r: i64 = 255
+    while r >= 0 {
+        if hist[r.to_u64()] > 0.0 {
+            end = r
+            break
+        }
+        r -= 1
+    }
+    let peak: i64 = 0
+    let count: f64 = 0.0
+    let m: u64 = 0
+    while m < 256 {
+        if hist[m] > count {
+            peak = m.to_i64()
+            count = hist[m]
+        }
+        m += 1
+    }
+    let x1 = peak.to_f64()
+    let y1 = hist[peak.to_u64()]
+    let x2: f64 = if peak - start >= end - peak { start.to_f64() } else { end.to_f64() }
+    let a = y1
+    let b = x2 - x1
+    let c = -(a * x1 + b * y1)
+    let norm = std.f64.sqrt(a * a + b * b)
+    let inverse_ratio = if norm > 1.0e-12 { 1.0 / norm } else { 1.0 / 1.0e-12 }
+    let threshold: i64 = 0
+    let max_distance: f64 = 0.0
+    if x2 == start.to_f64() {
+        let i: i64 = start
+        while i < peak {
+            let segment = inverse_ratio * (a * i.to_f64() + b * hist[i.to_u64()] + c)
+            let distance = std.f64.abs(segment)
+            if distance > max_distance && segment > 0.0 {
+                threshold = i
+                max_distance = distance
+            }
+            i += 1
+        }
+    } else {
+        let i: i64 = end
+        while i > peak {
+            let segment = inverse_ratio * (a * i.to_f64() + b * hist[i.to_u64()] + c)
+            let distance = std.f64.abs(segment)
+            if distance > max_distance && segment < 0.0 {
+                threshold = i
+                max_distance = distance
+            }
+            i -= 1
+        }
+    }
+    100.0 * threshold.to_f64() / 255.0
+}
+
+/// ImageMagick `-auto-threshold Otsu|Kapur|Triangle`.
+///
+/// Builds a Rec.709 luma histogram, finds the optimum threshold with the
+/// selected method, then binarises the image against that threshold.  The
+/// method name is matched case-insensitively and defaults to Otsu.  Alpha is
+/// preserved.
+pub fn apply_auto_threshold(img: view image.Image, method: str) -> image.Image {
+    let count = img.pixels.len()
+    if count == 0 { return thx_copy(img) }
+    let total = img.w.to_u64() * img.h.to_u64()
+    let hist: [f64; 256] = [0.0; 256]
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        hist[clamp_channel(luma(c, true)).to_u64()] += 1.0
+        p += 1
+    }
+    let scale = 1.0 / total.to_f64()
+    let i: u64 = 0
+    while i < 256 {
+        hist[i] = hist[i] * scale
+        i += 1
+    }
+    let lower = std.text.ascii_lower_str(method.trim())
+    let percent: f64 = if lower == "kapur" {
+        thx_kapur(hist)
+    } else if lower == "triangle" {
+        thx_triangle(hist)
+    } else {
+        thx_otsu(hist)
+    }
+    let threshold = 255.0 * percent / 100.0
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let q: u64 = 0
+    while q < total {
+        let base = q * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        let v: u8 = if luma(c, true) <= threshold { 0 } else { 255 }
+        dst[base] = v
+        dst[base + 1] = v
+        dst[base + 2] = v
+        dst[base + 3] = c.a
+        q += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn thx_lerp(a: u8, b: u8, t: f64) -> f64 {
+    a.to_f64() + (b.to_f64() - a.to_f64()) * t
+}
+
+fn thx_spread_sample(img: view image.Image, fx: f64, fy: f64) -> Rgba {
+    let x0 = std.f64.floor(fx).to_i64()
+    let y0 = std.f64.floor(fy).to_i64()
+    let tx = fx - x0.to_f64()
+    let ty = fy - y0.to_f64()
+    let max_x = img.w.to_i64() - 1
+    let max_y = img.h.to_i64() - 1
+    let x0c = thx_clamp_coord(x0, max_x).to_u32()
+    let y0c = thx_clamp_coord(y0, max_y).to_u32()
+    let x1c = thx_clamp_coord(x0 + 1, max_x).to_u32()
+    let y1c = thx_clamp_coord(y0 + 1, max_y).to_u32()
+    let c00 = px(img, x0c, y0c)
+    let c10 = px(img, x1c, y0c)
+    let c01 = px(img, x0c, y1c)
+    let c11 = px(img, x1c, y1c)
+    let top_r = thx_lerp(c00.r, c10.r, tx)
+    let top_g = thx_lerp(c00.g, c10.g, tx)
+    let top_b = thx_lerp(c00.b, c10.b, tx)
+    let top_a = thx_lerp(c00.a, c10.a, tx)
+    let bot_r = thx_lerp(c01.r, c11.r, tx)
+    let bot_g = thx_lerp(c01.g, c11.g, tx)
+    let bot_b = thx_lerp(c01.b, c11.b, tx)
+    let bot_a = thx_lerp(c01.a, c11.a, tx)
+    Rgba {
+        r: clamp_channel(top_r + (bot_r - top_r) * ty),
+        g: clamp_channel(top_g + (bot_g - top_g) * ty),
+        b: clamp_channel(top_b + (bot_b - top_b) * ty),
+        a: clamp_channel(top_a + (bot_a - top_a) * ty),
+    }
+}
+
+fn thx_spread_width(radius: f64) -> u32 {
+    if !std.f64.is_finite(radius) { return 3 }
+    if radius > 1.0e-12 {
+        let clamped = std.f64.min(std.f64.ceil(radius), 32767.0)
+        return (2.0 * clamped + 1.0).to_u32()
+    }
+    5
+}
+
+@overflow(wrap)
+fn thx_next(state: u64) -> (u64, f64) {
+    let next = state
+    next ^= next >> 12
+    next ^= next << 25
+    next ^= next >> 27
+    let rnd = next * 2685821657736338717u64
+    let value = (rnd >> 11).to_f64() * (1.0 / 9007199254740992.0)
+    (next, value)
+}
+
+/// ImageMagick `-spread radius`.
+///
+/// Each output pixel samples the source at a pseudo-random offset within a
+/// square of side `2*ceil(radius)+1`, using bilinear interpolation with
+/// edge-clamped virtual pixels, matching `SpreadImage()` in
+/// MagickCore/effect.c.  The pseudo-random sequence is seeded with a fixed
+/// constant so the operator stays a pure, deterministic function.
+pub fn apply_spread(img: view image.Image, radius: f64) -> image.Image {
+    let count = img.pixels.len()
+    if count == 0 { return thx_copy(img) }
+    let width = thx_spread_width(radius)
+    let width_f = width.to_f64()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let rng: u64 = 0x9E3779B97F4A7C15u64
+    let y: u32 = 0
+    while y < img.h {
+        let x: u32 = 0
+        while x < img.w {
+            let (s1, rx) = thx_next(rng)
+            let (s2, ry) = thx_next(s1)
+            rng = s2
+            let sx = x.to_f64() + width_f * (rx - 0.5)
+            let sy = y.to_f64() + width_f * (ry - 0.5)
+            set_px(mut dst, x, y, img.w, thx_spread_sample(img, sx, sy))
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+/// ImageMagick `-cycle amount` for the three colour channels.
+///
+/// For a three-entry colour cycle, `amount` shifts the channels cyclically:
+/// one step maps `(R,G,B)` to `(G,B,R)`, two steps to `(B,R,G)`.  Fractional
+/// parts are truncated and negative amounts cycle the other way.  Alpha is
+/// preserved.
+pub fn apply_cycle(img: view image.Image, amount: f64) -> image.Image {
+    let count = img.pixels.len()
+    if count == 0 { return thx_copy(img) }
+    let raw = if std.f64.is_finite(amount) { amount.to_i64() } else { 0 }
+    let shift = ((raw % 3) + 3) % 3
+    if shift == 0 { return thx_copy(img) }
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i]
+        let g = img.pixels[i + 1]
+        let b = img.pixels[i + 2]
+        if shift == 1 {
+            dst[i] = g
+            dst[i + 1] = b
+            dst[i + 2] = r
+        } else {
+            dst[i] = b
+            dst[i + 1] = r
+            dst[i + 2] = g
+        }
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

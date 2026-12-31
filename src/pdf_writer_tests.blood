@@ -1,0 +1,138 @@
+namespace app
+
+fn pw_at(bytes: [u8], at: u64, pat: [u8]) -> bool {
+    if at + pat.len() > bytes.len() { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if bytes[at + i] != pat[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn pw_has(bytes: [u8], needle: str) -> bool {
+    let pat = std.bytes.of_str(needle)
+    if pat.len() == 0 { return true }
+    if pat.len() > bytes.len() { return false }
+    let i: u64 = 0
+    while i + pat.len() <= bytes.len() {
+        if pw_at(bytes, i, pat) { return true }
+        i += 1
+    }
+    false
+}
+
+fn pw_find(bytes: [u8], needle: str) -> u64 {
+    let pat = std.bytes.of_str(needle)
+    if pat.len() > bytes.len() { return bytes.len() }
+    let i: u64 = 0
+    while i + pat.len() <= bytes.len() {
+        if pw_at(bytes, i, pat) { return i }
+        i += 1
+    }
+    bytes.len()
+}
+
+fn pw_digits_u64(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 10 && at + i < bytes.len() {
+        let c = bytes[at + i]
+        if c >= '0' && c <= '9' {
+            value = value * 10 + (c - '0').to_u64()
+        }
+        i += 1
+    }
+    value
+}
+
+test "pdf header and eof" {
+    let img = blank_image(4, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let pdf = encode_pdf(img)?
+    assert pw_at(pdf, 0, std.bytes.of_str("%PDF-1.4\n"))
+    assert pw_has(pdf, "%%EOF\n")
+    assert pw_has(pdf, "endstream")
+    assert pw_has(pdf, "/Type /Catalog")
+    assert pw_has(pdf, "/Type /Pages")
+    assert pw_has(pdf, "/Count 1")
+}
+
+test "pdf page box and image dictionary" {
+    let img = blank_image(4, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let pdf = encode_pdf(img)?
+    assert pw_has(pdf, "/MediaBox [0 0 4 3]")
+    assert pw_has(pdf, "/Width 4 /Height 3")
+    assert pw_has(pdf, "/ColorSpace /DeviceRGB")
+    assert pw_has(pdf, "/BitsPerComponent 8")
+    assert pw_has(pdf, "/Length 36")
+    assert pw_has(pdf, "/Subtype /Image")
+    assert pw_has(pdf, "4 0 0 3 0 0 cm")
+}
+
+test "pdf xref offsets point at objects" {
+    let img = blank_image(2, 2, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    let pdf = encode_pdf(img)?
+    let sx = pw_find(pdf, "startxref\n")
+    assert sx < pdf.len()
+    let xref_at = pw_digits_u64(pdf, sx + 10)
+    assert xref_at < pdf.len()
+    assert pw_at(pdf, xref_at, std.bytes.of_str("xref\n0 6\n"))
+    let free = xref_at + 9
+    assert pw_at(pdf, free, std.bytes.of_str("0000000000 65535 f \n"))
+    let first = free + 20
+    for i in 0..5 {
+        let pos = first + i * 20
+        let obj_at = pw_digits_u64(pdf, pos)
+        let label = i + 1
+        let want = "${label} 0 obj\n"
+        assert pw_at(pdf, obj_at, std.bytes.of_str(want))
+        assert pw_at(pdf, pos + 10, std.bytes.of_str(" 00000 n \n"))
+    }
+}
+
+test "pdf image stream holds rgb pixels" {
+    let img = blank_image(2, 1, Rgba { r: 255, g: 128, b: 0, a: 255 })
+    let pdf = encode_pdf(img)?
+    let obj4 = pw_find(pdf, "4 0 obj")
+    assert obj4 < pdf.len()
+    let stream = pw_find(pdf, "stream\n")
+    assert stream > obj4 && stream < pdf.len()
+    let data = stream + 7
+    assert pdf[data] == 255 && pdf[data + 1] == 128 && pdf[data + 2] == 0
+    assert pdf[data + 3] == 255 && pdf[data + 4] == 128 && pdf[data + 5] == 0
+    assert pdf[data + 6] == '\n'
+}
+
+test "eps header and bounding box" {
+    let img = blank_image(4, 3, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let eps = encode_ps(img)?
+    assert pw_at(eps, 0, std.bytes.of_str("%!PS-Adobe-3.0 EPSF-3.0\n"))
+    assert pw_has(eps, "%%BoundingBox: 0 0 4 3")
+    assert pw_has(eps, "%%HiResBoundingBox: 0 0 4 3")
+    assert pw_has(eps, "%%DocumentData: Clean7Bit")
+    assert pw_has(eps, "%%LanguageLevel: 2")
+    assert pw_has(eps, "%%EndProlog")
+    assert pw_has(eps, "%%Page: 1 1")
+    assert pw_has(eps, "false 3 colorimage")
+    assert pw_has(eps, "colorimage")
+    assert pw_has(eps, "%%EOF\n")
+}
+
+test "eps hex pixel data" {
+    let img = blank_image(2, 1, Rgba { r: 255, g: 128, b: 1, a: 255 })
+    let eps = encode_ps(img)?
+    assert pw_has(eps, "FF8001FF8001")
+    let marker = "userdict begin\nDirectClassImage\n"
+    let st = pw_find(eps, marker)
+    assert st < eps.len()
+    let hex_at = st + marker.len()
+    assert pw_at(eps, hex_at, std.bytes.of_str("FF8001"))
+}
+
+test "encoders reject empty image" {
+    let img = image.Image { w: 0, h: 0, pixels: Vec.new<u8>() }
+    let pdf = try encode_pdf(img)
+    let eps = try encode_ps(img)
+    assert pdf.is_err()
+    assert eps.is_err()
+}

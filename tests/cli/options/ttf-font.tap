@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# TrueType font rendering coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 2
+
+FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+if [ -f "$FONT" ]; then
+  "$MAGICK" -size 64x24 xc:white -font "$FONT" -annotate +2+18 Hi "$TMP/ttf.ppm" >/dev/null 2>&1
+  tap_eq "TrueType annotate keeps geometry" "64x24" \
+    "$(identify -format '%wx%h' "$TMP/ttf.ppm" 2>/dev/null)"
+  "$MAGICK" -size 64x24 -font "$FONT" label:Hi "$TMP/label.ppm" >/dev/null 2>&1
+  tap_eq "TrueType label keeps geometry" "64x24" \
+    "$(identify -format '%wx%h' "$TMP/label.ppm" 2>/dev/null)"
+else
+  tap_ok "TrueType annotate keeps geometry (no system font, skipped)"
+  tap_ok "TrueType label keeps geometry (no system font, skipped)"
+fi
+
+tap_finish

@@ -1,0 +1,1927 @@
+namespace app
+
+// TrueType/OpenType (glyf-based) font parser and rasterizer. Outlines are
+// flattened from quadratic Béziers and scan-converted with 8x vertical
+// supersampling and exact horizontal coverage under the nonzero winding rule.
+
+@derive(Copy)
+struct TtfPoint {
+    x: f64
+    y: f64
+    on: bool
+}
+
+@derive(Copy)
+struct TtfCross {
+    x: f64
+    dir: i32
+}
+
+@derive(Copy)
+struct TtfTable {
+    offset: u64
+    length: u64
+}
+
+struct CffIndex {
+    base: u64
+    end: u64
+    offsets: Vec<u32>
+}
+
+@derive(Copy)
+struct CffMatrix {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+}
+
+struct CffFd {
+    local_subrs: CffIndex
+    default_width: f64
+    nominal_width: f64
+    matrix: CffMatrix
+}
+
+struct CffFont {
+    present: bool
+    charstrings: CffIndex
+    global_subrs: CffIndex
+    local_subrs: CffIndex
+    default_width: f64
+    nominal_width: f64
+    is_cid: bool
+    fds: Vec<CffFd>
+    fd_select: Vec<u16>
+}
+
+@derive(Copy)
+struct CffSeg {
+    kind: u8
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    x3: f64
+    y3: f64
+}
+
+struct CffState {
+    stack: Vec<f64>
+    transient: Vec<f64>
+    segs: Vec<CffSeg>
+    x: f64
+    y: f64
+    hint_count: u32
+    done: bool
+}
+
+@derive(Copy)
+struct CffTop {
+    charstrings: u64
+    private_size: u64
+    private_offset: u64
+    has_charstrings: bool
+    has_private: bool
+    is_cid: bool
+    ros_registry: u64
+    ros_ordering: u64
+    ros_supplement: u64
+    fd_array: u64
+    has_fd_array: bool
+    fd_select: u64
+    has_fd_select: bool
+    matrix: CffMatrix
+}
+
+@derive(Copy)
+struct CffPrivate {
+    subrs: u64
+    has_subrs: bool
+    default_width: f64
+    nominal_width: f64
+}
+
+@derive(Copy)
+struct CffFdDict {
+    private_size: u64
+    private_offset: u64
+    has_private: bool
+    matrix: CffMatrix
+    has_matrix: bool
+}
+
+struct TtfFont {
+    pub units_per_em: u32
+    pub ascent: i32
+    pub descent: i32
+    pub glyph_count: u32
+    data: Vec<u8>
+    glyf_offset: u64
+    glyf_length: u64
+    loca: Vec<u32>
+    advances: Vec<u32>
+    cmap: Map<u32, u32>
+    cff: CffFont
+}
+
+fn ttf_read_u8(data: [u8], at: u64) -> u8 fails { Error } {
+    if at + 1 > data.len() { fail .Malformed }
+    data[at]
+}
+
+fn ttf_read_u16(data: [u8], at: u64) -> u16 fails { Error } {
+    if at + 2 > data.len() { fail .Malformed }
+    (data[at].to_u16() << 8) | data[at + 1].to_u16()
+}
+
+fn ttf_read_i16(data: [u8], at: u64) -> i32 fails { Error } {
+    let v = ttf_read_u16(data, at)?
+    if v >= 0x8000 { v.to_i32() - 65536 } else { v.to_i32() }
+}
+
+fn ttf_read_i8(data: [u8], at: u64) -> i32 fails { Error } {
+    let v = ttf_read_u8(data, at)?
+    if v >= 0x80 { v.to_i32() - 256 } else { v.to_i32() }
+}
+
+fn ttf_read_u32(data: [u8], at: u64) -> u32 fails { Error } {
+    if at + 4 > data.len() { fail .Malformed }
+    (data[at].to_u32() << 24) |
+        (data[at + 1].to_u32() << 16) |
+        (data[at + 2].to_u32() << 8) |
+        data[at + 3].to_u32()
+}
+
+fn ttf_table_in_bounds(data: [u8], table: TtfTable) -> bool {
+    if table.length == 0 { return false }
+    if table.offset > data.len() { return false }
+    table.length <= data.len() - table.offset
+}
+
+fn ttf_cmap_format4(data: [u8], abs: u64, num_glyphs: u32) -> Map<u32, u32> fails { Error } {
+    let map: Map<u32, u32> = Map.new<u32, u32>()
+    let length = ttf_read_u16(data, abs + 2)?.to_u64()
+    if length < 16 || abs + length > data.len() { fail .Malformed }
+    let seg_x2 = ttf_read_u16(data, abs + 6)?.to_u64()
+    if seg_x2 == 0 || seg_x2 % 2 != 0 { fail .Malformed }
+    let seg_count = seg_x2 / 2
+    let end_codes = abs + 14
+    let start_codes = end_codes + seg_count * 2 + 2
+    let deltas = start_codes + seg_count * 2
+    let range_offsets = deltas + seg_count * 2
+    if range_offsets + seg_count * 2 > abs + length { fail .Malformed }
+    let s: u64 = 0
+    while s < seg_count {
+        let start = ttf_read_u16(data, start_codes + s * 2)?.to_u32()
+        let end = ttf_read_u16(data, end_codes + s * 2)?.to_u32()
+        let delta = ttf_read_i16(data, deltas + s * 2)?
+        let range_off = ttf_read_u16(data, range_offsets + s * 2)?.to_u64()
+        if start <= end {
+            let c = start
+            while c <= end {
+                if c != 0xFFFF {
+                    let gid: u32 = 0
+                    if range_off == 0 {
+                        let val = (c.to_i64() + delta.to_i64()) & 0xFFFF
+                        gid = val.to_u32()
+                    } else {
+                        let addr = range_offsets + s * 2 + range_off + (c - start).to_u64() * 2
+                        if addr + 2 > abs + length { fail .Malformed }
+                        let raw = ttf_read_u16(data, addr)?.to_u32()
+                        if raw != 0 {
+                            let val = (raw.to_i64() + delta.to_i64()) & 0xFFFF
+                            gid = val.to_u32()
+                        }
+                    }
+                    if gid != 0 && gid < num_glyphs {
+                        map.insert(c, gid)
+                    }
+                }
+                c += 1
+            }
+        }
+        s += 1
+    }
+    map
+}
+
+fn ttf_cmap_format12(data: [u8], abs: u64, num_glyphs: u32) -> Map<u32, u32> fails { Error } {
+    let map: Map<u32, u32> = Map.new<u32, u32>()
+    let length = ttf_read_u32(data, abs + 4)?.to_u64()
+    if length < 16 || abs + length > data.len() { fail .Malformed }
+    let ngroups = ttf_read_u32(data, abs + 12)?.to_u64()
+    if ngroups > 65536 { fail .Malformed }
+    let total: u64 = 0
+    let gi: u64 = 0
+    while gi < ngroups {
+        let rec = abs + 16 + gi * 12
+        if rec + 12 > abs + length { fail .Malformed }
+        let start = ttf_read_u32(data, rec)?
+        let end = ttf_read_u32(data, rec + 4)?
+        let gid0 = ttf_read_u32(data, rec + 8)?
+        if end < start || end > 0x10FFFF { fail .Malformed }
+        total += (end - start).to_u64() + 1
+        if total > 2_000_000 { fail .Malformed }
+        let c = start
+        while c <= end {
+            let gid = gid0 + (c - start)
+            if gid != 0 && gid < num_glyphs {
+                map.insert(c, gid)
+            }
+            c += 1
+        }
+        gi += 1
+    }
+    map
+}
+
+fn ttf_parse_cmap(data: [u8], base: u64, length: u64, num_glyphs: u32) -> Map<u32, u32> fails { Error } {
+    if length < 4 { fail .Malformed }
+    let n = ttf_read_u16(data, base + 2)?.to_u64()
+    let preferred12: u64 = 0
+    let preferred4: u64 = 0
+    let any12: u64 = 0
+    let any4: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let rec = base + 4 + i * 8
+        if rec + 8 > base + length || rec + 8 > data.len() { fail .Malformed }
+        let platform = ttf_read_u16(data, rec)?
+        let encoding = ttf_read_u16(data, rec + 2)?
+        let suboff = ttf_read_u32(data, rec + 4)?.to_u64()
+        let abs = base + suboff
+        if abs + 2 > data.len() { fail .Malformed }
+        let fmt = ttf_read_u16(data, abs)?
+        if fmt == 12 {
+            if any12 == 0 { any12 = abs }
+            if preferred12 == 0 && ((platform == 3 && encoding == 10) || (platform == 0 && (encoding == 4 || encoding == 6))) {
+                preferred12 = abs
+            }
+        } else if fmt == 4 {
+            if any4 == 0 { any4 = abs }
+            if preferred4 == 0 && ((platform == 3 && encoding == 1) || (platform == 0 && encoding == 3)) {
+                preferred4 = abs
+            }
+        }
+        i += 1
+    }
+    if preferred12 != 0 { return ttf_cmap_format12(data, preferred12, num_glyphs)? }
+    if preferred4 != 0 { return ttf_cmap_format4(data, preferred4, num_glyphs)? }
+    if any12 != 0 { return ttf_cmap_format12(data, any12, num_glyphs)? }
+    if any4 != 0 { return ttf_cmap_format4(data, any4, num_glyphs)? }
+    fail .Malformed
+}
+
+pub fn load_ttf(data: Vec<u8>) -> TtfFont fails { Error } {
+    let d = data.view_of()
+    if d.len() < 12 { fail .Malformed }
+    let version = ttf_read_u32(d, 0)?
+    let is_cff = version == 0x4F54544F
+    if !is_cff && version != 0x00010000 && version != 0x74727565 { fail .Malformed }
+    let num_tables = ttf_read_u16(d, 4)?.to_u64()
+    if num_tables == 0 || 12 + num_tables * 16 > d.len() { fail .Malformed }
+    let head = TtfTable { offset: 0, length: 0 }
+    let maxp = TtfTable { offset: 0, length: 0 }
+    let hhea = TtfTable { offset: 0, length: 0 }
+    let hmtx = TtfTable { offset: 0, length: 0 }
+    let cmap = TtfTable { offset: 0, length: 0 }
+    let loca = TtfTable { offset: 0, length: 0 }
+    let glyf = TtfTable { offset: 0, length: 0 }
+    let cff_table = TtfTable { offset: 0, length: 0 }
+    let t: u64 = 0
+    while t < num_tables {
+        let rec = 12 + t * 16
+        let tag = ttf_read_u32(d, rec)?
+        let offset = ttf_read_u32(d, rec + 8)?.to_u64()
+        let length = ttf_read_u32(d, rec + 12)?.to_u64()
+        let table = TtfTable { offset: offset, length: length }
+        if tag == 0x68656164 { head = table }
+        else if tag == 0x6D617870 { maxp = table }
+        else if tag == 0x68686561 { hhea = table }
+        else if tag == 0x686D7478 { hmtx = table }
+        else if tag == 0x636D6170 { cmap = table }
+        else if tag == 0x6C6F6361 { loca = table }
+        else if tag == 0x676C7966 { glyf = table }
+        else if tag == 0x43464620 { cff_table = table }
+        t += 1
+    }
+    if !ttf_table_in_bounds(d, head) || !ttf_table_in_bounds(d, maxp) ||
+        !ttf_table_in_bounds(d, hhea) || !ttf_table_in_bounds(d, hmtx) ||
+        !ttf_table_in_bounds(d, cmap) {
+        fail .Malformed
+    }
+    if is_cff {
+        if !ttf_table_in_bounds(d, cff_table) { fail .Malformed }
+    } else {
+        if !ttf_table_in_bounds(d, loca) || !ttf_table_in_bounds(d, glyf) { fail .Malformed }
+    }
+    if head.length < 54 || maxp.length < 6 || hhea.length < 36 { fail .Malformed }
+    let units_per_em = ttf_read_u16(d, head.offset + 18)?.to_u32()
+    if units_per_em < 16 || units_per_em > 16384 { fail .Malformed }
+    let index_to_loc = ttf_read_i16(d, head.offset + 50)?
+    if !is_cff && index_to_loc != 0 && index_to_loc != 1 { fail .Malformed }
+    let glyph_count = ttf_read_u16(d, maxp.offset + 4)?.to_u32()
+    if glyph_count == 0 { fail .Malformed }
+    let ascent = ttf_read_i16(d, hhea.offset + 4)?
+    let descent = ttf_read_i16(d, hhea.offset + 6)?
+    let num_hmetrics = ttf_read_u16(d, hhea.offset + 34)?.to_u32()
+    if num_hmetrics == 0 || num_hmetrics > glyph_count { fail .Malformed }
+    if hmtx.length < num_hmetrics.to_u64() * 4 { fail .Malformed }
+    let advances: Vec<u32> = Vec.with_capacity(glyph_count.to_u64())
+    let last_advance: u32 = 0
+    let g: u64 = 0
+    while g < glyph_count.to_u64() {
+        if g < num_hmetrics.to_u64() {
+            last_advance = ttf_read_u16(d, hmtx.offset + g * 4)?.to_u32()
+        }
+        advances.push(last_advance)
+        g += 1
+    }
+    let loca_offsets: Vec<u32> = Vec.new<u32>()
+    if !is_cff {
+        let loca_entry: u64 = if index_to_loc == 0 { 2 } else { 4 }
+        if (glyph_count.to_u64() + 1) * loca_entry > loca.length { fail .Malformed }
+        let previous: u32 = 0
+        let li: u64 = 0
+        while li <= glyph_count.to_u64() {
+            let raw: u32 = if index_to_loc == 0 {
+                ttf_read_u16(d, loca.offset + li * 2)?.to_u32() * 2
+            } else {
+                ttf_read_u32(d, loca.offset + li * 4)?
+            }
+            if raw < previous || raw.to_u64() > glyf.length { fail .Malformed }
+            loca_offsets.push(raw)
+            previous = raw
+            li += 1
+        }
+    }
+    let glyph_map = ttf_parse_cmap(d, cmap.offset, cmap.length, glyph_count)?
+    let cff = if is_cff {
+        cff_parse(d, cff_table.offset, cff_table.length, glyph_count)?
+    } else {
+        CffFont {
+            present: false,
+            charstrings: CffIndex { base: 0, end: 0, offsets: Vec.new<u32>() },
+            global_subrs: CffIndex { base: 0, end: 0, offsets: Vec.new<u32>() },
+            local_subrs: CffIndex { base: 0, end: 0, offsets: Vec.new<u32>() },
+            default_width: 0.0,
+            nominal_width: 0.0,
+            is_cid: false,
+            fds: Vec.new<CffFd>(),
+            fd_select: Vec.new<u16>(),
+        }
+    }
+    TtfFont {
+        units_per_em: units_per_em,
+        ascent: ascent,
+        descent: descent,
+        glyph_count: glyph_count,
+        data: data.clone(),
+        glyf_offset: glyf.offset,
+        glyf_length: glyf.length,
+        loca: move loca_offsets,
+        advances: move advances,
+        cmap: move glyph_map,
+        cff: move cff,
+    }
+}
+
+fn cff_read_offset(data: [u8], at: u64, size: u64) -> u32 fails { Error } {
+    if size < 1 || size > 4 { fail .Malformed }
+    if at + size > data.len() { fail .Malformed }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < size {
+        v = (v << 8) | data[at + i].to_u64()
+        i += 1
+    }
+    v.to_u32()
+}
+
+fn cff_index_parse(data: [u8], at: u64, limit: u64) -> CffIndex fails { Error } {
+    if at + 2 > limit || at + 2 > data.len() { fail .Malformed }
+    let count = ttf_read_u16(data, at)?.to_u64()
+    if count == 0 {
+        return CffIndex { base: at + 2, end: at + 2, offsets: Vec.new<u32>() }
+    }
+    if at + 3 > limit || at + 3 > data.len() { fail .Malformed }
+    let off_size = data[at + 2].to_u64()
+    if off_size < 1 || off_size > 4 { fail .Malformed }
+    let offsets_at = at + 3
+    let header_end = offsets_at + (count + 1) * off_size
+    if header_end > limit || header_end > data.len() { fail .Malformed }
+    let offsets: Vec<u32> = Vec.with_capacity(count + 1)
+    let prev: u32 = 0
+    let i: u64 = 0
+    while i <= count {
+        let raw = cff_read_offset(data, offsets_at + i * off_size, off_size)?
+        if i > 0 && raw < prev { fail .Malformed }
+        offsets.push(raw)
+        prev = raw
+        i += 1
+    }
+    if prev < 1 { fail .Malformed }
+    let base = header_end - 1
+    let end = base + prev.to_u64()
+    if end > limit || end > data.len() { fail .Malformed }
+    CffIndex { base: base, end: end, offsets: offsets }
+}
+
+fn cff_index_count(index: view CffIndex) -> u64 {
+    if index.offsets.len() == 0 { 0 } else { index.offsets.len() - 1 }
+}
+
+fn cff_index_entry(index: view CffIndex, i: u64) -> (u64, u64) fails { Error } {
+    if index.offsets.len() == 0 || i + 1 >= index.offsets.len() { fail .Malformed }
+    let s = index.base + index.offsets[i].to_u64()
+    let e = index.base + index.offsets[i + 1].to_u64()
+    if e < s { fail .Malformed }
+    (s, e)
+}
+
+fn cff_i32_to_f64(raw: u32) -> f64 {
+    let v = raw.to_i64()
+    let s = if v >= 2147483648 { v - 4294967296 } else { v }
+    s.to_f64()
+}
+
+fn cff_fixed_to_f64(raw: u32) -> f64 {
+    cff_i32_to_f64(raw) / 65536.0
+}
+
+fn cff_dict_number(data: [u8], at: u64, end: u64, mut stack: Vec<f64>) -> u64 fails { Error } {
+    if at >= end || at >= data.len() { fail .Malformed }
+    let b0 = data[at].to_i32()
+    if b0 == 28 {
+        if at + 3 > end { fail .Malformed }
+        stack.push(ttf_read_i16(data, at + 1)?.to_f64())
+        return at + 3
+    }
+    if b0 == 29 {
+        if at + 5 > end { fail .Malformed }
+        stack.push(cff_i32_to_f64(ttf_read_u32(data, at + 1)?))
+        return at + 5
+    }
+    if b0 == 30 {
+        let p = at + 1
+        let mantissa: f64 = 0.0
+        let decimals: i32 = 0
+        let exponent: i32 = 0
+        let exp_neg: bool = false
+        let in_exp: bool = false
+        let decimal: bool = false
+        let neg: bool = false
+        let done: bool = false
+        while p < end && !done {
+            let byte = data[p]
+            p += 1
+            let k: u32 = 0
+            while k < 2 && !done {
+                let nib = if k == 0 { byte >> 4 } else { byte & 0x0F }
+                if nib <= 9 {
+                    if in_exp {
+                        exponent = exponent * 10 + nib.to_i32()
+                    } else {
+                        mantissa = mantissa * 10.0 + nib.to_f64()
+                        if decimal { decimals += 1 }
+                    }
+                } else if nib == 10 {
+                    decimal = true
+                } else if nib == 11 {
+                    in_exp = true
+                } else if nib == 12 {
+                    in_exp = true
+                    exp_neg = true
+                } else if nib == 14 {
+                    neg = true
+                } else if nib == 15 {
+                    done = true
+                }
+                k += 1
+            }
+            if p - at > 64 { done = true }
+        }
+        let e = (if exp_neg { -exponent } else { exponent }) - decimals
+        let v = mantissa
+        if e < 0 {
+            let n = -e
+            let j: i32 = 0
+            while j < n {
+                v = v / 10.0
+                j += 1
+            }
+        } else {
+            let j: i32 = 0
+            while j < e {
+                v = v * 10.0
+                j += 1
+            }
+        }
+        stack.push(if neg { -v } else { v })
+        return p
+    }
+    if b0 >= 32 && b0 <= 246 {
+        stack.push((b0 - 139).to_f64())
+        return at + 1
+    }
+    if b0 >= 247 && b0 <= 250 {
+        if at + 2 > end { fail .Malformed }
+        let b1 = data[at + 1].to_i32()
+        stack.push(((b0 - 247) * 256 + b1 + 108).to_f64())
+        return at + 2
+    }
+    if b0 >= 251 && b0 <= 254 {
+        if at + 2 > end { fail .Malformed }
+        let b1 = data[at + 1].to_i32()
+        stack.push((-(b0 - 251) * 256 - b1 - 108).to_f64())
+        return at + 2
+    }
+    if b0 == 255 {
+        if at + 5 > end { fail .Malformed }
+        stack.push(cff_fixed_to_f64(ttf_read_u32(data, at + 1)?))
+        return at + 5
+    }
+    fail .Malformed
+}
+
+fn cff_value_u64(v: f64) -> u64 fails { Error } {
+    if v < 0.0 || v > 4294967295.0 { fail .Malformed }
+    v.to_u64()
+}
+
+fn cff_default_matrix() -> CffMatrix {
+    CffMatrix { a: 0.001, b: 0.0, c: 0.0, d: 0.001, e: 0.0, f: 0.0 }
+}
+
+fn cff_matrix_from_stack(stack: [f64]) -> CffMatrix {
+    if stack.len() < 6 {
+        return cff_default_matrix()
+    }
+    CffMatrix {
+        a: stack[stack.len() - 6],
+        b: stack[stack.len() - 5],
+        c: stack[stack.len() - 4],
+        d: stack[stack.len() - 3],
+        e: stack[stack.len() - 2],
+        f: stack[stack.len() - 1],
+    }
+}
+
+fn cff_top_dict(data: [u8], start: u64, end: u64) -> CffTop fails { Error } {
+    let stack: Vec<f64> = Vec.new<f64>()
+    let out = CffTop {
+        charstrings: 0,
+        private_size: 0,
+        private_offset: 0,
+        has_charstrings: false,
+        has_private: false,
+        is_cid: false,
+        ros_registry: 0,
+        ros_ordering: 0,
+        ros_supplement: 0,
+        fd_array: 0,
+        has_fd_array: false,
+        fd_select: 0,
+        has_fd_select: false,
+        matrix: cff_default_matrix(),
+    }
+    let at = start
+    while at < end {
+        let b0 = data[at].to_i32()
+        if (b0 >= 32 && b0 <= 254) || b0 == 28 || b0 == 29 || b0 == 30 {
+            at = cff_dict_number(data, at, end, mut stack)?
+            continue
+        }
+        let op: u16 = 0
+        if b0 == 12 {
+            if at + 2 > end { fail .Malformed }
+            op = 0x0C00 | data[at + 1].to_u16()
+            at += 2
+        } else if b0 >= 0 && b0 <= 21 {
+            op = b0.to_u16()
+            at += 1
+        } else {
+            fail .Malformed
+        }
+        if op == 17 && stack.len() >= 1 {
+            out.charstrings = cff_value_u64(stack[stack.len() - 1])?
+            out.has_charstrings = true
+        } else if op == 18 && stack.len() >= 2 {
+            out.private_size = cff_value_u64(stack[stack.len() - 2])?
+            out.private_offset = cff_value_u64(stack[stack.len() - 1])?
+            out.has_private = true
+        } else if op == 0x0C1E {
+            if stack.len() < 3 { fail .Malformed }
+            out.is_cid = true
+            out.ros_registry = cff_value_u64(stack[stack.len() - 3])?
+            out.ros_ordering = cff_value_u64(stack[stack.len() - 2])?
+            out.ros_supplement = cff_value_u64(stack[stack.len() - 1])?
+        } else if op == 0x0C24 && stack.len() >= 1 {
+            out.fd_array = cff_value_u64(stack[stack.len() - 1])?
+            out.has_fd_array = true
+        } else if op == 0x0C25 && stack.len() >= 1 {
+            out.fd_select = cff_value_u64(stack[stack.len() - 1])?
+            out.has_fd_select = true
+        } else if op == 0x0C07 && stack.len() >= 6 {
+            out.matrix = cff_matrix_from_stack(stack.view_of())
+        }
+        stack.clear()
+    }
+    out
+}
+
+fn cff_private_dict(data: [u8], start: u64, end: u64) -> CffPrivate fails { Error } {
+    let stack: Vec<f64> = Vec.new<f64>()
+    let out = CffPrivate {
+        subrs: 0,
+        has_subrs: false,
+        default_width: 0.0,
+        nominal_width: 0.0,
+    }
+    let at = start
+    while at < end {
+        let b0 = data[at].to_i32()
+        if (b0 >= 32 && b0 <= 254) || b0 == 28 || b0 == 29 || b0 == 30 {
+            at = cff_dict_number(data, at, end, mut stack)?
+            continue
+        }
+        let op: u16 = 0
+        if b0 == 12 {
+            if at + 2 > end { fail .Malformed }
+            op = 0x0C00 | data[at + 1].to_u16()
+            at += 2
+        } else if b0 >= 0 && b0 <= 21 {
+            op = b0.to_u16()
+            at += 1
+        } else {
+            fail .Malformed
+        }
+        if op == 19 && stack.len() >= 1 {
+            out.subrs = cff_value_u64(stack[stack.len() - 1])?
+            out.has_subrs = true
+        } else if op == 20 && stack.len() >= 1 {
+            out.default_width = stack[stack.len() - 1]
+        } else if op == 21 && stack.len() >= 1 {
+            out.nominal_width = stack[stack.len() - 1]
+        }
+        stack.clear()
+    }
+    out
+}
+
+fn cff_fd_dict(data: [u8], start: u64, end: u64) -> CffFdDict fails { Error } {
+    let stack: Vec<f64> = Vec.new<f64>()
+    let out = CffFdDict {
+        private_size: 0,
+        private_offset: 0,
+        has_private: false,
+        matrix: cff_default_matrix(),
+        has_matrix: false,
+    }
+    let at = start
+    while at < end {
+        let b0 = data[at].to_i32()
+        if (b0 >= 32 && b0 <= 254) || b0 == 28 || b0 == 29 || b0 == 30 {
+            at = cff_dict_number(data, at, end, mut stack)?
+            continue
+        }
+        let op: u16 = 0
+        if b0 == 12 {
+            if at + 2 > end { fail .Malformed }
+            op = 0x0C00 | data[at + 1].to_u16()
+            at += 2
+        } else if b0 >= 0 && b0 <= 21 {
+            op = b0.to_u16()
+            at += 1
+        } else {
+            fail .Malformed
+        }
+        if op == 18 && stack.len() >= 2 {
+            out.private_size = cff_value_u64(stack[stack.len() - 2])?
+            out.private_offset = cff_value_u64(stack[stack.len() - 1])?
+            out.has_private = true
+        } else if op == 0x0C07 && stack.len() >= 6 {
+            out.matrix = cff_matrix_from_stack(stack.view_of())
+            out.has_matrix = true
+        }
+        stack.clear()
+    }
+    out
+}
+
+fn cff_fd_select(data: [u8], abs: u64, limit: u64, glyph_count: u32) -> Vec<u16> fails { Error } {
+    if abs >= limit || abs >= data.len() { fail .Malformed }
+    let fmt = data[abs]
+    let out: Vec<u16> = Vec.with_capacity(glyph_count.to_u64())
+    if fmt == 0 {
+        let end = abs + 1 + glyph_count.to_u64()
+        if end > limit || end > data.len() { fail .Malformed }
+        let i: u64 = 0
+        while i < glyph_count.to_u64() {
+            out.push(data[abs + 1 + i].to_u16())
+            i += 1
+        }
+        return out
+    }
+    if fmt == 3 {
+        if abs + 3 > limit || abs + 3 > data.len() { fail .Malformed }
+        let nranges = ttf_read_u16(data, abs + 1)?.to_u64()
+        if nranges == 0 { fail .Malformed }
+        let recs_at = abs + 3
+        let sentinel_at = recs_at + nranges * 3
+        if sentinel_at + 2 > limit || sentinel_at + 2 > data.len() { fail .Malformed }
+        let sentinel = ttf_read_u16(data, sentinel_at)?.to_u64()
+        if sentinel < glyph_count.to_u64() { fail .Malformed }
+        let r: u64 = 0
+        while r < nranges {
+            let first = ttf_read_u16(data, recs_at + r * 3)?.to_u64()
+            let fd = data[recs_at + r * 3 + 2].to_u16()
+            let next = if r + 1 < nranges {
+                ttf_read_u16(data, recs_at + (r + 1) * 3)?.to_u64()
+            } else {
+                sentinel
+            }
+            if next < first { fail .Malformed }
+            if r == 0 && first != 0 { fail .Malformed }
+            let g = first
+            while g < next && g < glyph_count.to_u64() {
+                out.push(fd)
+                g += 1
+            }
+            r += 1
+        }
+        if out.len() < glyph_count.to_u64() { fail .Malformed }
+        return out
+    }
+    fail .Unsupported
+}
+
+fn cff_parse(data: [u8], base: u64, length: u64, glyph_count: u32) -> CffFont fails { Error } {
+    if length < 4 || base + length > data.len() { fail .Malformed }
+    if data[base] != 1 { fail .Unsupported }
+    let hdr_size = data[base + 2].to_u64()
+    if hdr_size < 4 || base + hdr_size > base + length { fail .Malformed }
+    let limit = base + length
+    let name_index = cff_index_parse(data, base + hdr_size, limit)?
+    let top_index = cff_index_parse(data, name_index.end, limit)?
+    let string_index = cff_index_parse(data, top_index.end, limit)?
+    let gsubrs = cff_index_parse(data, string_index.end, limit)?
+    if cff_index_count(top_index) == 0 { fail .Malformed }
+    let (ts, te) = cff_index_entry(top_index, 0)?
+    let top = cff_top_dict(data, ts, te)?
+    if !top.has_charstrings { fail .Malformed }
+    let cs_abs = base + top.charstrings
+    if cs_abs >= limit { fail .Malformed }
+    let charstrings = cff_index_parse(data, cs_abs, limit)?
+    if cff_index_count(charstrings) < glyph_count.to_u64() { fail .Malformed }
+    if top.is_cid {
+        if !top.has_fd_array || !top.has_fd_select { fail .Malformed }
+        let fda_abs = base + top.fd_array
+        if fda_abs >= limit { fail .Malformed }
+        let fd_index = cff_index_parse(data, fda_abs, limit)?
+        let fd_count = cff_index_count(fd_index)
+        if fd_count == 0 { fail .Malformed }
+        let fds: Vec<CffFd> = Vec.with_capacity(fd_count)
+        let fi: u64 = 0
+        while fi < fd_count {
+            let (fs, fe) = cff_index_entry(fd_index, fi)?
+            let fd_dict = cff_fd_dict(data, fs, fe)?
+            if !fd_dict.has_private { fail .Malformed }
+            let p_abs = base + fd_dict.private_offset
+            if p_abs + fd_dict.private_size > limit { fail .Malformed }
+            let pdict = cff_private_dict(data, p_abs, p_abs + fd_dict.private_size)?
+            let local = if pdict.has_subrs {
+                let subrs_abs = p_abs + pdict.subrs
+                if subrs_abs >= limit { fail .Malformed }
+                cff_index_parse(data, subrs_abs, limit)?
+            } else {
+                CffIndex { base: 0, end: 0, offsets: Vec.new<u32>() }
+            }
+            let matrix = if fd_dict.has_matrix { fd_dict.matrix } else { top.matrix }
+            fds.push(CffFd {
+                local_subrs: local,
+                default_width: pdict.default_width,
+                nominal_width: pdict.nominal_width,
+                matrix: matrix,
+            })
+            fi += 1
+        }
+        let fds_abs = base + top.fd_select
+        if fds_abs >= limit { fail .Malformed }
+        let selections = cff_fd_select(data, fds_abs, limit, glyph_count)?
+        let si: u64 = 0
+        while si < selections.len() {
+            if selections[si].to_u64() >= fd_count { fail .Malformed }
+            si += 1
+        }
+        return CffFont {
+            present: true,
+            charstrings: charstrings,
+            global_subrs: gsubrs,
+            local_subrs: CffIndex { base: 0, end: 0, offsets: Vec.new<u32>() },
+            default_width: 0.0,
+            nominal_width: 0.0,
+            is_cid: true,
+            fds: move fds,
+            fd_select: move selections,
+        }
+    }
+    if !top.has_private { fail .Malformed }
+    let priv_abs = base + top.private_offset
+    if priv_abs + top.private_size > limit { fail .Malformed }
+    let priv_dict = cff_private_dict(data, priv_abs, priv_abs + top.private_size)?
+    let local = if priv_dict.has_subrs {
+        let subrs_abs = priv_abs + priv_dict.subrs
+        if subrs_abs >= limit { fail .Malformed }
+        cff_index_parse(data, subrs_abs, limit)?
+    } else {
+        CffIndex { base: 0, end: 0, offsets: Vec.new<u32>() }
+    }
+    CffFont {
+        present: true,
+        charstrings: charstrings,
+        global_subrs: gsubrs,
+        local_subrs: local,
+        default_width: priv_dict.default_width,
+        nominal_width: priv_dict.nominal_width,
+        is_cid: false,
+        fds: Vec.new<CffFd>(),
+        fd_select: Vec.new<u16>(),
+    }
+}
+
+fn cff_push(mut st: CffState, v: f64) fails { Error } {
+    if st.stack.len() >= 96 { fail .Malformed }
+    st.stack.push(v)
+}
+
+fn cff_pop(mut st: CffState) -> f64 fails { Error } {
+    if st.stack.is_empty() { fail .Malformed }
+    st.stack.pop() ?? 0.0
+}
+
+fn cff_take_args(mut st: CffState) -> Vec<f64> {
+    let n = st.stack.len()
+    let args: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        args.push(st.stack[i])
+        i += 1
+    }
+    st.stack.clear()
+    args
+}
+
+fn cff_subr_bias(count: u64) -> i64 {
+    if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+}
+
+fn cff_add_line(mut st: CffState, dx: f64, dy: f64) {
+    st.x += dx
+    st.y += dy
+    st.segs.push(CffSeg { kind: 0, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: st.x, y3: st.y })
+}
+
+fn cff_add_cubic(mut st: CffState, dx1: f64, dy1: f64, dx2: f64, dy2: f64, dx3: f64, dy3: f64) {
+    let c1x = st.x + dx1
+    let c1y = st.y + dy1
+    let c2x = c1x + dx2
+    let c2y = c1y + dy2
+    st.x = c2x + dx3
+    st.y = c2y + dy3
+    st.segs.push(CffSeg { kind: 1, x1: c1x, y1: c1y, x2: c2x, y2: c2y, x3: st.x, y3: st.y })
+}
+
+fn cff_move_to(mut st: CffState, dx: f64, dy: f64) {
+    st.x += dx
+    st.y += dy
+    st.segs.push(CffSeg { kind: 2, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, x3: st.x, y3: st.y })
+}
+
+fn cff_apply_operator(font: view TtfFont, fd: u32, op: u16, depth: u32, mut st: CffState) -> u64 fails { Error } {
+    if op == 1 || op == 3 || op == 18 || op == 23 {
+        let args = cff_take_args(mut st)
+        let count = if args.len() % 2 == 1 { (args.len() - 1) / 2 } else { args.len() / 2 }
+        st.hint_count += count.to_u32()
+        return 0
+    }
+    if op == 19 || op == 20 {
+        let args = cff_take_args(mut st)
+        let count = if args.len() % 2 == 1 { (args.len() - 1) / 2 } else { args.len() / 2 }
+        st.hint_count += count.to_u32()
+        let bytes = (st.hint_count + 7) / 8
+        return bytes.to_u64()
+    }
+    if op == 4 {
+        let args = cff_take_args(mut st)
+        if args.len() < 1 { fail .Malformed }
+        cff_move_to(mut st, 0.0, args[args.len() - 1])
+        return 0
+    }
+    if op == 21 {
+        let args = cff_take_args(mut st)
+        if args.len() < 2 { fail .Malformed }
+        cff_move_to(mut st, args[args.len() - 2], args[args.len() - 1])
+        return 0
+    }
+    if op == 22 {
+        let args = cff_take_args(mut st)
+        if args.len() < 1 { fail .Malformed }
+        cff_move_to(mut st, args[args.len() - 1], 0.0)
+        return 0
+    }
+    if op == 5 {
+        let args = cff_take_args(mut st)
+        if args.len() < 2 || args.len() % 2 != 0 { fail .Malformed }
+        let i: u64 = 0
+        while i + 1 < args.len() {
+            cff_add_line(mut st, args[i], args[i + 1])
+            i += 2
+        }
+        return 0
+    }
+    if op == 6 || op == 7 {
+        let args = cff_take_args(mut st)
+        if args.len() < 1 { fail .Malformed }
+        let horizontal: bool = op == 6
+        let i: u64 = 0
+        while i < args.len() {
+            if horizontal {
+                cff_add_line(mut st, args[i], 0.0)
+            } else {
+                cff_add_line(mut st, 0.0, args[i])
+            }
+            horizontal = !horizontal
+            i += 1
+        }
+        return 0
+    }
+    if op == 8 {
+        let args = cff_take_args(mut st)
+        if args.len() < 6 || args.len() % 6 != 0 { fail .Malformed }
+        let i: u64 = 0
+        while i + 5 < args.len() {
+            cff_add_cubic(mut st, args[i], args[i + 1], args[i + 2], args[i + 3], args[i + 4], args[i + 5])
+            i += 6
+        }
+        return 0
+    }
+    if op == 24 {
+        let args = cff_take_args(mut st)
+        if args.len() < 8 || (args.len() - 2) % 6 != 0 { fail .Malformed }
+        let i: u64 = 0
+        while i + 5 < args.len() - 2 {
+            cff_add_cubic(mut st, args[i], args[i + 1], args[i + 2], args[i + 3], args[i + 4], args[i + 5])
+            i += 6
+        }
+        cff_add_line(mut st, args[args.len() - 2], args[args.len() - 1])
+        return 0
+    }
+    if op == 25 {
+        let args = cff_take_args(mut st)
+        if args.len() < 8 || (args.len() - 6) % 2 != 0 { fail .Malformed }
+        let i: u64 = 0
+        while i + 1 < args.len() - 6 {
+            cff_add_line(mut st, args[i], args[i + 1])
+            i += 2
+        }
+        let k = args.len() - 6
+        cff_add_cubic(mut st, args[k], args[k + 1], args[k + 2], args[k + 3], args[k + 4], args[k + 5])
+        return 0
+    }
+    if op == 26 {
+        let args = cff_take_args(mut st)
+        if args.len() < 4 { fail .Malformed }
+        let i: u64 = if args.len() % 4 != 0 { 1 } else { 0 }
+        let first: f64 = if i == 1 { args[0] } else { 0.0 }
+        while i + 3 < args.len() {
+            cff_add_cubic(mut st, first, args[i], args[i + 1], args[i + 2], 0.0, args[i + 3])
+            first = 0.0
+            i += 4
+        }
+        return 0
+    }
+    if op == 27 {
+        let args = cff_take_args(mut st)
+        if args.len() < 4 { fail .Malformed }
+        let i: u64 = if args.len() % 4 != 0 { 1 } else { 0 }
+        let first: f64 = if i == 1 { args[0] } else { 0.0 }
+        while i + 3 < args.len() {
+            cff_add_cubic(mut st, args[i], first, args[i + 1], args[i + 2], args[i + 3], 0.0)
+            first = 0.0
+            i += 4
+        }
+        return 0
+    }
+    if op == 30 || op == 31 {
+        let args = cff_take_args(mut st)
+        if args.len() < 4 { fail .Malformed }
+        let horizontal: bool = op == 31
+        let i: u64 = 0
+        while args.len() - i >= 4 {
+            let last: f64 = if args.len() - i == 5 { args[i + 4] } else { 0.0 }
+            if horizontal {
+                cff_add_cubic(mut st, args[i], 0.0, args[i + 1], args[i + 2], last, args[i + 3])
+            } else {
+                cff_add_cubic(mut st, 0.0, args[i], args[i + 1], args[i + 2], args[i + 3], last)
+            }
+            horizontal = !horizontal
+            i += 4
+        }
+        return 0
+    }
+    if op == 0x0C22 {
+        let args = cff_take_args(mut st)
+        if args.len() < 7 { fail .Malformed }
+        cff_add_cubic(mut st, args[0], 0.0, args[1], args[2], args[3], 0.0)
+        cff_add_cubic(mut st, args[4], 0.0, args[5], -args[2], args[6], 0.0)
+        return 0
+    }
+    if op == 0x0C23 {
+        let args = cff_take_args(mut st)
+        if args.len() < 13 { fail .Malformed }
+        cff_add_cubic(mut st, args[0], args[1], args[2], args[3], args[4], args[5])
+        cff_add_cubic(mut st, args[6], args[7], args[8], args[9], args[10], args[11])
+        return 0
+    }
+    if op == 0x0C24 {
+        let args = cff_take_args(mut st)
+        if args.len() < 9 { fail .Malformed }
+        cff_add_cubic(mut st, args[0], args[1], args[2], args[3], args[4], 0.0)
+        cff_add_cubic(mut st, args[5], 0.0, args[6], args[7], args[8], -(args[1] + args[3] + args[7]))
+        return 0
+    }
+    if op == 0x0C25 {
+        let args = cff_take_args(mut st)
+        if args.len() < 11 { fail .Malformed }
+        let dx = args[0] + args[2] + args[4] + args[6] + args[8]
+        let dy = args[1] + args[3] + args[5] + args[7] + args[9]
+        let d6 = args[10]
+        let dx6 = if std.f64.abs(dx) > std.f64.abs(dy) { d6 } else { -dx }
+        let dy6 = if std.f64.abs(dx) > std.f64.abs(dy) { -dy } else { d6 }
+        cff_add_cubic(mut st, args[0], args[1], args[2], args[3], args[4], args[5])
+        cff_add_cubic(mut st, args[6], args[7], args[8], args[9], dx6, dy6)
+        return 0
+    }
+    if op == 10 || op == 29 {
+        let num = cff_pop(mut st)?
+        let idx_f = num.to_i64()
+        if num != idx_f.to_f64() { fail .Malformed }
+        if op == 10 {
+            if font.cff.is_cid {
+                if fd.to_u64() >= font.cff.fds.len() { fail .Malformed }
+                let count = cff_index_count(font.cff.fds[fd.to_u64()].local_subrs)
+                if count == 0 { fail .Malformed }
+                let idx = idx_f + cff_subr_bias(count)
+                if idx < 0 || idx.to_u64() >= count { fail .Malformed }
+                let (s, e) = cff_index_entry(font.cff.fds[fd.to_u64()].local_subrs, idx.to_u64())?
+                cff_exec(font, fd, s, e, depth + 1, mut st)?
+            } else {
+                let count = cff_index_count(font.cff.local_subrs)
+                if count == 0 { fail .Malformed }
+                let idx = idx_f + cff_subr_bias(count)
+                if idx < 0 || idx.to_u64() >= count { fail .Malformed }
+                let (s, e) = cff_index_entry(font.cff.local_subrs, idx.to_u64())?
+                cff_exec(font, 0, s, e, depth + 1, mut st)?
+            }
+        } else {
+            let count = cff_index_count(font.cff.global_subrs)
+            if count == 0 { fail .Malformed }
+            let idx = idx_f + cff_subr_bias(count)
+            if idx < 0 || idx.to_u64() >= count { fail .Malformed }
+            let (s, e) = cff_index_entry(font.cff.global_subrs, idx.to_u64())?
+            cff_exec(font, fd, s, e, depth + 1, mut st)?
+        }
+        return 0
+    }
+    if op == 14 {
+        st.done = true
+        st.stack.clear()
+        return 0
+    }
+    if op == 0x0C03 {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        cff_push(mut st, if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 })?
+        return 0
+    }
+    if op == 0x0C04 {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        cff_push(mut st, if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 })?
+        return 0
+    }
+    if op == 0x0C05 {
+        let a = cff_pop(mut st)?
+        cff_push(mut st, if a == 0.0 { 1.0 } else { 0.0 })?
+        return 0
+    }
+    if op == 0x0C09 {
+        let a = cff_pop(mut st)?
+        cff_push(mut st, std.f64.abs(a))?
+        return 0
+    }
+    if op == 0x0C0A {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        cff_push(mut st, a + b)?
+        return 0
+    }
+    if op == 0x0C0B {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        cff_push(mut st, a - b)?
+        return 0
+    }
+    if op == 0x0C0C {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        if std.f64.abs(b) < 0.000000000001 {
+            cff_push(mut st, 0.0)?
+        } else {
+            cff_push(mut st, a / b)?
+        }
+        return 0
+    }
+    if op == 0x0C0E {
+        let a = cff_pop(mut st)?
+        cff_push(mut st, -a)?
+        return 0
+    }
+    if op == 0x0C0F {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        cff_push(mut st, if a == b { 1.0 } else { 0.0 })?
+        return 0
+    }
+    if op == 0x0C12 {
+        let _drop = cff_pop(mut st)?
+        return 0
+    }
+    if op == 0x0C14 {
+        let val = cff_pop(mut st)?
+        let idx = cff_pop(mut st)?
+        if idx < 0.0 || idx >= 32.0 { fail .Malformed }
+        st.transient[idx.to_u64()] = val
+        return 0
+    }
+    if op == 0x0C15 {
+        let idx = cff_pop(mut st)?
+        if idx < 0.0 || idx >= 32.0 { fail .Malformed }
+        cff_push(mut st, st.transient[idx.to_u64()])?
+        return 0
+    }
+    if op == 0x0C16 {
+        let v2 = cff_pop(mut st)?
+        let v1 = cff_pop(mut st)?
+        let s2 = cff_pop(mut st)?
+        let s1 = cff_pop(mut st)?
+        cff_push(mut st, if v1 <= v2 { s1 } else { s2 })?
+        return 0
+    }
+    if op == 0x0C17 {
+        cff_push(mut st, 0.5)?
+        return 0
+    }
+    if op == 0x0C18 {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        cff_push(mut st, a * b)?
+        return 0
+    }
+    if op == 0x0C1A {
+        let a = cff_pop(mut st)?
+        let b = if a > 0.0 { a } else { 0.0 }
+        cff_push(mut st, std.f64.sqrt(b))?
+        return 0
+    }
+    if op == 0x0C1B {
+        if st.stack.is_empty() { fail .Malformed }
+        let v = st.stack[st.stack.len() - 1]
+        cff_push(mut st, v)?
+        return 0
+    }
+    if op == 0x0C1C {
+        let b = cff_pop(mut st)?
+        let a = cff_pop(mut st)?
+        cff_push(mut st, b)?
+        cff_push(mut st, a)?
+        return 0
+    }
+    if op == 0x0C1D {
+        let n = cff_pop(mut st)?
+        let ni = n.to_i64()
+        if ni < 0 || ni.to_u64() >= st.stack.len() { fail .Malformed }
+        let pos = st.stack.len() - 1 - ni.to_u64()
+        let v = st.stack[pos]
+        cff_push(mut st, v)?
+        return 0
+    }
+    if op == 0x0C1E {
+        let jf = cff_pop(mut st)?
+        let nf = cff_pop(mut st)?
+        let n = nf.to_i64()
+        let j = jf.to_i64()
+        if n < 0 || n.to_u64() > st.stack.len() { fail .Malformed }
+        if n > 0 {
+            let len = st.stack.len()
+            let base = len - n.to_u64()
+            let tmp: Vec<f64> = Vec.with_capacity(n.to_u64())
+            let k: u64 = 0
+            while k < n.to_u64() {
+                tmp.push(st.stack[base + k])
+                k += 1
+            }
+            let shift = ((j % n) + n) % n
+            k = 0
+            while k < n.to_u64() {
+                st.stack[base + ((k.to_i64() + shift) % n).to_u64()] = tmp[k]
+                k += 1
+            }
+        }
+        return 0
+    }
+    st.stack.clear()
+    0
+}
+
+fn cff_exec(font: view TtfFont, fd: u32, start: u64, end: u64, depth: u32, mut st: CffState) fails { Error } {
+    if depth > 32 { fail .Malformed }
+    let d = font.data.view_of()
+    if start > end || end > d.len() { fail .Malformed }
+    let at = start
+    while at < end && !st.done {
+        let b0 = d[at].to_i32()
+        if b0 == 28 {
+            if at + 3 > end { fail .Malformed }
+            cff_push(mut st, ttf_read_i16(d, at + 1)?.to_f64())?
+            at += 3
+            continue
+        }
+        if b0 == 255 {
+            if at + 5 > end { fail .Malformed }
+            cff_push(mut st, cff_fixed_to_f64(ttf_read_u32(d, at + 1)?))?
+            at += 5
+            continue
+        }
+        if b0 >= 32 && b0 <= 246 {
+            cff_push(mut st, (b0 - 139).to_f64())?
+            at += 1
+            continue
+        }
+        if b0 >= 247 && b0 <= 250 {
+            if at + 2 > end { fail .Malformed }
+            let b1 = d[at + 1].to_i32()
+            cff_push(mut st, ((b0 - 247) * 256 + b1 + 108).to_f64())?
+            at += 2
+            continue
+        }
+        if b0 >= 251 && b0 <= 254 {
+            if at + 2 > end { fail .Malformed }
+            let b1 = d[at + 1].to_i32()
+            cff_push(mut st, (-(b0 - 251) * 256 - b1 - 108).to_f64())?
+            at += 2
+            continue
+        }
+        let op: u16 = b0.to_u16()
+        if b0 == 12 {
+            if at + 2 > end { fail .Malformed }
+            op = 0x0C00 | d[at + 1].to_u16()
+            at += 2
+        } else {
+            at += 1
+        }
+        if op == 11 { break }
+        let skip = cff_apply_operator(font, fd, op, depth, mut st)?
+        at += skip
+    }
+}
+
+fn cff_glyph_tr(font: view TtfFont, gid: u32) -> (u32, CffMatrix) fails { Error } {
+    if !font.cff.is_cid {
+        return (0, CffMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 })
+    }
+    if font.cff.fd_select.len() <= gid.to_u64() { fail .Malformed }
+    let fd = font.cff.fd_select[gid.to_u64()].to_u32()
+    if fd.to_u64() >= font.cff.fds.len() { fail .Malformed }
+    (fd, font.cff.fds[fd.to_u64()].matrix)
+}
+
+fn cff_glyph_segs(font: view TtfFont, gid: u32) -> Vec<CffSeg> fails { Error } {
+    let (start, end) = cff_index_entry(font.cff.charstrings, gid.to_u64())?
+    let (fd, matrix) = cff_glyph_tr(font, gid)?
+    let st = CffState {
+        stack: Vec.new<f64>(),
+        transient: Vec.filled(32, 0.0),
+        segs: Vec.new<CffSeg>(),
+        x: 0.0,
+        y: 0.0,
+        hint_count: 0,
+        done: false,
+    }
+    cff_exec(font, fd, start, end, 0, mut st)?
+    if font.cff.is_cid {
+        let upem = font.units_per_em.to_f64()
+        let a = matrix.a * upem
+        let b = matrix.b * upem
+        let c = matrix.c * upem
+        let d = matrix.d * upem
+        let e = matrix.e * upem
+        let f = matrix.f * upem
+        let i: u64 = 0
+        while i < st.segs.len() {
+            let seg = st.segs[i]
+            st.segs[i] = CffSeg {
+                kind: seg.kind,
+                x1: a * seg.x1 + c * seg.y1 + e,
+                y1: b * seg.x1 + d * seg.y1 + f,
+                x2: a * seg.x2 + c * seg.y2 + e,
+                y2: b * seg.x2 + d * seg.y2 + f,
+                x3: a * seg.x3 + c * seg.y3 + e,
+                y3: b * seg.x3 + d * seg.y3 + f,
+            }
+            i += 1
+        }
+    }
+    st.segs
+}
+
+fn cff_flatten_cubic(mut out: Vec<f64>, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) {
+    let dist = std.f64.hypot(bx - ax, by - ay) + std.f64.hypot(cx - bx, cy - by) + std.f64.hypot(dx - cx, dy - cy)
+    let rough = std.f64.ceil(std.f64.sqrt(dist * 3.0)).to_i64()
+    let steps = std.num.clamp(rough, 2, 64)
+    let i: i64 = 1
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        let u = 1.0 - t
+        out.push(u * u * u * ax + 3.0 * u * u * t * bx + 3.0 * u * t * t * cx + t * t * t * dx)
+        out.push(u * u * u * ay + 3.0 * u * u * t * by + 3.0 * u * t * t * cy + t * t * t * dy)
+        i += 1
+    }
+}
+
+fn cff_flatten_segs(segs: [CffSeg], pen_x: f64, baseline: f64, scale: f64) -> Vec<Vec<f64>> {
+    let polys: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    let poly: Vec<f64> = Vec.new<f64>()
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let i: u64 = 0
+    while i < segs.len() {
+        let seg = segs[i]
+        if seg.kind == 2 {
+            if poly.len() >= 4 {
+                poly.push(start_x)
+                poly.push(start_y)
+                polys.push(move poly)
+                poly = Vec.new<f64>()
+            }
+            let tx = pen_x + seg.x3 * scale
+            let ty = baseline - seg.y3 * scale
+            poly.push(tx)
+            poly.push(ty)
+            start_x = tx
+            start_y = ty
+            cx = tx
+            cy = ty
+        } else if seg.kind == 0 {
+            let tx = pen_x + seg.x3 * scale
+            let ty = baseline - seg.y3 * scale
+            poly.push(tx)
+            poly.push(ty)
+            cx = tx
+            cy = ty
+        } else {
+            let bx = pen_x + seg.x1 * scale
+            let by = baseline - seg.y1 * scale
+            let c1x = pen_x + seg.x2 * scale
+            let c1y = baseline - seg.y2 * scale
+            let dx = pen_x + seg.x3 * scale
+            let dy = baseline - seg.y3 * scale
+            cff_flatten_cubic(mut poly, cx, cy, bx, by, c1x, c1y, dx, dy)
+            cx = dx
+            cy = dy
+        }
+        i += 1
+    }
+    if poly.len() >= 4 {
+        poly.push(start_x)
+        poly.push(start_y)
+        polys.push(move poly)
+    }
+    polys
+}
+
+fn ttf_glyph_contours(font: view TtfFont, gid: u32, depth: u32) -> Vec<Vec<TtfPoint>> fails { Error } {
+    if depth > 8 { fail .Malformed }
+    let gid_u = gid.to_u64()
+    if gid >= font.glyph_count || font.loca.len() <= gid_u + 1 { fail .Malformed }
+    let start_rel = font.loca[gid_u].to_u64()
+    let end_rel = font.loca[gid_u + 1].to_u64()
+    if end_rel < start_rel || end_rel > font.glyf_length { fail .Malformed }
+    if end_rel == start_rel { return Vec.new() }
+    if end_rel - start_rel < 10 { fail .Malformed }
+    let d = font.data.view_of()
+    let start = font.glyf_offset + start_rel
+    let end = font.glyf_offset + end_rel
+    if end > d.len() { fail .Malformed }
+    let ncont = ttf_read_i16(d, start)?
+    if ncont == -1 { return ttf_parse_composite(font, start, end, depth)? }
+    if ncont < 0 { fail .Malformed }
+    let nc = ncont.to_u64()
+    if nc == 0 { return Vec.new() }
+    let at = start + 10
+    let end_pts: Vec<u32> = Vec.with_capacity(nc)
+    let ci: u64 = 0
+    while ci < nc {
+        let ep = ttf_read_u16(d, at)?.to_u32()
+        if ci > 0 && ep <= end_pts[ci - 1] { fail .Malformed }
+        end_pts.push(ep)
+        at += 2
+        ci += 1
+    }
+    let num_points = end_pts[nc - 1].to_u64() + 1
+    if num_points > 100_000 { fail .Malformed }
+    let instr_len = ttf_read_u16(d, at)?.to_u64()
+    at += 2 + instr_len
+    if at > end { fail .Malformed }
+    let flags: Vec<u8> = Vec.with_capacity(num_points)
+    let fi: u64 = 0
+    while fi < num_points {
+        let flag = ttf_read_u8(d, at)?
+        at += 1
+        flags.push(flag)
+        fi += 1
+        if (flag & 8) != 0 {
+            let repeat = ttf_read_u8(d, at)?.to_u64()
+            at += 1
+            if fi + repeat > num_points { fail .Malformed }
+            let k: u64 = 0
+            while k < repeat {
+                flags.push(flag)
+                k += 1
+            }
+            fi += repeat
+        }
+    }
+    let xs: Vec<f64> = Vec.with_capacity(num_points)
+    let x: i32 = 0
+    let pi: u64 = 0
+    while pi < num_points {
+        let flag = flags[pi]
+        if (flag & 2) != 0 {
+            let dx = ttf_read_u8(d, at)?.to_i32()
+            at += 1
+            if (flag & 16) != 0 { x += dx } else { x -= dx }
+        } else if (flag & 16) == 0 {
+            let dx = ttf_read_i16(d, at)?
+            at += 2
+            x += dx
+        }
+        xs.push(x.to_f64())
+        pi += 1
+    }
+    let ys: Vec<f64> = Vec.with_capacity(num_points)
+    let y: i32 = 0
+    pi = 0
+    while pi < num_points {
+        let flag = flags[pi]
+        if (flag & 4) != 0 {
+            let dy = ttf_read_u8(d, at)?.to_i32()
+            at += 1
+            if (flag & 32) != 0 { y += dy } else { y -= dy }
+        } else if (flag & 32) == 0 {
+            let dy = ttf_read_i16(d, at)?
+            at += 2
+            y += dy
+        }
+        ys.push(y.to_f64())
+        pi += 1
+    }
+    if at > end { fail .Malformed }
+    let contours: Vec<Vec<TtfPoint>> = Vec.with_capacity(nc)
+    let p0: u64 = 0
+    ci = 0
+    while ci < nc {
+        let pend = end_pts[ci].to_u64()
+        let contour: Vec<TtfPoint> = Vec.with_capacity(pend - p0 + 1)
+        let p = p0
+        while p <= pend {
+            contour.push(TtfPoint { x: xs[p], y: ys[p], on: (flags[p] & 1) != 0 })
+            p += 1
+        }
+        contours.push(contour)
+        p0 = pend + 1
+        ci += 1
+    }
+    contours
+}
+
+fn ttf_f2dot14(data: [u8], at: u64) -> f64 fails { Error } {
+    ttf_read_i16(data, at)?.to_f64() / 16384.0
+}
+
+fn ttf_parse_composite(font: view TtfFont, start: u64, end: u64, depth: u32) -> Vec<Vec<TtfPoint>> fails { Error } {
+    let d = font.data.view_of()
+    let contours: Vec<Vec<TtfPoint>> = Vec.new()
+    let at = start + 10
+    let more = true
+    let comps: u32 = 0
+    while more {
+        if comps >= 64 { fail .Malformed }
+        let flags = ttf_read_u16(d, at)?
+        let comp_gid = ttf_read_u16(d, at + 2)?.to_u32()
+        at += 4
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        if (flags & 1) != 0 {
+            if (flags & 2) != 0 {
+                dx = ttf_read_i16(d, at)?.to_f64()
+                dy = ttf_read_i16(d, at + 2)?.to_f64()
+            } else {
+                dx = ttf_read_u16(d, at)?.to_f64()
+                dy = ttf_read_u16(d, at + 2)?.to_f64()
+            }
+            at += 4
+        } else {
+            if (flags & 2) != 0 {
+                dx = ttf_read_i8(d, at)?.to_f64()
+                dy = ttf_read_i8(d, at + 1)?.to_f64()
+            } else {
+                dx = ttf_read_u8(d, at)?.to_f64()
+                dy = ttf_read_u8(d, at + 1)?.to_f64()
+            }
+            at += 2
+        }
+        let m00: f64 = 1.0
+        let m01: f64 = 0.0
+        let m10: f64 = 0.0
+        let m11: f64 = 1.0
+        if (flags & 8) != 0 {
+            let s = ttf_f2dot14(d, at)?
+            m00 = s
+            m11 = s
+            at += 2
+        } else if (flags & 64) != 0 {
+            m00 = ttf_f2dot14(d, at)?
+            m11 = ttf_f2dot14(d, at + 2)?
+            at += 4
+        } else if (flags & 128) != 0 {
+            m00 = ttf_f2dot14(d, at)?
+            m01 = ttf_f2dot14(d, at + 2)?
+            m10 = ttf_f2dot14(d, at + 4)?
+            m11 = ttf_f2dot14(d, at + 6)?
+            at += 8
+        }
+        if at > end { fail .Malformed }
+        let comp = ttf_glyph_contours(font, comp_gid, depth + 1)?
+        for contour in comp {
+            let transformed: Vec<TtfPoint> = Vec.with_capacity(contour.len())
+            for pt in contour {
+                transformed.push(TtfPoint {
+                    x: m00 * pt.x + m01 * pt.y + dx,
+                    y: m10 * pt.x + m11 * pt.y + dy,
+                    on: pt.on,
+                })
+            }
+            contours.push(transformed)
+        }
+        more = (flags & 0x20) != 0
+        comps += 1
+    }
+    contours
+}
+
+fn ttf_glyph_id(font: view TtfFont, ch: u32) -> u32 {
+    if font.cmap.lookup(ch) is .Some(gid) {
+        if gid < font.glyph_count { return gid }
+    }
+    0
+}
+
+fn ttf_glyph_advance(font: view TtfFont, gid: u32) -> u32 {
+    if font.glyph_count == 0 { return 0 }
+    let g = if gid < font.glyph_count { gid } else { 0 }
+    font.advances[g.to_u64()]
+}
+
+fn ttf_flatten_quad(mut out: Vec<f64>, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) {
+    let d = std.f64.hypot(bx - ax, by - ay) + std.f64.hypot(cx - bx, cy - by)
+    let rough = std.f64.ceil(std.f64.sqrt(d * 2.0)).to_i64()
+    let steps = std.num.clamp(rough, 1, 32)
+    let i: i64 = 1
+    while i <= steps {
+        let t = i.to_f64() / steps.to_f64()
+        let u = 1.0 - t
+        out.push(u * u * ax + 2.0 * u * t * bx + t * t * cx)
+        out.push(u * u * ay + 2.0 * u * t * by + t * t * cy)
+        i += 1
+    }
+}
+
+fn ttf_flatten_contour(raw: [TtfPoint], pen_x: f64, baseline: f64, scale: f64) -> Vec<f64> {
+    let n = raw.len()
+    let out: Vec<f64> = Vec.new<f64>()
+    if n < 2 { return out }
+    let pts: Vec<TtfPoint> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let p = raw[i]
+        pts.push(TtfPoint { x: pen_x + p.x * scale, y: baseline - p.y * scale, on: p.on })
+        i += 1
+    }
+    let start_idx: i64 = -1
+    i = 0
+    while i < n {
+        if pts[i].on {
+            start_idx = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    let seq: Vec<TtfPoint> = Vec.with_capacity(n + 2)
+    if start_idx < 0 {
+        let first = pts[0]
+        let last = pts[n - 1]
+        let mid = TtfPoint { x: (last.x + first.x) * 0.5, y: (last.y + first.y) * 0.5, on: true }
+        seq.push(mid)
+        let k: u64 = 0
+        while k < n {
+            seq.push(pts[k])
+            k += 1
+        }
+        seq.push(mid)
+    } else {
+        let s = start_idx.to_u64()
+        let k: u64 = 0
+        while k <= n {
+            seq.push(pts[(s + k) % n])
+            k += 1
+        }
+    }
+    out.push(seq[0].x)
+    out.push(seq[0].y)
+    let cur_x = seq[0].x
+    let cur_y = seq[0].y
+    let idx: u64 = 1
+    while idx < seq.len() {
+        let p = seq[idx]
+        if p.on {
+            out.push(p.x)
+            out.push(p.y)
+            cur_x = p.x
+            cur_y = p.y
+            idx += 1
+        } else {
+            let next = seq[idx + 1]
+            if next.on {
+                ttf_flatten_quad(mut out, cur_x, cur_y, p.x, p.y, next.x, next.y)
+                cur_x = next.x
+                cur_y = next.y
+                idx += 2
+            } else {
+                let mx = (p.x + next.x) * 0.5
+                let my = (p.y + next.y) * 0.5
+                ttf_flatten_quad(mut out, cur_x, cur_y, p.x, p.y, mx, my)
+                cur_x = mx
+                cur_y = my
+                idx += 1
+            }
+        }
+    }
+    out
+}
+
+fn ttf_blend_pixel(mut dst: [u8], w: u32, h: u32, x: i64, y: i64, color: Rgba, coverage: f64) {
+    if x < 0 || y < 0 || color.a == 0 || coverage <= 0.0 { return }
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    if x0 >= w.to_u64() || y0 >= h.to_u64() { return }
+    let cov = std.f64.clamp(coverage, 0.0, 1.0)
+    let idx = (y0 * w.to_u64() + x0) * 4
+    let sa = (color.a.to_f64() / 255.0) * cov
+    let da = dst[idx + 3].to_f64() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 {
+        dst[idx] = 0
+        dst[idx + 1] = 0
+        dst[idx + 2] = 0
+        dst[idx + 3] = 0
+        return
+    }
+    let rr = (color.r.to_f64() * sa + dst[idx].to_f64() * da * (1.0 - sa)) / out_a
+    let rg = (color.g.to_f64() * sa + dst[idx + 1].to_f64() * da * (1.0 - sa)) / out_a
+    let rb = (color.b.to_f64() * sa + dst[idx + 2].to_f64() * da * (1.0 - sa)) / out_a
+    dst[idx] = clamp_channel(rr)
+    dst[idx + 1] = clamp_channel(rg)
+    dst[idx + 2] = clamp_channel(rb)
+    dst[idx + 3] = clamp_channel(out_a * 255.0)
+}
+
+fn ttf_draw_glyph(mut dst: [u8], w: u32, h: u32, font: view TtfFont, gid: u32, pen_x: f64, baseline: f64, scale: f64, fill: Rgba) {
+    if gid >= font.glyph_count || fill.a == 0 { return }
+    let polys: Vec<Vec<f64>> = Vec.new<Vec<f64>>()
+    if font.cff.present {
+        let segs = match try cff_glyph_segs(font, gid) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        if segs.is_empty() { return }
+        let flat = cff_flatten_segs(segs.view_of(), pen_x, baseline, scale)
+        for poly in flat { polys.push(poly.clone()) }
+    } else {
+        let raw: Vec<Vec<TtfPoint>> = match try ttf_glyph_contours(font, gid, 0) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        }
+        if raw.is_empty() { return }
+        for contour in raw {
+            let flat = ttf_flatten_contour(contour.view_of(), pen_x, baseline, scale)
+            if flat.len() >= 4 { polys.push(flat) }
+        }
+    }
+    if polys.is_empty() { return }
+    let min_x: f64 = 1.0e30
+    let max_x: f64 = -1.0e30
+    let min_y: f64 = 1.0e30
+    let max_y: f64 = -1.0e30
+    for flat in polys {
+        if flat.len() >= 4 {
+            let j: u64 = 0
+            while j + 1 < flat.len() {
+                let px = flat[j]
+                let py = flat[j + 1]
+                if px < min_x { min_x = px }
+                if px > max_x { max_x = px }
+                if py < min_y { min_y = py }
+                if py > max_y { max_y = py }
+                j += 2
+            }
+        }
+    }
+    let left = std.f64.floor(min_x).to_i64()
+    let right = std.f64.ceil(max_x).to_i64()
+    let top = std.f64.floor(min_y).to_i64()
+    let bottom = std.f64.ceil(max_y).to_i64()
+    let clip_left = if left < 0 { 0 } else { left }
+    let clip_right = if right > w.to_i64() { w.to_i64() } else { right }
+    let clip_top = if top < 0 { 0 } else { top }
+    let clip_bottom = if bottom > h.to_i64() { h.to_i64() } else { bottom }
+    if clip_right <= clip_left || clip_bottom <= clip_top { return }
+    let bw = (clip_right - clip_left).to_u64()
+    let bh = (clip_bottom - clip_top).to_u64()
+    let edges: Vec<f64> = Vec.new<f64>()
+    for poly in polys {
+        let count = poly.len() / 2
+        if count < 2 { continue }
+        let k: u64 = 0
+        while k + 1 < count {
+            let ax = poly[k * 2]
+            let ay = poly[k * 2 + 1]
+            let bx = poly[(k + 1) * 2]
+            let by = poly[(k + 1) * 2 + 1]
+            if ay != by {
+                edges.push(ax)
+                edges.push(ay)
+                edges.push(bx)
+                edges.push(by)
+            }
+            k += 1
+        }
+    }
+    let edge_count = edges.len() / 4
+    if edge_count == 0 { return }
+    let ss: u64 = 8
+    let cov: Vec<f64> = Vec.filled(bw * bh, 0.0)
+    let subrows = bh * ss
+    let sy: u64 = 0
+    while sy < subrows {
+        let y = clip_top.to_f64() + (sy.to_f64() + 0.5) / ss.to_f64()
+        let crossings: Vec<TtfCross> = Vec.new<TtfCross>()
+        let e: u64 = 0
+        while e < edge_count {
+            let x0 = edges[e * 4]
+            let y0 = edges[e * 4 + 1]
+            let x1 = edges[e * 4 + 2]
+            let y1 = edges[e * 4 + 3]
+            let lo = if y0 < y1 { y0 } else { y1 }
+            let hi = if y0 < y1 { y1 } else { y0 }
+            if y >= lo && y < hi {
+                let t = (y - y0) / (y1 - y0)
+                let x = x0 + t * (x1 - x0)
+                let dir = if y1 > y0 { 1 } else { -1 }
+                crossings.push(TtfCross { x: x, dir: dir })
+            }
+            e += 1
+        }
+        if crossings.len() >= 2 {
+            crossings.sort_by(|a: TtfCross, b: TtfCross| -> std.Ordering {
+                if a.x < b.x {
+                    std.Ordering.Less
+                } else if a.x > b.x {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            })
+            let row = sy / ss
+            let winding: i32 = 0
+            let ci: u64 = 0
+            while ci + 1 < crossings.len() {
+                winding += crossings[ci].dir
+                if winding != 0 {
+                    let xa = crossings[ci].x
+                    let xb = crossings[ci + 1].x
+                    let la = std.f64.max(xa - clip_left.to_f64(), 0.0)
+                    let lb = std.f64.min(xb - clip_left.to_f64(), bw.to_f64())
+                    if lb > la {
+                        let c0 = std.f64.floor(la).to_i64()
+                        let c1 = std.f64.floor(lb).to_i64()
+                        let cc = c0
+                        while cc <= c1 {
+                            if cc >= 0 && cc < bw.to_i64() {
+                                let col = cc.to_u64()
+                                let le = std.f64.max(la, cc.to_f64())
+                                let re = std.f64.min(lb, (cc + 1).to_f64())
+                                if re > le {
+                                    cov[row * bw + col] += (re - le) / ss.to_f64()
+                                }
+                            }
+                            cc += 1
+                        }
+                    }
+                }
+                ci += 1
+            }
+        }
+        sy += 1
+    }
+    let row: u64 = 0
+    while row < bh {
+        let col: u64 = 0
+        while col < bw {
+            let c = cov[row * bw + col]
+            if c > 0.0 {
+                ttf_blend_pixel(mut dst, w, h, clip_left + col.to_i64(), clip_top + row.to_i64(), fill, c)
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+priv fn measure_ttf_text(font: view TtfFont, text: str, px_size: f64) -> (u32, u32) {
+    if text.is_empty() || !(px_size > 0.0) { return (0, 0) }
+    let scale = px_size / font.units_per_em.to_f64()
+    let line_height = (font.ascent - font.descent).to_f64() * scale
+    let step = if line_height > 0.0 { line_height } else { px_size }
+    let max_w: f64 = 0.0
+    let cur_w: f64 = 0.0
+    let lines: u64 = 1
+    for ch in text.chars() {
+        if ch == 10 {
+            if cur_w > max_w { max_w = cur_w }
+            cur_w = 0.0
+            lines += 1
+            continue
+        }
+        if ch == 13 { continue }
+        let gid = ttf_glyph_id(font, ch)
+        cur_w += ttf_glyph_advance(font, gid).to_f64() * scale
+    }
+    if cur_w > max_w { max_w = cur_w }
+    let width = if max_w <= 0.0 { 0 } else { (max_w + 0.5).to_u32() }
+    let height = (lines.to_f64() * step + 0.5).to_u32()
+    (width, if height == 0 { 1 } else { height })
+}
+
+pub fn draw_ttf_text(img: view image.Image, font: view TtfFont, text: str, x: i64, y: i64, px_size: f64, fill: Rgba) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = img.pixels.clone()
+    let dst = pixels.slice_mut(0, count)
+    if !(px_size > 0.0) {
+        return image.Image { w: img.w, h: img.h, pixels: move pixels }
+    }
+    let scale = px_size / font.units_per_em.to_f64()
+    let line_height = (font.ascent - font.descent).to_f64() * scale
+    let step = if line_height > 0.0 { line_height } else { px_size }
+    let pen_x = x.to_f64()
+    let baseline = y.to_f64()
+    for ch in text.chars() {
+        if ch == 10 {
+            pen_x = x.to_f64()
+            baseline += step
+            continue
+        }
+        if ch == 13 { continue }
+        let gid = ttf_glyph_id(font, ch)
+        ttf_draw_glyph(mut dst, img.w, img.h, font, gid, pen_x, baseline, scale, fill)
+        pen_x += ttf_glyph_advance(font, gid).to_f64() * scale
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

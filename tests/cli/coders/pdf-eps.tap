@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Write-only PDF and EPS encoders.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 3
+
+"$MAGICK" "$FIXTURES/solid-red.png" "$TMP/out.pdf" >/dev/null 2>&1
+tap_eq "PDF magic header" "%PDF-1.4" "$(head -c 8 "$TMP/out.pdf" 2>/dev/null)"
+tap_run "PDF has xref and EOF" grep -q "startxref" "$TMP/out.pdf"
+
+"$MAGICK" "$FIXTURES/solid-red.png" "$TMP/out.eps" >/dev/null 2>&1
+tap_eq "EPS magic header" "%!PS-Adobe-3.0" "$(head -c 14 "$TMP/out.eps" 2>/dev/null)"
+
+tap_finish

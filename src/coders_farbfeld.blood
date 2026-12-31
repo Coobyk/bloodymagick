@@ -1,0 +1,58 @@
+namespace app
+
+pub fn encode_farbfeld(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let out = std.bytes.Bytes.with_capacity(16 + img.pixels.len() * 2)
+    out.push_str("farbfeld")
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    let i: u64 = 0
+    while i < img.pixels.len() {
+        let v = img.pixels[i].to_u32() * 257
+        out.push_u16_be(v.to_u16())
+        i += 1
+    }
+    out.into_vec()
+}
+
+pub fn encode_farbfeld16(img: view Image16) -> Vec<u8> fails { Error } {
+    image16_validate(img)?
+    let out = std.bytes.Bytes.with_capacity(16 + img.samples.len() * 2)
+    out.push_str("farbfeld")
+    out.push_u32_be(img.w)
+    out.push_u32_be(img.h)
+    let i: u64 = 0
+    while i < img.samples.len() {
+        out.push_u16_be(img.samples[i])
+        i += 1
+    }
+    out.into_vec()
+}
+
+pub fn decode_farbfeld(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 16 || std.bytes.find(bytes, 0, 8, "farbfeld") >= 8 { fail .UnsupportedFormat }
+    let rd = std.bytes.Reader.new(bytes)
+    let _ = rd.skip(8) ?? fail .Malformed
+    let w = rd.u32_be() ?? fail .Malformed
+    let h = rd.u32_be() ?? fail .Malformed
+    if w == 0 || h == 0 { fail .Malformed }
+    let total = w.to_u64() * h.to_u64()
+    if 16 + total * 8 > bytes.len() { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, pixels.len())
+    let at: u64 = 16
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        dst[base] = (rd_peek_u16_be(bytes, at + p * 8) >> 8).to_u8()
+        dst[base + 1] = (rd_peek_u16_be(bytes, at + p * 8 + 2) >> 8).to_u8()
+        dst[base + 2] = (rd_peek_u16_be(bytes, at + p * 8 + 4) >> 8).to_u8()
+        dst[base + 3] = (rd_peek_u16_be(bytes, at + p * 8 + 6) >> 8).to_u8()
+        p += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn rd_peek_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}

@@ -1,0 +1,186 @@
+namespace app
+
+priv fn cut_test_palette_header(mut pal: std.bytes.Bytes, max_index: u16) {
+    pal.push_byte('A')
+    pal.push_byte('H')
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_byte(0)
+    pal.push_byte(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(max_index)
+    pal.push_u16_le(0xFFFF)
+    pal.push_u16_le(0xFFFF)
+    pal.push_u16_le(0xFFFF)
+    let id: u64 = 0
+    while id < 20 {
+        pal.push_byte(0)
+        id += 1
+    }
+}
+
+test "cut 8 bit palette decode" {
+    let file = std.bytes.Bytes.with_capacity(32)
+    file.push_u16_le(4)
+    file.push_u16_le(1)
+    file.push_u16_le(0)
+    file.push_u16_le(6)
+    file.push_byte(4)
+    file.push_byte(0)
+    file.push_byte(1)
+    file.push_byte(2)
+    file.push_byte(3)
+    file.push_byte(0)
+
+    let pal = std.bytes.Bytes.with_capacity(64)
+    cut_test_palette_header(mut pal, 3)
+    // 0: black, 1: red, 2: green, 3: blue
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0xFFFF)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0xFFFF)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0)
+    pal.push_u16_le(0xFFFF)
+    let img = decode_cut_with_palette(file.into_vec(), pal.into_vec())?
+    assert img.w == 4 && img.h == 1
+    let a = px(img, 0, 0)
+    assert a.r == 0 && a.g == 0 && a.b == 0 && a.a == 255
+    let b = px(img, 1, 0)
+    assert b.r == 255 && b.g == 0 && b.b == 0
+    let c = px(img, 2, 0)
+    assert c.r == 0 && c.g == 255 && c.b == 0
+    let d = px(img, 3, 0)
+    assert d.r == 0 && d.g == 0 && d.b == 255
+}
+
+test "cut 4 bit grey decode" {
+    let file = std.bytes.Bytes.with_capacity(32)
+    file.push_u16_le(4)
+    file.push_u16_le(2)
+    file.push_u16_le(0)
+    file.push_u16_le(4)
+    file.push_byte(2)
+    file.push_byte(0x01)
+    file.push_byte(0x23)
+    file.push_byte(0)
+    file.push_u16_le(4)
+    file.push_byte(2)
+    file.push_byte(0xFF)
+    file.push_byte(0x01)
+    file.push_byte(0)
+    let img = decode_cut(file.into_vec())?
+    assert img.w == 4 && img.h == 2
+    assert px(img, 0, 0).r == 0
+    assert px(img, 1, 0).r == 1
+    assert px(img, 2, 0).r == 2
+    assert px(img, 3, 0).r == 3
+    assert px(img, 0, 1).r == 15
+    assert px(img, 1, 1).r == 15
+    assert px(img, 2, 1).r == 0
+    assert px(img, 3, 1).r == 1
+    assert px(img, 0, 1).a == 255
+}
+
+test "cut 1 bit decode promotes ramp to black and white" {
+    let file = std.bytes.Bytes.with_capacity(16)
+    file.push_u16_le(8)
+    file.push_u16_le(1)
+    file.push_u16_le(0)
+    file.push_u16_le(3)
+    file.push_byte(1)
+    file.push_byte(0x81)
+    file.push_byte(0)
+    let img = decode_cut(file.into_vec())?
+    assert img.w == 8 && img.h == 1
+    assert px(img, 0, 0).r == 255
+    assert px(img, 1, 0).r == 0
+    assert px(img, 6, 0).r == 0
+    assert px(img, 7, 0).r == 255
+    assert px(img, 0, 0).g == 255 && px(img, 0, 0).b == 255
+}
+
+test "cut repeat run decode" {
+    let file = std.bytes.Bytes.with_capacity(16)
+    file.push_u16_le(4)
+    file.push_u16_le(1)
+    file.push_u16_le(0)
+    file.push_u16_le(3)
+    file.push_byte(0x84)
+    file.push_byte(2)
+    file.push_byte(0)
+    let img = decode_cut(file.into_vec())?
+    assert img.w == 4 && img.h == 1
+    assert px(img, 0, 0).r == 2
+    assert px(img, 1, 0).r == 2
+    assert px(img, 2, 0).r == 2
+    assert px(img, 3, 0).r == 2
+}
+
+test "cut encode decode round trip" {
+    let img = blank_image(5, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, img.pixels.len())
+    set_px(mut dst, 0, 0, 5, Rgba { r: 40, g: 40, b: 40, a: 255 })
+    set_px(mut dst, 1, 0, 5, Rgba { r: 40, g: 40, b: 40, a: 255 })
+    set_px(mut dst, 2, 0, 5, Rgba { r: 40, g: 40, b: 40, a: 255 })
+    set_px(mut dst, 3, 0, 5, Rgba { r: 90, g: 90, b: 90, a: 255 })
+    set_px(mut dst, 4, 0, 5, Rgba { r: 90, g: 90, b: 90, a: 255 })
+    set_px(mut dst, 0, 1, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 1, 5, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    set_px(mut dst, 2, 1, 5, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    set_px(mut dst, 3, 1, 5, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    set_px(mut dst, 4, 1, 5, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let encoded = encode_cut(img)?
+    assert encoded.len() > 6
+    let back = decode_cut(encoded)?
+    assert back.w == 5 && back.h == 2
+    assert px(back, 0, 0).r == 40
+    assert px(back, 3, 0).r == 90
+    assert px(back, 0, 1).r == 0
+    assert px(back, 1, 1).r == 200
+    assert px(back, 4, 1).r == 200
+    assert px(back, 0, 0).a == 255
+}
+
+test "cut rejects malformed input" {
+    let empty = std.bytes.of_str("")
+    let empty_outcome: Result<image.Image, Error> = try { .Ok(decode_cut(empty)?) } catch { err => .Err(err) }
+    assert empty_outcome is .Err(.Malformed)
+
+    let reserved = std.bytes.Bytes.with_capacity(8)
+    reserved.push_u16_le(4)
+    reserved.push_u16_le(1)
+    reserved.push_u16_le(7)
+    let reserved_outcome: Result<image.Image, Error> = try { .Ok(decode_cut(reserved.into_vec())?) } catch { err => .Err(err) }
+    assert reserved_outcome is .Err(.Malformed)
+
+    // First row decodes to a length that matches no supported depth.
+    let odd_depth = std.bytes.Bytes.with_capacity(8)
+    odd_depth.push_u16_le(3)
+    odd_depth.push_u16_le(1)
+    odd_depth.push_u16_le(0)
+    odd_depth.push_u16_le(4)
+    odd_depth.push_byte(1)
+    odd_depth.push_byte(9)
+    odd_depth.push_byte(0)
+    let odd_outcome: Result<image.Image, Error> = try { .Ok(decode_cut(odd_depth.into_vec())?) } catch { err => .Err(err) }
+    assert odd_outcome is .Err(.Malformed)
+
+    // Encoded row length field disagrees with the run payload.
+    let bad_length = std.bytes.Bytes.with_capacity(8)
+    bad_length.push_u16_le(4)
+    bad_length.push_u16_le(1)
+    bad_length.push_u16_le(0)
+    bad_length.push_u16_le(99)
+    bad_length.push_byte(1)
+    bad_length.push_byte(9)
+    bad_length.push_byte(0)
+    let bad_length_outcome: Result<image.Image, Error> = try { .Ok(decode_cut(bad_length.into_vec())?) } catch { err => .Err(err) }
+    assert bad_length_outcome is .Err(.Malformed)
+}

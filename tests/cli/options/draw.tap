@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# -draw / -annotate / label: drawing and text coverage.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" -size 4x4 xc:white -draw $'fill black\nrectangle 0,0 1,1' "$TMP/rect.ppm" >/dev/null 2>&1
+pixel=$("$MAGICK" "$TMP/rect.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "draw fills the rectangle" "0 0 0" "$pixel"
+
+"$MAGICK" -size 4x4 xc:white -draw $'fill black\nrectangle 0,0 1,1' "$TMP/rect.ppm" >/dev/null 2>&1
+far=$("$MAGICK" "$TMP/rect.ppm" -depth 8 rgb:- 2>/dev/null | \
+  od -An -v -tu1 -j 12 -N 3 | tr -s ' \n' ' ' | sed -e 's/^ //' -e 's/ $//')
+tap_eq "draw leaves the rest white" "255 255 255" "$far"
+
+"$MAGICK" -size 24x12 xc:white -annotate +2+2 Hi "$TMP/annotate.ppm" >/dev/null 2>&1
+tap_eq "annotate keeps canvas geometry" "24x12" \
+  "$(identify -format '%wx%h' "$TMP/annotate.ppm" 2>/dev/null)"
+
+"$MAGICK" -size 24x12 label:Hi "$TMP/label.ppm" >/dev/null 2>&1
+tap_eq "label pseudo-image geometry" "24x12" \
+  "$(identify -format '%wx%h' "$TMP/label.ppm" 2>/dev/null)"
+
+tap_finish

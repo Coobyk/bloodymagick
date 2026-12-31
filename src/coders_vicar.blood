@@ -1,0 +1,239 @@
+namespace app
+
+// VICAR raster files, matching ImageMagick's coders/vicar.c: an ASCII label
+// record of KEYWORD=value pairs (LBLSIZE, FORMAT, NL/LINES, NS, INTFMT,
+// REALFMT) followed by one grayscale plane of BYTE, HALF, FULL, REAL or DOUB
+// samples.
+
+const VICAR_HEADER_SIZE: u64 = 1024
+const VICAR_MAX_PIXELS: u64 = 268_435_456
+
+fn vicar_is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+}
+
+fn vicar_is_key_char(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+fn vicar_u16(bytes: [u8], at: u64, little: bool) -> u16 {
+    if little {
+        bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+    } else {
+        (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+    }
+}
+
+fn vicar_u32(bytes: [u8], at: u64, little: bool) -> u32 {
+    if little {
+        bytes[at].to_u32()
+            | (bytes[at + 1].to_u32() << 8)
+            | (bytes[at + 2].to_u32() << 16)
+            | (bytes[at + 3].to_u32() << 24)
+    } else {
+        (bytes[at].to_u32() << 24)
+            | (bytes[at + 1].to_u32() << 16)
+            | (bytes[at + 2].to_u32() << 8)
+            | bytes[at + 3].to_u32()
+    }
+}
+
+fn vicar_u64(bytes: [u8], at: u64, little: bool) -> u64 {
+    if little {
+        bytes[at].to_u64()
+            | (bytes[at + 1].to_u64() << 8)
+            | (bytes[at + 2].to_u64() << 16)
+            | (bytes[at + 3].to_u64() << 24)
+            | (bytes[at + 4].to_u64() << 32)
+            | (bytes[at + 5].to_u64() << 40)
+            | (bytes[at + 6].to_u64() << 48)
+            | (bytes[at + 7].to_u64() << 56)
+    } else {
+        (bytes[at].to_u64() << 56)
+            | (bytes[at + 1].to_u64() << 48)
+            | (bytes[at + 2].to_u64() << 40)
+            | (bytes[at + 3].to_u64() << 32)
+            | (bytes[at + 4].to_u64() << 24)
+            | (bytes[at + 5].to_u64() << 16)
+            | (bytes[at + 6].to_u64() << 8)
+            | bytes[at + 7].to_u64()
+    }
+}
+
+fn vicar_f32_bits(bits: u32) -> f64 {
+    let sign: f64 = if (bits >> 31) != 0 { -1.0 } else { 1.0 }
+    let exp = (bits >> 23) & 0xFF
+    let frac = bits & 0x7F_FFFF
+    if exp == 255 {
+        if frac == 0 {
+            if sign < 0.0 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return 0.0
+    }
+    if exp == 0 {
+        return sign * (frac.to_f64() / 8388608.0) * std.f64.exp2(-126.0)
+    }
+    sign * (1.0 + frac.to_f64() / 8388608.0) * std.f64.exp2((exp.to_i64() - 127).to_f64())
+}
+
+fn vicar_f64_bits(bits: u64) -> f64 {
+    let sign: f64 = if (bits >> 63) != 0 { -1.0 } else { 1.0 }
+    let exp = (bits >> 52) & 0x7FF
+    let frac = bits & 0x000F_FFFF_FFFF_FFFF
+    if exp == 2047 {
+        if frac == 0 {
+            if sign < 0.0 { return -std.f64.INFINITY }
+            return std.f64.INFINITY
+        }
+        return 0.0
+    }
+    if exp == 0 {
+        return sign * (frac.to_f64() / 4503599627370496.0) * std.f64.exp2(-1022.0)
+    }
+    sign * (1.0 + frac.to_f64() / 4503599627370496.0) * std.f64.exp2((exp.to_i64() - 1023).to_f64())
+}
+
+fn vicar_sample_kind(format: str) -> u32 {
+    if format == "byte" { return 1 }
+    if format == "half" { return 2 }
+    if format == "full" { return 3 }
+    if format == "real" { return 4 }
+    if format == "doub" { return 5 }
+    0
+}
+
+fn vicar_scale_float(value: f64) -> u8 {
+    if !(value > 0.0) { return 0 }
+    if value >= 1.0 { return 255 }
+    clamp_channel(value * 255.0)
+}
+
+fn vicar_signed_to_u8(value: i64, bits: u32) -> u8 {
+    let half: u64 = 1u64 << (bits - 1)
+    let span = 1.0 + (half * 2 - 1).to_f64()
+    let unsigned = value + half.to_i64()
+    let scaled = unsigned.to_f64() * 255.0 / span
+    clamp_channel(scaled)
+}
+
+pub fn decode_vicar(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() == 0 { fail .Malformed }
+    let format = "byte"
+    let int_fmt = "high"
+    let real_fmt = "ieee"
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let lblsize: i64 = -1
+    let lbl_start: u64 = 0
+    let at: u64 = 0
+    let parsing = true
+    while at < bytes.len() && parsing {
+        while at < bytes.len() && !vicar_is_key_char(bytes[at]) { at += 1 }
+        if at >= bytes.len() { break }
+        if rows != 0 && cols != 0 { break }
+        let kw_start = at
+        while at < bytes.len() && vicar_is_key_char(bytes[at]) { at += 1 }
+        let keyword = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[kw_start..at]))
+        let value_expected = false
+        while at < bytes.len() && (vicar_is_space(bytes[at]) || bytes[at] == '=') {
+            if bytes[at] == '=' { value_expected = true }
+            at += 1
+        }
+        if !value_expected || at >= bytes.len() { continue }
+        let vs = at
+        let c = bytes[at]
+        if c == '\'' || c == '"' {
+            at += 1
+            vs = at
+            while at < bytes.len() && bytes[at] != c { at += 1 }
+        } else if c == '(' {
+            at += 1
+            vs = at
+            while at < bytes.len() && bytes[at] != ')' { at += 1 }
+        } else {
+            while at < bytes.len() && vicar_is_key_char(bytes[at]) { at += 1 }
+        }
+        let ve = at
+        if c == '\'' || c == '"' || c == '(' { if at < bytes.len() { at += 1 } }
+        let value = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[vs..ve]))
+        if keyword == "end" {
+            parsing = false
+        } else if keyword == "format" {
+            format = value
+        } else if keyword == "intfmt" {
+            int_fmt = value
+        } else if keyword == "realfmt" {
+            real_fmt = value
+        } else if keyword == "lblsize" {
+            let n = std.num.parse_i64(value) ?? fail .Malformed
+            lblsize = n
+            lbl_start = kw_start
+        } else if keyword == "lines" || keyword == "nl" {
+            rows = std.num.parse_u64(value) ?? fail .Malformed
+        } else if keyword == "ns" {
+            cols = std.num.parse_u64(value) ?? fail .Malformed
+        }
+    }
+    if cols == 0 || rows == 0 { fail .Malformed }
+    let total = cols * rows
+    if total > VICAR_MAX_PIXELS { fail .PixelLimit }
+    let kind = vicar_sample_kind(format)
+    if kind == 0 { fail .UnsupportedFormat }
+    let sample_bytes: u64 = if kind == 1 { 1 } else if kind == 2 { 2 } else if kind == 3 { 4 } else if kind == 4 { 4 } else { 8 }
+    let data_start = if lblsize >= 0 { lbl_start + lblsize.to_u64() } else { at }
+    if data_start + total * sample_bytes > bytes.len() { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let little_int = int_fmt == "low"
+    let little_real = real_fmt == "rieee" || real_fmt == "low"
+    let p: u64 = 0
+    while p < total {
+        let src = data_start + p * sample_bytes
+        let v: u8 = if kind == 1 {
+            bytes[src]
+        } else if kind == 2 {
+            let raw = vicar_u16(bytes, src, little_int)
+            let signed = if raw >= 32768 { raw.to_i64() - 65536 } else { raw.to_i64() }
+            vicar_signed_to_u8(signed, 16)
+        } else if kind == 3 {
+            let raw = vicar_u32(bytes, src, little_int)
+            let signed = if raw >= 2147483648 { raw.to_i64() - 4294967296 } else { raw.to_i64() }
+            vicar_signed_to_u8(signed, 32)
+        } else if kind == 4 {
+            vicar_scale_float(vicar_f32_bits(vicar_u32(bytes, src, little_real)))
+        } else {
+            vicar_scale_float(vicar_f64_bits(vicar_u64(bytes, src, little_real)))
+        }
+        let base = p * 4
+        dst[base] = v
+        dst[base + 1] = v
+        dst[base + 2] = v
+        dst[base + 3] = 255
+        p += 1
+    }
+    image.Image { w: cols.to_u32(), h: rows.to_u32(), pixels: move pixels }
+}
+
+pub fn encode_vicar(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let total = w * h
+    let header = "LBLSIZE=${VICAR_HEADER_SIZE} FORMAT='BYTE' TYPE='IMAGE' BUFSIZE=20000 DIM=2 EOL=0 RECSIZE=${w} ORG='BSQ' NL=${h} NS=${w} NB=1 N1=0 N2=0 N3=0 N4=0 NBB=0 NLB=0 TASK='ImageMagick'"
+    let out: Vec<u8> = Vec.filled(VICAR_HEADER_SIZE + total, 32)
+    let dst = out.slice_mut(0, out.len())
+    let hi: u64 = 0
+    while hi < header.len() {
+        dst[hi] = header.byte(hi)
+        hi += 1
+    }
+    let p: u64 = 0
+    while p < total {
+        let src = p * 4
+        let c = Rgba { r: img.pixels[src], g: img.pixels[src + 1], b: img.pixels[src + 2], a: img.pixels[src + 3] }
+        dst[VICAR_HEADER_SIZE + p] = clamp_channel(luma(c, true))
+        p += 1
+    }
+    out
+}

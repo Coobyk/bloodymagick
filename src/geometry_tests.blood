@@ -1,0 +1,33 @@
+namespace app
+
+test "parses resize geometry" {
+    let a = parse_resize("100x50")?
+    assert a.has_w && a.has_h
+    assert a.w == 100 && a.h == 50
+    assert !a.ignore_aspect
+    let b = parse_resize("25%")?
+    assert b.percent && b.percent_w == 25.0
+    let c = parse_resize("100x100!")?
+    assert c.ignore_aspect
+    let d = parse_resize("100x100^")?
+    assert d.fill
+    let e = parse_resize("x200")?
+    assert !e.has_w && e.has_h && e.h == 200
+    let f = parse_resize("50%x25%")?
+    assert f.percent && f.percent_w == 50.0 && f.percent_h == 25.0
+}
+
+test "parses crop geometry" {
+    let c = parse_crop("50x40+10-5")?
+    assert c.w == 50 && c.h == 40
+    assert c.x == 10 && c.y == -5
+}
+
+test "parses colors" {
+    let red = parse_color("red")?
+    assert red == Rgba { r: 255, g: 0, b: 0, a: 255 }
+    let hex = parse_color("#336699")?
+    assert hex == Rgba { r: 51, g: 102, b: 153, a: 255 }
+    let gray = parse_color("gray(50%)")?
+    assert gray.r >= 127 && gray.r <= 128
+}

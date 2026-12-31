@@ -1,0 +1,161 @@
+namespace app
+
+fn white_canvas(w: u32, h: u32) -> image.Image {
+    blank_image(w, h, Rgba { r: 255, g: 255, b: 255, a: 255 })
+}
+
+test "draw rectangle fill" {
+    let img = white_canvas(8, 8)
+    let out = draw_commands(img, "fill red\nrectangle 1,1 7,7")?
+    let inside = px(out, 4, 4)
+    assert inside.r == 255 && inside.g == 0 && inside.b == 0 && inside.a == 255
+    let corner = px(out, 0, 0)
+    assert corner.r == 255 && corner.g == 255 && corner.b == 255
+}
+
+test "draw stroke width and antialias" {
+    let img = white_canvas(16, 16)
+    let straight = draw_commands(img, "stroke black\nstroke-width 2\nline 0,5 16,5")?
+    assert px(straight, 8, 5).r == 0
+    assert px(straight, 8, 0).r == 255
+    let diagonal = draw_commands(white_canvas(16, 16), "stroke black\nstroke-width 1\nline 0,0 16,16")?
+    let edge = px(diagonal, 5, 5)
+    assert edge.r > 0 && edge.r < 255
+}
+
+test "draw circle ellipse and polygon" {
+    let circle = draw_commands(white_canvas(20, 20), "fill blue\ncircle 10,10 16,10")?
+    let center = px(circle, 10, 10)
+    assert center.b == 255 && center.r == 0
+    assert px(circle, 0, 0).r == 255
+    let ellipse = draw_commands(white_canvas(32, 32), "fill red\nellipse 16,16 10,4 0,360")?
+    assert px(ellipse, 16, 16).r == 255 && px(ellipse, 16, 2).g == 255
+    assert px(ellipse, 8, 16).r == 255 && px(ellipse, 2, 16).g == 255
+    let tri = draw_commands(white_canvas(16, 16), "fill #00ff00\npolygon 2,2 14,2 8,12")?
+    let inside = px(tri, 8, 5)
+    assert inside.g == 255 && inside.r == 0
+    assert px(tri, 1, 1).g == 255
+}
+
+test "draw polyline and point" {
+    let img = white_canvas(16, 16)
+    let line = draw_commands(img, "stroke black\nstroke-width 2\npolyline 0,5 10,5 10,15")?
+    assert px(line, 5, 5).r < 60
+    assert px(line, 10, 10).r < 60
+    let p = draw_commands(white_canvas(16, 16), "fill red\npoint 5,5")?
+    let hit = px(p, 5, 5)
+    assert hit.r == 255 && hit.g == 0
+    assert px(p, 6, 6).g == 255
+}
+
+test "draw roundrectangle" {
+    let out = draw_commands(white_canvas(20, 20), "fill red\nroundrectangle 2,2 18,18 4,4")?
+    assert px(out, 10, 10).r == 255
+    assert px(out, 10, 2).r == 255
+    assert px(out, 2, 2).g == 255
+    assert px(out, 4, 4).r == 255
+}
+
+test "draw transforms viewbox and affine" {
+    let img = white_canvas(12, 12)
+    let moved = draw_commands(img, "fill red\ntranslate 4,4\nrectangle 0,0 4,4")?
+    assert px(moved, 6, 6).r == 255 && px(moved, 1, 1).g == 255
+    let scaled = draw_commands(white_canvas(16, 16), "fill red\ntranslate 2,2\nscale 2\nrectangle 0,0 2,2")?
+    assert px(scaled, 4, 4).r == 255 && px(scaled, 1, 1).g == 255
+    let rotated = draw_commands(white_canvas(24, 24), "fill red\ntranslate 10,10\nrotate 90\nrectangle 0,0 4,2")?
+    assert px(rotated, 9, 12).r == 255 && px(rotated, 12, 12).g == 255
+    let view = draw_commands(white_canvas(20, 20), "viewbox 0 0 10 10\nfill red\nrectangle 0,0 5,5")?
+    assert px(view, 9, 9).r == 255 && px(view, 11, 11).g == 255
+    let affine = draw_commands(white_canvas(16, 16), "affine 1,0,0,1,5,5\nfill red\nrectangle 0,0 4,4")?
+    assert px(affine, 7, 7).r == 255 && px(affine, 1, 1).g == 255
+}
+
+test "draw opacity and stroke only" {
+    let fill = draw_commands(white_canvas(10, 10), "fill red\nfill-opacity 0.5\nrectangle 0,0 10,10")?
+    let c = px(fill, 5, 5)
+    assert c.r == 255 && c.g >= 126 && c.g <= 129 && c.b >= 126 && c.b <= 129
+    let global = draw_commands(white_canvas(10, 10), "fill black\nopacity 0.5\nrectangle 0,0 10,10")?
+    let gv = px(global, 5, 5).r
+    assert gv >= 126 && gv <= 129
+    let outline = draw_commands(white_canvas(10, 10), "fill none\nstroke black\nstroke-width 1\nrectangle 2,2 8,8")?
+    assert px(outline, 5, 5).r == 255
+    assert px(outline, 2, 2).r < 200
+}
+
+test "draw path lines and fill" {
+    let tri = draw_commands(white_canvas(16, 16), "fill #00ff00\npath \"M 2 2 L 14 2 L 8 12 Z\"")?
+    let inside = px(tri, 8, 5)
+    assert inside.g == 255 && inside.r == 0
+    assert px(tri, 1, 1).r == 255
+    let rel = draw_commands(white_canvas(16, 16), "fill red\npath \"m 2 2 h 10 v 10 h -10 z\"")?
+    assert px(rel, 6, 6).r == 255
+    assert px(rel, 14, 14).r == 255
+}
+
+test "draw path curves and subpaths" {
+    let cubic = draw_commands(white_canvas(16, 16), "stroke black\nstroke-width 2\npath \"M 0 8 C 4 0 12 16 16 8\"")?
+    assert px(cubic, 8, 8).r < 80
+    assert px(cubic, 8, 1).r == 255
+    let quad = draw_commands(white_canvas(16, 16), "stroke black\nstroke-width 2\npath \"M 2 12 Q 8 0 14 12\"")?
+    assert px(quad, 8, 6).r < 80
+    let smooth = draw_commands(white_canvas(16, 16), "stroke black\nstroke-width 2\npath \"M 2 8 C 4 2 8 2 8 8 S 12 14 14 8 T 15 12\"")?
+    assert px(smooth, 8, 8).r < 80
+    let multi = draw_commands(white_canvas(16, 16), "fill red\npath \"M 1 1 L 6 1 L 6 6 L 1 6 Z M 9 9 L 14 9 L 14 14 L 9 14 Z\"")?
+    assert px(multi, 3, 3).r == 255
+    assert px(multi, 11, 11).r == 255
+    assert px(multi, 7, 7).r == 255
+}
+
+test "draw arc and bezier commands" {
+    let arc = draw_commands(white_canvas(20, 20), "stroke black\nstroke-width 2\narc 2,2 18,18 0,180")?
+    assert px(arc, 18, 10).r < 80
+    assert px(arc, 10, 18).r < 80
+    assert px(arc, 10, 2).r == 255
+    let bez = draw_commands(white_canvas(20, 20), "stroke black\nstroke-width 2\nbezier 1,12 5,2 12,18 16,8")?
+    assert px(bez, 8, 10).r < 80
+    let bezq = draw_commands(white_canvas(16, 16), "stroke black\nstroke-width 2\nbezier 2,12 8,0 14,12")?
+    assert px(bezq, 8, 6).r < 80
+}
+
+test "draw graphic context stack" {
+    let out = draw_commands(white_canvas(16, 16), "fill red\npush graphic-context\nfill blue\nrectangle 0,0 8,8\npop graphic-context\nrectangle 8,0 16,8")?
+    let left = px(out, 4, 4)
+    assert left.b == 255 && left.r == 0
+    let right = px(out, 12, 4)
+    assert right.r == 255 && right.b == 0
+    let transform = draw_commands(white_canvas(16, 16), "push graphic-context\ntranslate 8,8\npop graphic-context\nfill red\nrectangle 0,0 4,4")?
+    assert px(transform, 2, 2).r == 255
+    assert px(transform, 10, 10).r == 255
+}
+
+test "draw text command" {
+    let out = draw_commands(white_canvas(8, 8), "fill black\ntext 0,0 \"A\"")?
+    assert px(out, 0, 1).r == 0
+    assert px(out, 0, 0).r == 255
+    assert px(out, 1, 0).r == 0
+    let moved = draw_commands(white_canvas(16, 16), "fill blue\ntranslate 4,4\ntext 0,0 \"A\"")?
+    assert px(moved, 4, 5).b == 255
+    assert px(moved, 0, 0).r == 255
+    let none = draw_commands(white_canvas(8, 8), "fill none\nstroke black\ntext 0,0 \"A\"")?
+    assert px(none, 0, 1).r == 255
+    let scaled = draw_commands(white_canvas(16, 16), "scale 2\nfill black\ntext 0,0 \"A\"")?
+    assert px(scaled, 0, 2).r == 0 && px(scaled, 0, 3).r == 0
+}
+
+test "text bitmap and scale" {
+    let glyph = draw_text(white_canvas(8, 8), "A", 0, 0, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    assert px(glyph, 0, 1).r == 0
+    assert px(glyph, 0, 0).r == 255
+    assert px(glyph, 1, 0).r == 0
+    assert px(glyph, 1, 4).r == 0
+    assert px(glyph, 1, 1).r == 255
+    let big = draw_text(white_canvas(12, 16), "A", 0, 0, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    assert px(big, 0, 2).r == 0 && px(big, 0, 3).r == 0
+    assert px(big, 0, 0).r == 255
+    assert px(big, 2, 0).r == 0
+    let two = draw_text(white_canvas(16, 8), "AB", 0, 0, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    assert px(two, 6, 0).r == 0
+    assert px(two, 5, 4).r == 255
+    let multi = draw_text(white_canvas(8, 16), "A\nA", 0, 0, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    assert px(multi, 0, 1).r == 0 && px(multi, 0, 8).r == 0
+}

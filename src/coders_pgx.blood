@@ -1,0 +1,190 @@
+namespace app
+
+priv const PGX_MAX_PIXELS: u64 = 100_000_000
+
+priv struct PgxHeader {
+    w: u32
+    h: u32
+    precision: u32
+    signed: bool
+    little: bool
+    data: u64
+}
+
+fn pgx_token(bytes: [u8], at_in: u64) -> (str, u64) fails { Error } {
+    let at = at_in
+    while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\t' || bytes[at] == '\r') { at += 1 }
+    let start = at
+    while at < bytes.len() && bytes[at] != ' ' && bytes[at] != '\t' && bytes[at] != '\n' && bytes[at] != '\r' { at += 1 }
+    if at == start { fail .Malformed }
+    let text = std.text.from_utf8_slice(bytes[start..at]) catch { _ => fail .Malformed }
+    (text, at)
+}
+
+fn pgx_parse_header(bytes: [u8]) -> PgxHeader fails { Error } {
+    let (tag, at0) = pgx_token(bytes, 0)?
+    if tag != "PG" { fail .UnsupportedFormat }
+    let (order, at1) = pgx_token(bytes, at0)?
+    let little = if order == "LM" {
+        true
+    } else if order == "ML" {
+        false
+    } else {
+        fail .Malformed
+    }
+    let (sign_token, at2) = pgx_token(bytes, at1)?
+    let sign_char = sign_token.byte(0)
+    if sign_char != '+' && sign_char != '-' { fail .Malformed }
+    let signed = sign_char == '-'
+    let (precision_text, at3) = if sign_token.len() > 1 {
+        (sign_token[1..sign_token.len()].clone(), at2)
+    } else {
+        pgx_token(bytes, at2)?
+    }
+    let (w_text, at4) = pgx_token(bytes, at3)?
+    let (h_text, at5) = pgx_token(bytes, at4)?
+    let precision = std.num.parse_u64(precision_text) ?? fail .Malformed
+    let w = std.num.parse_u64(w_text) ?? fail .Malformed
+    let h = std.num.parse_u64(h_text) ?? fail .Malformed
+    if precision == 0 || precision > 64 || w == 0 || h == 0 { fail .Malformed }
+    if w > 4_294_967_295 || h > 4_294_967_295 { fail .Malformed }
+    let at = at5
+    while at < bytes.len() && bytes[at] != '\n' { at += 1 }
+    if at >= bytes.len() { fail .Malformed }
+    PgxHeader {
+        w: w.to_u32(),
+        h: h.to_u32(),
+        precision: precision.to_u32(),
+        signed: signed,
+        little: little,
+        data: at + 1,
+    }
+}
+
+fn pgx_sample_size(precision: u32) -> u64 fails { Error } {
+    if precision <= 8 { return 1 }
+    if precision <= 16 { return 2 }
+    fail .Unsupported
+}
+
+fn pgx_read_sample(bytes: [u8], at: u64, sample_size: u64, little: bool, precision: u32, signed: bool) -> u64 {
+    let value: u64 = if sample_size == 1 {
+        bytes[at].to_u64()
+    } else if little {
+        bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+    } else {
+        (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+    }
+    if !signed { return value }
+    let range: u64 = (1u64 << precision.to_u64()) - 1
+    (value + range / 2 + 1) & range
+}
+
+fn pgx_scale(sample: u64, precision: u32, target_max: u64) -> u64 {
+    let range: u64 = (1u64 << precision.to_u64()) - 1
+    (sample * target_max + range / 2) / range
+}
+
+/// Decode a JPEG 2000 test pattern (PGX) grayscale image.  Eight-bit samples
+/// keep their value, deeper samples are scaled down to eight bits.
+pub fn decode_pgx(bytes: [u8]) -> image.Image fails { Error } {
+    let hdr = pgx_parse_header(bytes)?
+    let sample_size = pgx_sample_size(hdr.precision)?
+    let total = hdr.w.to_u64() * hdr.h.to_u64()
+    if total > PGX_MAX_PIXELS { fail .PixelLimit }
+    if hdr.data + total * sample_size > bytes.len() { fail .Malformed }
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let p: u64 = 0
+    while p < total {
+        let sample = pgx_read_sample(bytes, hdr.data + p * sample_size, sample_size, hdr.little, hdr.precision, hdr.signed)
+        let v = pgx_scale(sample, hdr.precision, 255).to_u8()
+        let base = p * 4
+        dst[base] = v
+        dst[base + 1] = v
+        dst[base + 2] = v
+        dst[base + 3] = 255
+        p += 1
+    }
+    image.Image { w: hdr.w, h: hdr.h, pixels: move pixels }
+}
+
+/// Decode a PGX grayscale image without losing precision (samples scaled to
+/// the 16-bit quantum range).
+pub fn decode_pgx16(bytes: [u8]) -> Image16 fails { Error } {
+    let hdr = pgx_parse_header(bytes)?
+    let sample_size = pgx_sample_size(hdr.precision)?
+    let total = hdr.w.to_u64() * hdr.h.to_u64()
+    if total > PGX_MAX_PIXELS { fail .PixelLimit }
+    if hdr.data + total * sample_size > bytes.len() { fail .Malformed }
+    let samples: Vec<u16> = Vec.filled(total * 4, 0)
+    let dst = samples.slice_mut(0, total * 4)
+    let p: u64 = 0
+    while p < total {
+        let sample = pgx_read_sample(bytes, hdr.data + p * sample_size, sample_size, hdr.little, hdr.precision, hdr.signed)
+        let v = pgx_scale(sample, hdr.precision, 65535).to_u16()
+        let base = p * 4
+        dst[base] = v
+        dst[base + 1] = v
+        dst[base + 2] = v
+        dst[base + 3] = 65535
+        p += 1
+    }
+    Image16 { w: hdr.w, h: hdr.h, samples: move samples }
+}
+
+/// Encode an 8-bit grayscale PGX stream (`PG ML + 8 W H`).
+pub fn encode_pgx(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let total = img.w.to_u64() * img.h.to_u64()
+    let header = "PG ML + 8 ${img.w} ${img.h}\n"
+    let out: Vec<u8> = Vec.filled(header.len() + total, 0)
+    let dst = out.slice_mut(0, out.len())
+    let i: u64 = 0
+    while i < header.len() {
+        dst[i] = header.byte(i)
+        i += 1
+    }
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let c = Rgba { r: img.pixels[base], g: img.pixels[base + 1], b: img.pixels[base + 2], a: img.pixels[base + 3] }
+        dst[header.len() + p] = clamp_channel(luma(c, true))
+        p += 1
+    }
+    out
+}
+
+fn pgx16_round(value: f64) -> u16 {
+    if !(value > 0.0) { return 0 }
+    if value >= 65535.0 { return 65535 }
+    (value + 0.5).to_u32().to_u16()
+}
+
+/// Encode a 16-bit grayscale PGX stream (`PG ML + 16 W H`).
+pub fn encode_pgx16(img: view Image16) -> Vec<u8> fails { Error } {
+    if img.w == 0 || img.h == 0 { fail .Malformed }
+    let total = img.w.to_u64() * img.h.to_u64()
+    if img.samples.len() != total * 4 { fail .Malformed }
+    let header = "PG ML + 16 ${img.w} ${img.h}\n"
+    let out: Vec<u8> = Vec.filled(header.len() + total * 2, 0)
+    let dst = out.slice_mut(0, out.len())
+    let i: u64 = 0
+    while i < header.len() {
+        dst[i] = header.byte(i)
+        i += 1
+    }
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        let r = img.samples[base].to_f64()
+        let g = img.samples[base + 1].to_f64()
+        let b = img.samples[base + 2].to_f64()
+        let v = pgx16_round(0.212656 * r + 0.715158 * g + 0.072186 * b)
+        let pos = header.len() + p * 2
+        dst[pos] = (v >> 8).to_u8()
+        dst[pos + 1] = (v & 255).to_u8()
+        p += 1
+    }
+    out
+}

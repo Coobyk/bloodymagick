@@ -1,0 +1,196 @@
+namespace app
+
+fn test_image() -> image.Image {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 16)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    set_px(mut dst, 1, 0, 2, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    set_px(mut dst, 0, 1, 2, Rgba { r: 0, g: 0, b: 255, a: 255 })
+    set_px(mut dst, 1, 1, 2, Rgba { r: 255, g: 255, b: 255, a: 255 })
+    img
+}
+
+test "flip and flop" {
+    let img = test_image()
+    let f = apply_flip(img)
+    assert f.pixels[0] == 0 && f.pixels[2] == 255
+    let g = apply_flop(img)
+    assert g.pixels[0] == 0 && g.pixels[1] == 255
+    assert g.pixels[4] == 255 && g.pixels[6] == 0
+}
+
+test "rotate 90 clockwise" {
+    let img = test_image()
+    let r = apply_rotate(img, 90.0, Rgba { r: 0, g: 0, b: 0, a: 0 })?
+    assert r.w == 2 && r.h == 2
+    let p = px(r, 1, 0)
+    assert p.r == 255 && p.g == 0
+}
+
+test "crop and extent" {
+    let img = blank_image(4, 4, Rgba { r: 1, g: 2, b: 3, a: 255 })
+    let c = apply_crop(img, CropSpec { w: 2, h: 2, x: 1, y: 1 }, .NorthWest)?
+    assert c.w == 2 && c.h == 2
+    let e = apply_extent(c, 4, 4, 1, 1, .NorthWest, Rgba { r: 9, g: 9, b: 9, a: 255 })?
+    assert e.w == 4 && px(e, 0, 0).r == 9 && px(e, 1, 1).r == 1
+}
+
+test "extent composites translucent pixels over the background" {
+    let img = blank_image(1, 1, Rgba { r: 255, g: 0, b: 0, a: 128 })
+    let e = apply_extent(img, 2, 2, 0, 0, .NorthWest, Rgba { r: 255, g: 255, b: 255, a: 255 })?
+    let p = px(e, 0, 0)
+    assert p.r == 255 && p.g == 127 && p.b == 127 && p.a == 255
+}
+
+test "extent matches upstream rounding for translucent alpha" {
+    let img = blank_image(1, 1, Rgba { r: 238, g: 0, b: 16, a: 127 })
+    let e = apply_extent(img, 2, 2, 0, 0, .NorthWest, Rgba { r: 0, g: 0, b: 255, a: 255 })?
+    let p = px(e, 0, 0)
+    assert p.r == 119 && p.g == 0 && p.b == 136 && p.a == 255
+    let edge = px(e, 1, 0)
+    assert edge.r == 0 && edge.g == 0 && edge.b == 255 && edge.a == 255
+}
+
+test "resize preserves aspect" {
+    let img = blank_image(100, 50, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r = apply_resize(img, parse_resize("50x50")?)?
+    assert r.w == 50 && r.h == 25
+    let f = apply_resize(img, parse_resize("50x50!")?)?
+    assert f.w == 50 && f.h == 50
+}
+
+fn alpha_pair_image() -> image.Image {
+    let img = blank_image(2, 1, Rgba { r: 0, g: 0, b: 255, a: 0 })
+    let dst = img.pixels.slice_mut(0, 8)
+    set_px(mut dst, 0, 0, 2, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    img
+}
+
+test "resize premultiplies alpha on downscale" {
+    let r = apply_resize(alpha_pair_image(), parse_resize("1x1")?)?
+    assert r.w == 1 && r.h == 1
+    let p = px(r, 0, 0)
+    assert p.r == 255 && p.g == 0 && p.b == 0 && p.a == 127
+}
+
+test "resize premultiplies alpha on upscale" {
+    let r = apply_resize(alpha_pair_image(), parse_resize("4x1!")?)?
+    assert r.w == 4 && r.h == 1
+    assert px(r, 0, 0).a == 255
+    assert px(r, 1, 0).a == 192
+    assert px(r, 2, 0).a == 62
+    assert px(r, 3, 0).a == 0
+    let transparent = px(r, 3, 0)
+    assert transparent.r == 0 && transparent.g == 0 && transparent.b == 0
+}
+
+test "append copies pixels without alpha blending" {
+    let a = blank_image(1, 1, Rgba { r: 255, g: 0, b: 0, a: 128 })
+    let b = blank_image(1, 1, Rgba { r: 0, g: 0, b: 255, a: 0 })
+    let images = [a, b].to_vec()
+    let out = apply_append(images, false, Rgba { r: 9, g: 9, b: 9, a: 255 }, .NorthWest)?
+    assert out.w == 2 && out.h == 1
+    let p0 = px(out, 0, 0)
+    assert p0.r == 255 && p0.g == 0 && p0.b == 0 && p0.a == 128
+    let p1 = px(out, 1, 0)
+    assert p1.r == 0 && p1.g == 0 && p1.b == 255 && p1.a == 0
+}
+
+fn filter_checker_image() -> image.Image {
+    let img = blank_image(8, 8, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 256)
+    let y: u32 = 0
+    while y < 8 {
+        let x: u32 = 0
+        while x < 8 {
+            if (x + y) % 2 == 0 {
+                set_px(mut dst, x, y, 8, Rgba { r: 255, g: 255, b: 255, a: 255 })
+            }
+            x += 1
+        }
+        y += 1
+    }
+    img
+}
+
+fn filter_images_differ(a: view image.Image, b: view image.Image) -> bool {
+    if a.w != b.w || a.h != b.h { return true }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] { return true }
+        i += 1
+    }
+    false
+}
+
+test "parse resize filter names" {
+    assert parse_resize_filter("Point")? == .Point
+    assert parse_resize_filter("box")? == .Box
+    assert parse_resize_filter("Triangle")? == .Triangle
+    assert parse_resize_filter("Hermite")? == .Hermite
+    assert parse_resize_filter("Hann")? == .Hann
+    assert parse_resize_filter("Hamming")? == .Hamming
+    assert parse_resize_filter("Blackman")? == .Blackman
+    assert parse_resize_filter("Gaussian")? == .Gaussian
+    assert parse_resize_filter("Quadratic")? == .Quadratic
+    assert parse_resize_filter("Cubic")? == .Cubic
+    assert parse_resize_filter("Catrom")? == .Catrom
+    assert parse_resize_filter("Mitchell")? == .Mitchell
+    assert parse_resize_filter("Lanczos")? == .Lanczos
+    assert parse_resize_filter("LanczosSharp")? == .LanczosSharp
+    assert parse_resize_filter("Lanczos2")? == .Lanczos2
+    assert parse_resize_filter("Sinc")? == .Sinc
+    assert parse_resize_filter("Bartlett")? == .Bartlett
+    let bad: Result<ResizeFilter, Error> = try { .Ok(parse_resize_filter("bogus")?) } catch { err => .Err(err) }
+    assert bad is .Err(.BadOption)
+}
+
+test "resize filter kernels match expected weights" {
+    assert std.f64.abs(resize_filter_weight(.Point, 0.7) - 1.0) < 1.0e-12
+    assert std.f64.abs(resize_filter_weight(.Box, 0.3) - 1.0) < 1.0e-12
+    assert std.f64.abs(resize_filter_weight(.Triangle, 0.5) - 0.5) < 1.0e-12
+    assert std.f64.abs(resize_filter_weight(.Hermite, 0.5) - 0.5) < 1.0e-12
+    assert std.f64.abs(resize_filter_weight(.Gaussian, 0.0) - 1.0) < 1.0e-12
+    assert std.f64.abs(resize_filter_weight(.Lanczos, 0.0) - 1.0) < 1.0e-6
+    assert std.f64.abs(resize_filter_weight(.Lanczos2, 0.0) - 1.0) < 1.0e-6
+    assert std.f64.abs(resize_filter_weight(.Sinc, 0.0) - 1.0) < 1.0e-12
+    assert std.f64.abs(resize_filter_weight(.Mitchell, 0.0) - 0.8888888888888888) < 1.0e-12
+}
+
+test "explicit resize filter changes output" {
+    let img = filter_checker_image()
+    let spec = parse_resize("4x4!")?
+    let auto = apply_resize_with_filter(img, spec, .Auto)?
+    let point = apply_resize_with_filter(img, spec, .Point)?
+    let box = apply_resize_with_filter(img, spec, .Box)?
+    let cubic = apply_resize_with_filter(img, spec, .Cubic)?
+    assert point.w == 4 && point.h == 4
+    assert px(point, 0, 0).r == 255
+    assert filter_images_differ(auto, point)
+    assert filter_images_differ(box, cubic)
+}
+
+test "explicit Mitchell matches auto default on upscale" {
+    let img = filter_checker_image()
+    let spec = parse_resize("16x16!")?
+    let auto = apply_resize(img, spec)?
+    let mitchell = apply_resize_with_filter(img, spec, .Mitchell)?
+    assert !filter_images_differ(auto, mitchell)
+}
+
+test "resize filter keeps dimensions" {
+    let img = filter_checker_image()
+    let spec = parse_resize("4x4!")?
+    let r = apply_resize_with_filter(img, spec, .LanczosSharp)?
+    assert r.w == 4 && r.h == 4
+}
+
+test "append gravity aligns vertical stack" {
+    let a = blank_image(1, 1, Rgba { r: 255, g: 0, b: 0, a: 255 })
+    let b = blank_image(3, 1, Rgba { r: 0, g: 255, b: 0, a: 255 })
+    let images = [a, b].to_vec()
+    let out = apply_append(images, true, Rgba { r: 0, g: 0, b: 0, a: 255 }, .SouthEast)?
+    assert out.w == 3 && out.h == 2
+    assert px(out, 2, 0).r == 255 && px(out, 2, 0).g == 0
+    assert px(out, 0, 1).g == 255 && px(out, 0, 1).r == 0
+}

@@ -1,0 +1,804 @@
+namespace app
+
+//
+// Additional ImageMagick filter operators:
+//   -kuwahara, -sketch, -selective-blur, -adaptive-blur, -blue-shift,
+//   -despeckle, -enhance and -local-contrast.
+//
+// Behaviour follows MagickCore (effect.c, visual-effects.c, enhance.c):
+//
+//   kuwahara        KuwaharaImage() with the CLI default sigma (radius - 0.5):
+//                   gaussian pre-blur, then pick the lowest-variance quadrant
+//                   and bilinearly sample its centre.
+//   sketch          SketchImage(): 2x random noise, motion blur, laplacian
+//                   edge, normalize, negate, 50% downscale, colour-dodge over
+//                   the source, and the 20/80 blend whose net effect is to
+//                   scale alpha by 0.8.
+//   selective-blur  SelectiveBlurImage(): gaussian kernel limited to samples
+//                   whose intensity differs from the centre by less than
+//                   `threshold` (in 0..255 quantum units).
+//   adaptive-blur   AdaptiveBlurImage(): edge map, level, blur, level; the
+//                   kernel width for each pixel is chosen from the edge
+//                   intensity at that pixel.
+//   blue-shift      BlueShiftImage(): pull each channel towards the pixel's
+//                   local minimum and maximum by `factor`. `sigma` is accepted
+//                   for CLI/API compatibility and is unused, matching the
+//                   upstream operator which only takes a factor.
+//   despeckle       DespeckleImage(): Crimmins complementary hulling over
+//                   four neighbour directions for every channel.
+//   enhance         EnhanceImage(): 5x5 weighted neighbourhood average that
+//                   only includes samples within the upstream colour distance
+//                   threshold.
+//   local-contrast  LocalContrastImage(): triangular-window weighted local
+//                   mean of luma; boosts each channel by the local luma
+//                   deviation scaled by `strength` percent.
+//
+// Virtual pixels at the image border use edge clamping throughout.
+//
+
+fn fe_clone(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        dst[i] = img.pixels[i]
+        i += 1
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn fe_kernel_width_g(radius_in: f64, sigma: f64, two_d: bool) -> u32 {
+    if std.f64.is_nan(radius_in) || std.f64.is_nan(sigma) { return 3 }
+    if radius_in > 1.0e-12 {
+        let limit: f64 = 32767.0
+        return (2.0 * std.f64.min(std.f64.ceil(radius_in), limit) + 1.0).to_u32()
+    }
+    let gamma = std.f64.abs(sigma)
+    if gamma <= 1.0e-12 { return 3 }
+    if std.f64.is_infinite(gamma) { return 3 }
+    let alpha = 1.0 / (2.0 * gamma * gamma)
+    let sum: f64 = 1.0 + 2.0 * std.f64.exp(-alpha)
+    let width: u32 = 5
+    loop {
+        let j = ((width - 1) / 2).to_f64()
+        let term = std.f64.exp(-(j * j) * alpha)
+        sum += 2.0 * term
+        let denom = if two_d { sum * sum } else { sum }
+        let value = term / denom
+        if value < (1.0 / 65535.0) || value < 1.0e-12 { break }
+        if width >= 65535 { return 65535 }
+        width += 2
+    }
+    width - 2
+}
+
+fn fe_kernel_width_1d(radius_in: f64, sigma: f64) -> u32 {
+    fe_kernel_width_g(radius_in, sigma, false)
+}
+
+fn fe_kernel_width_2d(radius_in: f64, sigma: f64) -> u32 {
+    fe_kernel_width_g(radius_in, sigma, true)
+}
+
+fn fe_sample_bilinear(img: view image.Image, fx: f64, fy: f64) -> Rgba {
+    let wf = img.w.to_f64()
+    let hf = img.h.to_f64()
+    let cx = std.f64.clamp(fx, 0.0, wf - 1.0)
+    let cy = std.f64.clamp(fy, 0.0, hf - 1.0)
+    let x0f = std.f64.floor(cx)
+    let y0f = std.f64.floor(cy)
+    let x0 = std.num.clamp(x0f.to_i64(), 0, img.w.to_i64() - 1).to_u32()
+    let y0 = std.num.clamp(y0f.to_i64(), 0, img.h.to_i64() - 1).to_u32()
+    let x1 = std.num.clamp(x0.to_i64() + 1, 0, img.w.to_i64() - 1).to_u32()
+    let y1 = std.num.clamp(y0.to_i64() + 1, 0, img.h.to_i64() - 1).to_u32()
+    let tx = cx - x0f
+    let ty = cy - y0f
+    let c00 = px(img, x0, y0)
+    let c10 = px(img, x1, y0)
+    let c01 = px(img, x0, y1)
+    let c11 = px(img, x1, y1)
+    let r_top = c00.r.to_f64() + (c10.r.to_f64() - c00.r.to_f64()) * tx
+    let g_top = c00.g.to_f64() + (c10.g.to_f64() - c00.g.to_f64()) * tx
+    let b_top = c00.b.to_f64() + (c10.b.to_f64() - c00.b.to_f64()) * tx
+    let a_top = c00.a.to_f64() + (c10.a.to_f64() - c00.a.to_f64()) * tx
+    let r_bot = c01.r.to_f64() + (c11.r.to_f64() - c01.r.to_f64()) * tx
+    let g_bot = c01.g.to_f64() + (c11.g.to_f64() - c01.g.to_f64()) * tx
+    let b_bot = c01.b.to_f64() + (c11.b.to_f64() - c01.b.to_f64()) * tx
+    let a_bot = c01.a.to_f64() + (c11.a.to_f64() - c01.a.to_f64()) * tx
+    Rgba {
+        r: clamp_channel(r_top + (r_bot - r_top) * ty),
+        g: clamp_channel(g_top + (g_bot - g_top) * ty),
+        b: clamp_channel(b_top + (b_bot - b_top) * ty),
+        a: clamp_channel(a_top + (a_bot - a_top) * ty),
+    }
+}
+
+fn fe_luma_at(img: view image.Image, x: i64, y: i64) -> f64 {
+    let cx = std.num.clamp(x, 0, img.w.to_i64() - 1).to_u32()
+    let cy = std.num.clamp(y, 0, img.h.to_i64() - 1).to_u32()
+    luma(px(img, cx, cy), true)
+}
+
+fn fe_autolevel(img: view image.Image) -> image.Image {
+    let count = img.pixels.len()
+    let mn: u8 = 255
+    let mx: u8 = 0
+    let i: u64 = 0
+    while i < count {
+        if img.pixels[i] < mn { mn = img.pixels[i] }
+        if img.pixels[i] > mx { mx = img.pixels[i] }
+        if img.pixels[i + 1] < mn { mn = img.pixels[i + 1] }
+        if img.pixels[i + 1] > mx { mx = img.pixels[i + 1] }
+        if img.pixels[i + 2] < mn { mn = img.pixels[i + 2] }
+        if img.pixels[i + 2] > mx { mx = img.pixels[i + 2] }
+        i += 4
+    }
+    if mx <= mn { return fe_clone(img) }
+    let span = (mx - mn).to_f64()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let j: u64 = 0
+    while j < count {
+        dst[j] = clamp_channel((img.pixels[j].to_f64() - mn.to_f64()) * 255.0 / span)
+        dst[j + 1] = clamp_channel((img.pixels[j + 1].to_f64() - mn.to_f64()) * 255.0 / span)
+        dst[j + 2] = clamp_channel((img.pixels[j + 2].to_f64() - mn.to_f64()) * 255.0 / span)
+        dst[j + 3] = img.pixels[j + 3]
+        j += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_kuwahara(img: view image.Image, radius: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(radius) || radius < 0.0 { fail .BadOption }
+    if radius < 1.0 { return fe_clone(img) }
+    let sigma = if radius - 0.5 > 1.0e-12 { radius - 0.5 } else { 0.5 }
+    let blurred = apply_blur(img, radius, sigma)?
+    let width: i64 = std.f64.floor(radius).to_i64() + 1
+    let area = (width * width).to_f64()
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let min_variance: f64 = 1.0e300
+            let best: i64 = 3
+            let q: i64 = 0
+            while q < 4 {
+                let qx = if q == 0 || q == 2 { x.to_i64() - (width - 1) } else { x.to_i64() }
+                let qy = if q == 0 || q == 1 { y.to_i64() - (width - 1) } else { y.to_i64() }
+                let sum_l: f64 = 0.0
+                let sum_l2: f64 = 0.0
+                let oy: i64 = 0
+                while oy < width {
+                    let ox: i64 = 0
+                    while ox < width {
+                        let l = fe_luma_at(blurred, qx + ox, qy + oy)
+                        sum_l += l
+                        sum_l2 += l * l
+                        ox += 1
+                    }
+                    oy += 1
+                }
+                let variance = sum_l2 - (sum_l * sum_l) / area
+                if variance < min_variance {
+                    min_variance = variance
+                    best = q
+                }
+                q += 1
+            }
+            let bx = if best == 0 || best == 2 { x.to_i64() - (width - 1) } else { x.to_i64() }
+            let by = if best == 0 || best == 1 { y.to_i64() - (width - 1) } else { y.to_i64() }
+            let fx = bx.to_f64() + width.to_f64() / 2.0
+            let fy = by.to_f64() + width.to_f64() / 2.0
+            let out = fe_sample_bilinear(blurred, fx, fy)
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            dst[di] = out.r
+            dst[di + 1] = out.g
+            dst[di + 2] = out.b
+            dst[di + 3] = out.a
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn apply_selective_blur(img: view image.Image, radius: f64, sigma: f64, threshold: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(radius) || radius < 0.0 { fail .BadOption }
+    if !std.f64.is_finite(sigma) || sigma < 0.0 { fail .BadOption }
+    if !std.f64.is_finite(threshold) || threshold < 0.0 { fail .BadOption }
+    let eff_sigma = if std.f64.abs(sigma) < 1.0e-12 { 1.0e-12 } else { std.f64.abs(sigma) }
+    let width = fe_kernel_width_1d(radius, sigma)
+    let klen = width.to_u64() * width.to_u64()
+    let kernel: Vec<f64> = Vec.filled(klen, 0.0)
+    let ks = kernel.slice_mut(0, klen)
+    let half = ((width - 1) / 2).to_i64()
+    let denom = 2.0 * std.f64.PI * eff_sigma * eff_sigma
+    let idx: u64 = 0
+    let v: i64 = -half
+    while v <= half {
+        let u: i64 = -half
+        while u <= half {
+            let uf = u.to_f64()
+            let vf = v.to_f64()
+            ks[idx] = std.f64.exp(-(uf * uf + vf * vf) / (2.0 * eff_sigma * eff_sigma)) / denom
+            idx += 1
+            u += 1
+        }
+        v += 1
+    }
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let center = px(img, x, y)
+            let intensity = luma(center, true)
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let c: u64 = 0
+            while c < 4 {
+                let sum: f64 = 0.0
+                let gamma: f64 = 0.0
+                let oy: i64 = -half
+                let ky: u64 = 0
+                while oy <= half {
+                    let ox: i64 = -half
+                    let kx: u64 = 0
+                    while ox <= half {
+                        let sx = std.num.clamp(x.to_i64() + ox, 0, w.to_i64() - 1).to_u32()
+                        let sy = std.num.clamp(y.to_i64() + oy, 0, h.to_i64() - 1).to_u32()
+                        let sample = px(img, sx, sy)
+                        let contrast = luma(sample, true) - intensity
+                        if std.f64.abs(contrast) < threshold {
+                            let k = ks[ky * width.to_u64() + kx]
+                            let alpha = sample.a.to_f64() * (1.0 / 255.0)
+                            let aw = k * alpha
+                            let value: f64 = if c == 0 {
+                                sample.r.to_f64()
+                            } else if c == 1 {
+                                sample.g.to_f64()
+                            } else if c == 2 {
+                                sample.b.to_f64()
+                            } else {
+                                sample.a.to_f64()
+                            }
+                            sum += aw * value
+                            gamma += aw
+                        }
+                        kx += 1
+                        ox += 1
+                    }
+                    ky += 1
+                    oy += 1
+                }
+                let out_value: u8 = if gamma > 1.0e-12 {
+                    clamp_channel(sum / gamma)
+                } else if c == 0 {
+                    center.r
+                } else if c == 1 {
+                    center.g
+                } else if c == 2 {
+                    center.b
+                } else {
+                    center.a
+                }
+                dst[di + c] = out_value
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn apply_adaptive_blur(img: view image.Image, radius: f64, sigma: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(radius) || radius < 0.0 { fail .BadOption }
+    if !std.f64.is_finite(sigma) { fail .BadOption }
+    if std.f64.abs(sigma) < 1.0e-12 { return fe_clone(img) }
+    let eff_sigma = std.f64.abs(sigma)
+    let edge = apply_edge(img, radius)?
+    let leveled = fe_autolevel(edge)
+    let blurred_edge = apply_blur(leveled, radius, eff_sigma)?
+    let edge_map = fe_autolevel(blurred_edge)
+    let width = fe_kernel_width_2d(radius, eff_sigma)
+    let slots = (width / 2 + 1).to_u64()
+    let total: u64 = 0
+    let s: u64 = 0
+    while s < slots {
+        let side = width.to_u64() - s * 2
+        total += side * side
+        s += 1
+    }
+    let kernels: Vec<f64> = Vec.filled(total, 0.0)
+    let kb = kernels.slice_mut(0, total)
+    let denom = 2.0 * std.f64.PI * eff_sigma * eff_sigma
+    let start: u64 = 0
+    s = 0
+    while s < slots {
+        let side = width.to_u64() - s * 2
+        let klen = side * side
+        let half = ((side - 1) / 2).to_i64()
+        let normalize: f64 = 0.0
+        let idx: u64 = 0
+        let ky: i64 = -half
+        while ky <= half {
+            let kx: i64 = -half
+            while kx <= half {
+                let xf = kx.to_f64()
+                let yf = ky.to_f64()
+                let val = std.f64.exp(-(xf * xf + yf * yf) / (2.0 * eff_sigma * eff_sigma)) / denom
+                kb[start + idx] = val
+                normalize += val
+                idx += 1
+                kx += 1
+            }
+            ky += 1
+        }
+        kb[start + (klen - 1) / 2] = kb[start + (klen - 1) / 2] + (1.0 - normalize)
+        start += klen
+        s += 1
+    }
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let ep = px(edge_map, x, y)
+            let intensity = std.f64.clamp(luma(ep, true) * (1.0 / 255.0), 0.0, 1.0)
+            let raw = std.f64.ceil(width.to_f64() * (1.0 - intensity) - 0.5).to_i64()
+            let j0 = std.num.clamp(raw, 0, width.to_i64())
+            let j = if (j0 & 1) != 0 { j0 - 1 } else { j0 }
+            let slot = (j / 2).to_u64()
+            let side = width.to_i64() - j
+            let offset = (width.to_i64() - j) / 2
+            let kstart: u64 = 0
+            let t: u64 = 0
+            while t < slot {
+                let sside = width.to_u64() - t * 2
+                kstart += sside * sside
+                t += 1
+            }
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let c: u64 = 0
+            while c < 4 {
+                let sum: f64 = 0.0
+                let gamma: f64 = 0.0
+                let ky: i64 = 0
+                while ky < side {
+                    let kx: i64 = 0
+                    while kx < side {
+                        let sx = std.num.clamp(x.to_i64() - offset + kx, 0, w.to_i64() - 1).to_u32()
+                        let sy = std.num.clamp(y.to_i64() - offset + ky, 0, h.to_i64() - 1).to_u32()
+                        let sample = px(img, sx, sy)
+                        let k = kb[kstart + (ky * side + kx).to_u64()]
+                        let alpha = sample.a.to_f64() * (1.0 / 255.0)
+                        let aw = k * alpha
+                        let value: f64 = if c == 0 {
+                            sample.r.to_f64()
+                        } else if c == 1 {
+                            sample.g.to_f64()
+                        } else if c == 2 {
+                            sample.b.to_f64()
+                        } else {
+                            sample.a.to_f64()
+                        }
+                        sum += aw * value
+                        gamma += aw
+                        kx += 1
+                    }
+                    ky += 1
+                }
+                dst[di + c] = if gamma > 1.0e-12 { clamp_channel(sum / gamma) } else { 0 }
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+pub fn apply_blue_shift(img: view image.Image, factor: f64, sigma: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(factor) { fail .BadOption }
+    if !std.f64.is_finite(sigma) { fail .BadOption }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let i: u64 = 0
+    while i < count {
+        let r = img.pixels[i].to_f64()
+        let g = img.pixels[i + 1].to_f64()
+        let b = img.pixels[i + 2].to_f64()
+        let mn = std.f64.min(std.f64.min(r, g), b)
+        let mx = std.f64.max(std.f64.max(r, g), b)
+        let r1 = 0.5 * (r + factor * mn)
+        let g1 = 0.5 * (g + factor * mn)
+        let b1 = 0.5 * (b + factor * mn)
+        dst[i] = clamp_channel(0.5 * (r1 + factor * mx))
+        dst[i + 1] = clamp_channel(0.5 * (g1 + factor * mx))
+        dst[i + 2] = clamp_channel(0.5 * (b1 + factor * mx))
+        dst[i + 3] = img.pixels[i + 3]
+        i += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+fn fe_hull(mut f: [i64], mut g: [i64], w: u32, h: u32, x_offset: i64, y_offset: i64, polarity: i64) {
+    let stride = w.to_i64() + 2
+    let y: i64 = 0
+    while y < h.to_i64() {
+        let x: i64 = 0
+        while x < w.to_i64() {
+            let i = (y + 1) * stride + (x + 1)
+            let v = f[i.to_u64()]
+            let r = (i + y_offset * stride + x_offset).to_u64()
+            if polarity > 0 {
+                if f[r] >= v + 2 { g[i.to_u64()] = v + 1 } else { g[i.to_u64()] = v }
+            } else {
+                if f[r] <= v - 2 { g[i.to_u64()] = v - 1 } else { g[i.to_u64()] = v }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    y = 0
+    while y < h.to_i64() {
+        let x: i64 = 0
+        while x < w.to_i64() {
+            let i = (y + 1) * stride + (x + 1)
+            let v = g[i.to_u64()]
+            let r = (i + y_offset * stride + x_offset).to_u64()
+            let s = (i - y_offset * stride - x_offset).to_u64()
+            if polarity > 0 {
+                if g[s] >= v + 2 && g[r] > v { f[i.to_u64()] = v + 1 } else { f[i.to_u64()] = v }
+            } else {
+                if g[s] <= v - 2 && g[r] < v { f[i.to_u64()] = v - 1 } else { f[i.to_u64()] = v }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn apply_despeckle(img: view image.Image) -> image.Image fails { Error } {
+    validate_image(img)?
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let stride = w.to_u64() + 2
+    let buf_len = (w.to_u64() + 2) * (h.to_u64() + 2)
+    let xs: [i64; 4] = [0, 1, 1, -1]
+    let ys: [i64; 4] = [1, 0, 1, 1]
+    let c: u64 = 0
+    while c < 4 {
+        let f: Vec<i64> = Vec.filled(buf_len, 0)
+        let g: Vec<i64> = Vec.filled(buf_len, 0)
+        let fs = f.slice_mut(0, buf_len)
+        let gs = g.slice_mut(0, buf_len)
+        let y: u32 = 0
+        while y < h {
+            let x: u32 = 0
+            while x < w {
+                let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4 + c
+                let bi = (y.to_u64() + 1) * stride + (x.to_u64() + 1)
+                fs[bi] = img.pixels[at].to_i64()
+                x += 1
+            }
+            y += 1
+        }
+        let k: u64 = 0
+        while k < 4 {
+            let xo = xs[k]
+            let yo = ys[k]
+            fe_hull(mut fs, mut gs, w, h, xo, yo, 1)
+            fe_hull(mut fs, mut gs, w, h, -xo, -yo, 1)
+            fe_hull(mut fs, mut gs, w, h, -xo, -yo, -1)
+            fe_hull(mut fs, mut gs, w, h, xo, yo, -1)
+            k += 1
+        }
+        y = 0
+        while y < h {
+            let x: u32 = 0
+            while x < w {
+                let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4 + c
+                let bi = (y.to_u64() + 1) * stride + (x.to_u64() + 1)
+                let v = fs[bi]
+                dst[at] = if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+                x += 1
+            }
+            y += 1
+        }
+        c += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn fe_enhance_weight(wx: i64, wy: i64) -> f64 {
+    let ax = if wx < 0 { -wx } else { wx }
+    let ay = if wy < 0 { -wy } else { wy }
+    if ax > 2 || ay > 2 { return 0.0 }
+    if ax == 2 && ay == 2 { return 5.0 }
+    if (ax == 2 && ay == 1) || (ax == 1 && ay == 2) { return 8.0 }
+    if (ax == 2 && ay == 0) || (ax == 0 && ay == 2) { return 10.0 }
+    if ax == 1 && ay == 1 { return 20.0 }
+    if (ax == 1 && ay == 0) || (ax == 0 && ay == 1) { return 40.0 }
+    if ax == 0 && ay == 0 { return 80.0 }
+    0.0
+}
+
+pub fn apply_enhance(img: view image.Image) -> image.Image fails { Error } {
+    validate_image(img)?
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let scale = 1.0 / 255.0
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let center = px(img, x, y)
+            let cr = center.r.to_f64()
+            let cg = center.g.to_f64()
+            let cb = center.b.to_f64()
+            let ca = center.a.to_f64()
+            let agg_r: f64 = 0.0
+            let agg_g: f64 = 0.0
+            let agg_b: f64 = 0.0
+            let agg_a: f64 = 0.0
+            let total: f64 = 0.0
+            let dy: i64 = -2
+            while dy <= 2 {
+                let dx: i64 = -2
+                while dx <= 2 {
+                    let weight = fe_enhance_weight(dx, dy)
+                    if weight > 0.0 {
+                        let sx = std.num.clamp(x.to_i64() + dx, 0, w.to_i64() - 1).to_u32()
+                        let sy = std.num.clamp(y.to_i64() + dy, 0, h.to_i64() - 1).to_u32()
+                        let s = px(img, sx, sy)
+                        let sr = s.r.to_f64()
+                        let sg = s.g.to_f64()
+                        let sb = s.b.to_f64()
+                        let sa = s.a.to_f64()
+                        let d2: f64 = 0.0
+                        let mr = (cr + sr) * 0.5 * scale
+                        let dr = (cr - sr) * scale
+                        d2 += (4.0 - mr) * dr * dr
+                        let mg = (cg + sg) * 0.5 * scale
+                        let dg = (cg - sg) * scale
+                        d2 += (7.0 - mg) * dg * dg
+                        let mb = (cb + sb) * 0.5 * scale
+                        let db = (cb - sb) * scale
+                        d2 += (5.0 - mb) * db * db
+                        let ma = (ca + sa) * 0.5 * scale
+                        let da = (ca - sa) * scale
+                        d2 += (5.0 - ma) * da * da
+                        if d2 < 0.069 {
+                            agg_r += weight * sr
+                            agg_g += weight * sg
+                            agg_b += weight * sb
+                            agg_a += weight * sa
+                            total += weight
+                        }
+                    }
+                    dx += 1
+                }
+                dy += 1
+            }
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            if total > 1.0e-12 {
+                dst[di] = clamp_channel(agg_r / total)
+                dst[di + 1] = clamp_channel(agg_g / total)
+                dst[di + 2] = clamp_channel(agg_b / total)
+                dst[di + 3] = clamp_channel(agg_a / total)
+            } else {
+                dst[di] = center.r
+                dst[di + 1] = center.g
+                dst[di + 2] = center.b
+                dst[di + 3] = center.a
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+@overflow(wrap)
+fn fe_rand_next(state: u64) -> (u64, f64) {
+    let s = state
+    let next = s
+    next ^= next >> 12
+    next ^= next << 25
+    next ^= next >> 27
+    let rnd = next * 2685821657736338717u64
+    let alpha = (rnd >> 11).to_f64() * (1.0 / 9007199254740992.0)
+    (next, alpha)
+}
+
+fn fe_laplacian(img: view image.Image, width: u32) -> image.Image {
+    let w = img.w
+    let h = img.h
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let half = (width / 2).to_i64()
+    let wf = width.to_f64()
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let sum: f64 = 0.0
+            let oy: i64 = -half
+            while oy <= half {
+                let ox: i64 = -half
+                while ox <= half {
+                    sum += fe_luma_at(img, x.to_i64() + ox, y.to_i64() + oy)
+                    ox += 1
+                }
+                oy += 1
+            }
+            let center = fe_luma_at(img, x.to_i64(), y.to_i64())
+            let value = clamp_channel(wf * wf * center - sum)
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            dst[di] = value
+            dst[di + 1] = value
+            dst[di + 2] = value
+            dst[di + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+fn fe_downscale_half(img: view image.Image) -> image.Image {
+    let ow = if img.w >= 2 { img.w / 2 } else { 1 }
+    let oh = if img.h >= 2 { img.h / 2 } else { 1 }
+    let count = ow.to_u64() * oh.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < oh {
+        let x: u32 = 0
+        while x < ow {
+            let sx0 = x * 2
+            let sy0 = y * 2
+            let sx1 = std.num.min(sx0 + 1, img.w - 1)
+            let sy1 = std.num.min(sy0 + 1, img.h - 1)
+            let p00 = px(img, sx0, sy0)
+            let p10 = px(img, sx1, sy0)
+            let p01 = px(img, sx0, sy1)
+            let p11 = px(img, sx1, sy1)
+            let di = (y.to_u64() * ow.to_u64() + x.to_u64()) * 4
+            dst[di] = clamp_channel((p00.r.to_f64() + p10.r.to_f64() + p01.r.to_f64() + p11.r.to_f64()) * 0.25)
+            dst[di + 1] = clamp_channel((p00.g.to_f64() + p10.g.to_f64() + p01.g.to_f64() + p11.g.to_f64()) * 0.25)
+            dst[di + 2] = clamp_channel((p00.b.to_f64() + p10.b.to_f64() + p01.b.to_f64() + p11.b.to_f64()) * 0.25)
+            dst[di + 3] = clamp_channel((p00.a.to_f64() + p10.a.to_f64() + p01.a.to_f64() + p11.a.to_f64()) * 0.25)
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: ow, h: oh, pixels: move pixels }
+}
+
+pub fn apply_sketch(img: view image.Image, radius: f64, sigma: f64, angle: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(radius) || radius < 0.0 { fail .BadOption }
+    if !std.f64.is_finite(sigma) || sigma < 0.0 { fail .BadOption }
+    if !std.f64.is_finite(angle) { fail .BadOption }
+    let rw = img.w * 2
+    let rh = img.h * 2
+    let total = rw.to_u64() * rh.to_u64()
+    let noise_pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let nd = noise_pixels.slice_mut(0, total * 4)
+    let state: u64 = 0x9E3779B97F4A7C15u64
+    let i: u64 = 0
+    while i < total {
+        let (next, value) = fe_rand_next(state)
+        state = next
+        let q = clamp_channel(value * 255.0)
+        nd[i * 4] = q
+        nd[i * 4 + 1] = q
+        nd[i * 4 + 2] = q
+        nd[i * 4 + 3] = 255
+        i += 1
+    }
+    let noise = image.Image { w: rw, h: rh, pixels: noise_pixels }
+    let blurred = apply_motion_blur(noise, radius, sigma, angle)?
+    let edge_w = fe_kernel_width_1d(radius, 0.5)
+    let edge = fe_laplacian(blurred, edge_w)
+    let normalized = apply_normalize(edge)
+    let negated = apply_negate(normalized)
+    let dodge = fe_downscale_half(negated)
+    let dodged = apply_composite(img, dodge, .ColorDodge, 0, 0, .NorthWest)?
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let j: u64 = 0
+    while j < count {
+        dst[j] = dodged.pixels[j]
+        dst[j + 1] = dodged.pixels[j + 1]
+        dst[j + 2] = dodged.pixels[j + 2]
+        dst[j + 3] = clamp_channel(img.pixels[j + 3].to_f64() * 0.8)
+        j += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+pub fn apply_local_contrast(img: view image.Image, radius: f64, strength: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(radius) { fail .BadOption }
+    if !std.f64.is_finite(strength) { fail .BadOption }
+    let w = img.w
+    let h = img.h
+    let max_dim = std.num.max(w, h).to_f64()
+    let width: i64 = (max_dim * 0.002 * std.f64.abs(radius)).to_i64()
+    let tw = (width + 1).to_f64()
+    let total_weight = tw * tw * tw * tw
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let y: u32 = 0
+    while y < h {
+        let x: u32 = 0
+        while x < w {
+            let center = px(img, x, y)
+            let src_val = luma(center, true)
+            let sum: f64 = 0.0
+            let oy: i64 = -width
+            while oy <= width {
+                let ay = if oy < 0 { -oy } else { oy }
+                let wy = (width + 1 - ay).to_f64()
+                let row_sum: f64 = 0.0
+                let ox: i64 = -width
+                while ox <= width {
+                    let ax = if ox < 0 { -ox } else { ox }
+                    let wx = (width + 1 - ax).to_f64()
+                    row_sum += wx * fe_luma_at(img, x.to_i64() + ox, y.to_i64() + oy)
+                    ox += 1
+                }
+                sum += wy * row_sum
+                oy += 1
+            }
+            let avg = sum / total_weight
+            let di = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            if src_val > 1.0e-12 {
+                let local = (src_val - avg) * (strength / 100.0)
+                let mult = (src_val + local) / src_val
+                dst[di] = clamp_channel(center.r.to_f64() * mult)
+                dst[di + 1] = clamp_channel(center.g.to_f64() * mult)
+                dst[di + 2] = clamp_channel(center.b.to_f64() * mult)
+            } else {
+                dst[di] = 0
+                dst[di + 1] = 0
+                dst[di + 2] = 0
+            }
+            dst[di + 3] = center.a
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

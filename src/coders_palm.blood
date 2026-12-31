@@ -1,0 +1,199 @@
+namespace app
+
+const PALM_DIRECT_FLAG: u16 = 0x8000
+
+fn palm_read_u16_be(bytes: [u8], at: u64) -> u16 {
+    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
+}
+
+fn palm_packbits_row(row: [u8], mut out: std.bytes.Bytes) {
+    let n = row.len()
+    let i: u64 = 0
+    while i < n {
+        let run: u64 = 1
+        while i + run < n && run < 128 && row[i + run] == row[i] {
+            run += 1
+        }
+        if run >= 3 {
+            out.push_byte((257 - run).to_u8())
+            out.push_byte(row[i])
+            i += run
+        } else {
+            let start = i
+            let lit: u64 = 0
+            let done = false
+            while i < n && lit < 128 && !done {
+                if i > start && i + 2 < n && row[i] == row[i + 1] && row[i] == row[i + 2] {
+                    done = true
+                } else {
+                    i += 1
+                    lit += 1
+                }
+            }
+            out.push_byte((lit - 1).to_u8())
+            let k: u64 = 0
+            while k < lit {
+                out.push_byte(row[start + k])
+                k += 1
+            }
+        }
+    }
+}
+
+fn palm_unpackbits_row(bytes: [u8], at_in: u64, out_len: u64) -> (Vec<u8>, u64) fails { Error } {
+    let row: Vec<u8> = Vec.filled(out_len, 0)
+    let dst = row.slice_mut(0, out_len)
+    let filled: u64 = 0
+    let at = at_in
+    while filled < out_len {
+        if at >= bytes.len() { fail .Malformed }
+        let n = bytes[at]
+        at += 1
+        if n <= 127 {
+            let count = n.to_u64() + 1
+            if at + count > bytes.len() { fail .Malformed }
+            let k: u64 = 0
+            while k < count && filled < out_len {
+                dst[filled] = bytes[at + k]
+                filled += 1
+                k += 1
+            }
+            at += count
+        } else if n >= 129 {
+            let count = 257 - n.to_u64()
+            if at >= bytes.len() { fail .Malformed }
+            let value = bytes[at]
+            at += 1
+            let k: u64 = 0
+            while k < count && filled < out_len {
+                dst[filled] = value
+                filled += 1
+                k += 1
+            }
+        }
+    }
+    (row, at)
+}
+
+fn palm_is_direct(img: view image.Image) -> bool {
+    let total = img.w.to_u64() * img.h.to_u64()
+    let p: u64 = 0
+    while p < total {
+        let base = p * 4
+        if img.pixels[base] != img.pixels[base + 1] || img.pixels[base + 1] != img.pixels[base + 2] {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+pub fn encode_palm(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let direct = palm_is_direct(img)
+    let plane_bytes = (w + 1) / 2
+    let row_bytes: u64 = if direct { plane_bytes * 4 } else { plane_bytes }
+    if row_bytes > 65535 { fail .Unsupported }
+    let flags: u16 = if direct { PALM_DIRECT_FLAG } else { 0 }
+    let bits: u8 = if direct { 16 } else { 4 }
+    let out = std.bytes.Bytes.with_capacity(16 + row_bytes * h)
+    out.push_u16_be(img.w.to_u16())
+    out.push_u16_be(img.h.to_u16())
+    out.push_u16_be(row_bytes.to_u16())
+    out.push_u16_be(flags)
+    out.push_byte(bits)
+    out.push_byte(1) // version
+    out.push_u16_be(0) // next_depth
+    out.push_byte(0) // transparent index
+    out.push_byte(0) // compression: PackBits per row
+    out.push_u16_be(0)
+    let y: u64 = 0
+    while y < h {
+        let row: Vec<u8> = Vec.filled(row_bytes, 0)
+        let dst = row.slice_mut(0, row_bytes)
+        let x: u64 = 0
+        if direct {
+            while x < w {
+                let base = (y * w + x) * 4
+                let nib_r = img.pixels[base] >> 4
+                let nib_g = img.pixels[base + 1] >> 4
+                let nib_b = img.pixels[base + 2] >> 4
+                let at = x / 2
+                let shift: u8 = if x % 2 == 0 { 4 } else { 0 }
+                dst[at] = dst[at] | (nib_r << shift)
+                dst[plane_bytes + at] = dst[plane_bytes + at] | (nib_g << shift)
+                dst[plane_bytes * 2 + at] = dst[plane_bytes * 2 + at] | (nib_b << shift)
+                x += 1
+            }
+        } else {
+            while x < w {
+                let base = (y * w + x) * 4
+                let nib = img.pixels[base] >> 4
+                let at = x / 2
+                let shift: u8 = if x % 2 == 0 { 4 } else { 0 }
+                dst[at] = dst[at] | (nib << shift)
+                x += 1
+            }
+        }
+        palm_packbits_row(row.view_of(), mut out)
+        y += 1
+    }
+    out.into_vec()
+}
+
+pub fn decode_palm(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < 16 { fail .Malformed }
+    let w = palm_read_u16_be(bytes, 0).to_u32()
+    let h = palm_read_u16_be(bytes, 2).to_u32()
+    let row_bytes = palm_read_u16_be(bytes, 4).to_u64()
+    let flags = palm_read_u16_be(bytes, 6)
+    let bits = bytes[8]
+    let version = bytes[9]
+    if w == 0 || h == 0 { fail .Malformed }
+    if version > 2 { fail .UnsupportedFormat }
+    let direct = (flags & PALM_DIRECT_FLAG) != 0
+    let plane_bytes = (w.to_u64() + 1) / 2
+    if direct {
+        if bits != 16 { fail .UnsupportedFormat }
+        if row_bytes != plane_bytes * 4 { fail .Malformed }
+    } else {
+        if bits != 4 { fail .UnsupportedFormat }
+        if row_bytes != plane_bytes { fail .Malformed }
+    }
+    let total = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let at: u64 = 16
+    let y: u64 = 0
+    while y < h.to_u64() {
+        let (row, next_at) = palm_unpackbits_row(bytes, at, row_bytes)?
+        at = next_at
+        let x: u64 = 0
+        while x < w.to_u64() {
+            let base = (y * w.to_u64() + x) * 4
+            let byte_at = x / 2
+            let shift: u8 = if x % 2 == 0 { 4 } else { 0 }
+            if direct {
+                let nr = (row[byte_at] >> shift) & 15
+                let ng = (row[plane_bytes + byte_at] >> shift) & 15
+                let nb = (row[plane_bytes * 2 + byte_at] >> shift) & 15
+                dst[base] = nr * 17
+                dst[base + 1] = ng * 17
+                dst[base + 2] = nb * 17
+                dst[base + 3] = 255
+            } else {
+                let ng = (row[byte_at] >> shift) & 15
+                let v = ng * 17
+                dst[base] = v
+                dst[base + 1] = v
+                dst[base + 2] = v
+                dst[base + 3] = 255
+            }
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w, h: h, pixels: move pixels }
+}

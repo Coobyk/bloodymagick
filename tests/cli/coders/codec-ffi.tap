@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Native-codec FFI coverage: AVIF, JPEG XL, and video first frame.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 4
+
+"$MAGICK" "$ROOT/tests/input/sample.avif" "$TMP/avif.ppm" >/dev/null 2>&1
+tap_eq "AVIF decodes" "4x3" "$(identify -format '%wx%h' "$TMP/avif.ppm" 2>/dev/null)"
+
+"$MAGICK" "$FIXTURES/checker.png" -quality 100 "$TMP/checker.jxl" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker.jxl" "$TMP/checker-jxl.ppm" >/dev/null 2>&1
+tap_eq "JPEG XL round trips" "64x64" "$(identify -format '%wx%h' "$TMP/checker-jxl.ppm" 2>/dev/null)"
+tap_run "JPEG XL pixels round trip" "$MAGICK" compare "$FIXTURES/checker.png" "$TMP/checker-jxl.ppm"
+
+"$MAGICK" "$ROOT/tests/input/sample.mp4" "$TMP/video.ppm" >/dev/null 2>&1
+tap_eq "video first frame decodes" "16x16" "$(identify -format '%wx%h' "$TMP/video.ppm" 2>/dev/null)"
+
+tap_finish

@@ -1,0 +1,264 @@
+namespace app
+
+fn fe_test_images_equal(a: view image.Image, b: view image.Image) -> bool {
+    if a.w != b.w || a.h != b.h { return false }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn fe_test_images_differ(a: view image.Image, b: view image.Image) -> bool {
+    if a.w != b.w || a.h != b.h { return true }
+    let i: u64 = 0
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] { return true }
+        i += 1
+    }
+    false
+}
+
+test "kuwahara leaves a flat image unchanged" {
+    let img = blank_image(6, 6, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let k = apply_kuwahara(img, 2.0)?
+    assert k.w == 6 && k.h == 6
+    assert fe_test_images_equal(k, img)
+}
+
+test "kuwahara suppresses an isolated impulse" {
+    let img = blank_image(7, 7, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    set_px(mut dst, 3, 3, 7, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let k = apply_kuwahara(img, 2.0)?
+    assert k.w == 7 && k.h == 7
+    assert px(k, 3, 3).r < 200
+    assert px(k, 3, 3).a == 255
+}
+
+test "kuwahara radius below one returns the input" {
+    let img = blank_image(4, 4, Rgba { r: 10, g: 20, b: 30, a: 255 })
+    let dst = img.pixels.slice_mut(0, 64)
+    set_px(mut dst, 1, 1, 4, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    let k = apply_kuwahara(img, 0.5)?
+    assert fe_test_images_equal(k, img)
+}
+
+test "kuwahara matches upstream on a single impulse" {
+    let img = blank_image(4, 4, Rgba { r: 10, g: 10, b: 10, a: 255 })
+    let dst = img.pixels.slice_mut(0, 64)
+    set_px(mut dst, 1, 1, 4, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let k = apply_kuwahara(img, 1.0)?
+    assert px(k, 1, 1).r == 101
+    assert px(k, 0, 0).r == 14
+    assert px(k, 3, 3).r == 10
+}
+
+test "kuwahara rejects a negative radius" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_kuwahara(img, -1.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "selective blur leaves a flat image unchanged" {
+    let img = blank_image(5, 5, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let s = apply_selective_blur(img, 0.0, 1.0, 25.5)?
+    assert s.w == 5 && s.h == 5
+    assert fe_test_images_equal(s, img)
+}
+
+test "selective blur with zero threshold is identity" {
+    let img = blank_image(5, 1, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 20)
+    set_px(mut dst, 2, 0, 5, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let s = apply_selective_blur(img, 0.0, 1.0, 0.0)?
+    assert fe_test_images_equal(s, img)
+}
+
+test "selective blur averages samples within threshold" {
+    let img = blank_image(9, 9, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 324)
+    set_px(mut dst, 4, 4, 9, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let s = apply_selective_blur(img, 0.0, 1.0, 255.0)?
+    assert px(s, 4, 4).r == 116
+    assert px(s, 4, 4).a == 255
+    assert px(s, 0, 0).r == 100
+}
+
+test "selective blur only mixes similar samples" {
+    let img = blank_image(9, 9, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 324)
+    set_px(mut dst, 4, 4, 9, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let s = apply_selective_blur(img, 0.0, 1.0, 25.0)?
+    assert px(s, 4, 4).r == 200
+    assert px(s, 4, 0).r == 100
+}
+
+test "selective blur rejects a negative radius" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_selective_blur(img, -1.0, 1.0, 10.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "adaptive blur leaves a flat image unchanged" {
+    let img = blank_image(5, 5, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let a = apply_adaptive_blur(img, 0.0, 1.0)?
+    assert a.w == 5 && a.h == 5
+    assert fe_test_images_equal(a, img)
+}
+
+test "adaptive blur with zero sigma is identity" {
+    let img = blank_image(5, 5, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 100)
+    set_px(mut dst, 2, 2, 5, Rgba { r: 200, g: 100, b: 50, a: 255 })
+    let a = apply_adaptive_blur(img, 0.0, 0.0)?
+    assert fe_test_images_equal(a, img)
+}
+
+test "adaptive blur smooths an impulse" {
+    let img = blank_image(7, 7, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    set_px(mut dst, 3, 3, 7, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let a = apply_adaptive_blur(img, 0.0, 1.0)?
+    assert a.w == 7 && a.h == 7
+    assert px(a, 3, 3).r < 200
+    assert px(a, 3, 3).a == 255
+}
+
+test "blue shift matches the ImageMagick channel formula" {
+    let img = blank_image(1, 1, Rgba { r: 100, g: 50, b: 0, a: 255 })
+    let b = apply_blue_shift(img, 1.5, 1.0)?
+    let p = px(b, 0, 0)
+    assert p.r == 100
+    assert p.g == 88
+    assert p.b == 75
+    assert p.a == 255
+}
+
+test "blue shift brightens flat colours" {
+    let img = blank_image(2, 2, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let b = apply_blue_shift(img, 2.0, 1.0)?
+    assert px(b, 0, 0).r == 175
+    assert px(b, 1, 1).g == 175
+    assert px(b, 1, 1).b == 175
+}
+
+test "blue shift rejects a non-finite factor" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_blue_shift(img, 1.0 / 0.0, 1.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "despeckle matches upstream on a flat image" {
+    let img = blank_image(5, 5, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let d = apply_despeckle(img)?
+    assert d.w == 5 && d.h == 5
+    assert px(d, 2, 2).r == 99
+}
+
+test "despeckle darkens the zero-padded border like upstream" {
+    let img = blank_image(5, 5, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let d = apply_despeckle(img)?
+    assert px(d, 0, 0).r == 94
+    assert px(d, 1, 1).r == 99
+}
+
+test "despeckle preserves dimensions and alpha" {
+    let img = blank_image(7, 7, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    set_px(mut dst, 3, 3, 7, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let d = apply_despeckle(img)?
+    assert d.w == 7 && d.h == 7
+    assert px(d, 3, 3).a == 255
+    assert px(d, 3, 3).b == 234
+}
+
+test "despeckle reduces an isolated speckle" {
+    let img = blank_image(7, 7, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    set_px(mut dst, 3, 3, 7, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let d = apply_despeckle(img)?
+    assert px(d, 3, 3).r < 250
+}
+
+test "enhance leaves a flat image unchanged" {
+    let img = blank_image(5, 5, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let e = apply_enhance(img)?
+    assert e.w == 5 && e.h == 5
+    assert fe_test_images_equal(e, img)
+}
+
+test "enhance preserves dimensions and blends a soft bump" {
+    let img = blank_image(7, 7, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    set_px(mut dst, 3, 3, 7, Rgba { r: 110, g: 110, b: 110, a: 255 })
+    let e = apply_enhance(img)?
+    assert e.w == 7 && e.h == 7
+    assert px(e, 3, 3).a == 255
+    assert px(e, 3, 3).r == 102
+    assert px(e, 0, 0).r == 100
+}
+
+test "enhance keeps a high-contrast speckle" {
+    let img = blank_image(7, 7, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 196)
+    set_px(mut dst, 3, 3, 7, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let e = apply_enhance(img)?
+    assert px(e, 3, 3).r == 250
+    assert px(e, 3, 2).r == 100
+}
+
+test "sketch preserves dimensions and scales alpha" {
+    let img = blank_image(8, 8, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let s = apply_sketch(img, 0.0, 1.0, 0.0)?
+    assert s.w == 8 && s.h == 8
+    assert px(s, 4, 4).a == 204
+    assert px(s, 0, 0).a == 204
+}
+
+test "sketch responds to edges" {
+    let img = blank_image(8, 8, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 256)
+    set_px(mut dst, 4, 4, 8, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let s = apply_sketch(img, 0.0, 1.0, 0.0)?
+    assert fe_test_images_differ(s, img)
+}
+
+test "sketch is deterministic" {
+    let img = blank_image(8, 8, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 256)
+    set_px(mut dst, 4, 4, 8, Rgba { r: 250, g: 250, b: 250, a: 255 })
+    let a = apply_sketch(img, 0.0, 1.0, 0.0)?
+    let b = apply_sketch(img, 0.0, 1.0, 0.0)?
+    assert fe_test_images_equal(a, b)
+}
+
+test "sketch rejects a negative sigma" {
+    let img = blank_image(4, 4, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_sketch(img, 0.0, -1.0, 0.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}
+
+test "local contrast leaves a flat image unchanged" {
+    let img = blank_image(16, 16, Rgba { r: 100, g: 150, b: 200, a: 255 })
+    let lc = apply_local_contrast(img, 100.0, 50.0)?
+    assert lc.w == 16 && lc.h == 16
+    assert fe_test_images_equal(lc, img)
+}
+
+test "local contrast boosts a bright region" {
+    let img = blank_image(16, 16, Rgba { r: 100, g: 100, b: 100, a: 255 })
+    let dst = img.pixels.slice_mut(0, 1024)
+    set_px(mut dst, 8, 8, 16, Rgba { r: 200, g: 200, b: 200, a: 255 })
+    let lc = apply_local_contrast(img, 100.0, 50.0)?
+    assert px(lc, 8, 8).r > 200
+    assert px(lc, 8, 8).a == 255
+    assert px(lc, 0, 0).a == 255
+}
+
+test "local contrast rejects a non-finite radius" {
+    let img = blank_image(2, 2, Rgba { r: 0, g: 0, b: 0, a: 255 })
+    let r: Result<image.Image, Error> = try { .Ok(apply_local_contrast(img, 1.0 / 0.0, 50.0)?) } catch { err => .Err(err) }
+    assert r is .Err(.BadOption)
+}

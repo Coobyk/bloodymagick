@@ -1,0 +1,1 @@
+{"allow": ["large_copy_struct", "shadowed_param", "checked_arith_in_wrap_helper", "bool_param_flag", "unmarked_copy", "manual_for_else", "unwired_export"]}

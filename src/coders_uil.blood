@@ -1,0 +1,256 @@
+namespace app
+
+// X-Motif UIL icon tables, matching ImageMagick's coders/uil.c: a "/* UIL */"
+// banner, a color_table with one entry per palette color, and an icon block
+// whose rows are strings of cixel characters.  ImageMagick only writes UIL;
+// the decoder here reads the same layout back for round trips.
+
+const UIL_CIXELS: str = " .XoO+@#$%&*=-;:>,<1234567890qwertyuipasdfghjklzxcvbnmMNBVCZASDFGHJKLPIUYTREWQ!~^/()_`'][{}|"
+const UIL_MAX_CIXELS: u64 = 92
+const UIL_MAX_COLORS: u64 = 256
+
+fn uil_hex_digit(v: u8) -> u8 {
+    if v < 10 { 48u8 + v } else { 55u8 + v }
+}
+
+fn uil_push_hex(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(uil_hex_digit(v >> 4))
+    out.push_byte(uil_hex_digit(v & 15))
+}
+
+fn uil_sanitize_name(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        let keep = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+        out.push_byte(if keep { c } else { '_' })
+        i += 1
+    }
+    let text = std.text.from_utf8_lossy(out.into_vec())
+    if text.len() == 0 { return "image" }
+    let first = text.byte(0)
+    if first >= '0' && first <= '9' { return "_${text}" }
+    text.clone()
+}
+
+fn uil_push_symbol(mut out: std.bytes.Bytes, cpp: u64, index: u64) {
+    let cixels = std.bytes.of_str(UIL_CIXELS)
+    out.push_byte(cixels[index % UIL_MAX_CIXELS])
+    if cpp >= 2 {
+        out.push_byte(cixels[(index / UIL_MAX_CIXELS) % UIL_MAX_CIXELS])
+    }
+}
+
+fn uil_push_symbol_quoted(mut out: std.bytes.Bytes, cpp: u64, index: u64) {
+    let cixels = std.bytes.of_str(UIL_CIXELS)
+    let lo = cixels[index % UIL_MAX_CIXELS]
+    if lo == '\'' { out.push_byte('\''); out.push_byte('\'') } else { out.push_byte(lo) }
+    if cpp >= 2 {
+        let hi = cixels[(index / UIL_MAX_CIXELS) % UIL_MAX_CIXELS]
+        if hi == '\'' { out.push_byte('\''); out.push_byte('\'') } else { out.push_byte(hi) }
+    }
+}
+
+pub fn encode_uil(img: view image.Image, name: str) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let total = img.w.to_u64() * img.h.to_u64()
+    let palette: Vec<u32> = Vec.with_capacity(64)
+    let indices: Vec<u32> = Vec.with_capacity(total)
+    let p: u64 = 0
+    while p < total {
+        let src = p * 4
+        let key = (img.pixels[src].to_u32() << 16) | (img.pixels[src + 1].to_u32() << 8) | img.pixels[src + 2].to_u32()
+        let idx: i64 = -1
+        let k: u64 = 0
+        while k < palette.len() {
+            if palette[k] == key { idx = k.to_i64(); break }
+            k += 1
+        }
+        if idx < 0 {
+            if palette.len() >= UIL_MAX_COLORS { fail .Unsupported }
+            idx = palette.len().to_i64()
+            palette.push(key)
+        }
+        indices.push(idx.to_u32())
+        p += 1
+    }
+    let cpp: u64 = if palette.len() > UIL_MAX_CIXELS { 2 } else { 1 }
+    let ident = uil_sanitize_name(name)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("/* UIL */\n")
+    out.push_str("value\n")
+    out.push_str("  ${ident}_ct : color_table(\n")
+    let i: u64 = 0
+    while i < palette.len() {
+        let key = palette[i]
+        let c = Rgba {
+            r: ((key >> 16) & 255).to_u8(),
+            g: ((key >> 8) & 255).to_u8(),
+            b: (key & 255).to_u8(),
+            a: 255,
+        }
+        out.push_str("    color('#")
+        uil_push_hex(mut out, c.r)
+        uil_push_hex(mut out, c.g)
+        uil_push_hex(mut out, c.b)
+        out.push_str("',")
+        if luma(c, true) < 127.5 { out.push_str("background") } else { out.push_str("foreground") }
+        out.push_str(") = '")
+        uil_push_symbol_quoted(mut out, cpp, i)
+        out.push_str("'")
+        if i + 1 == palette.len() { out.push_str(");\n") } else { out.push_str(",\n") }
+        i += 1
+    }
+    out.push_str("  ${ident}_icon : icon(color_table = ${ident}_ct,\n")
+    let y: u64 = 0
+    while y < img.h.to_u64() {
+        out.push_str("    \"")
+        let x: u64 = 0
+        while x < img.w.to_u64() {
+            let index = indices[y * img.w.to_u64() + x].to_u64()
+            uil_push_symbol(mut out, cpp, index)
+            x += 1
+        }
+        if y + 1 == img.h.to_u64() { out.push_str("\");\n") } else { out.push_str("\",\n") }
+        y += 1
+    }
+    out.into_vec()
+}
+
+fn uil_cixel_index(c: u8) -> i64 {
+    let cixels = std.bytes.of_str(UIL_CIXELS)
+    let i: u64 = 0
+    while i < cixels.len() {
+        if cixels[i] == c { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+fn uil_line_symbol(line: str) -> str fails { Error } {
+    let lb = std.bytes.of_str(line)
+    let at0 = std.bytes.find(lb, 0, lb.len(), "= '")
+    if at0 >= lb.len() { fail .Malformed }
+    let at = at0 + 3
+    let out = std.bytes.Bytes.with_capacity(4)
+    let done = false
+    while at < lb.len() && !done {
+        let c = lb[at]
+        if c == '\'' {
+            if at + 1 < lb.len() && lb[at + 1] == '\'' {
+                out.push_byte('\'')
+                at += 2
+            } else {
+                done = true
+            }
+        } else {
+            out.push_byte(c)
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+fn uil_color_name(line: str) -> str fails { Error } {
+    let lb = std.bytes.of_str(line)
+    let at0 = std.bytes.find(lb, 0, lb.len(), "'")
+    if at0 >= lb.len() { fail .Malformed }
+    let at = at0 + 1
+    let out = std.bytes.Bytes.with_capacity(8)
+    let done = false
+    while at < lb.len() && !done {
+        if lb[at] == '\'' { done = true } else { out.push_byte(lb[at]); at += 1 }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+fn uil_row_text(line: str) -> str fails { Error } {
+    let lb = std.bytes.of_str(line)
+    let at0 = std.bytes.find(lb, 0, lb.len(), "\"")
+    if at0 >= lb.len() { fail .Malformed }
+    let at = at0 + 1
+    let out = std.bytes.Bytes.with_capacity(lb.len())
+    let done = false
+    while at < lb.len() && !done {
+        if lb[at] == '"' { done = true } else { out.push_byte(lb[at]); at += 1 }
+    }
+    if !done { fail .Malformed }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+pub fn decode_uil(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() == 0 { fail .Malformed }
+    let text = std.text.from_utf8_lossy(bytes)
+    let lines = text.split("\n")
+    let palette: Vec<Rgba> = Vec.new()
+    let rows: Vec<str> = Vec.new()
+    let state: u32 = 0
+    let li: u64 = 0
+    while li < lines.len() {
+        let t = lines[li].clone().trim()
+        if state == 0 {
+            let tb = std.bytes.of_str(t)
+            if std.bytes.find(tb, 0, tb.len(), ": color_table(") < tb.len() { state = 1 }
+        } else if state == 1 {
+            let tb = std.bytes.of_str(t)
+            if t.starts_with("color(") || t.starts_with("background color") {
+                let name = uil_color_name(t)?
+                let symbol = uil_line_symbol(t)?
+                let sb = std.bytes.of_str(symbol)
+                if sb.len() == 0 { fail .Malformed }
+                let color = if std.text.ascii_lower_str(name) == "none" {
+                    Rgba { r: 0, g: 0, b: 0, a: 0 }
+                } else {
+                    parse_color(name)?
+                }
+                palette.push(color)
+                if std.bytes.find(tb, 0, tb.len(), ");") < tb.len() { state = 2 }
+            } else if std.bytes.find(tb, 0, tb.len(), ");") < tb.len() {
+                state = 2
+            }
+        } else if state == 2 {
+            if t.starts_with("\"") {
+                rows.push(uil_row_text(t)?)
+            }
+        }
+        li += 1
+    }
+    if palette.len() == 0 || rows.len() == 0 { fail .Malformed }
+    let cpp: u64 = if palette.len() > UIL_MAX_CIXELS { 2 } else { 1 }
+    let first_row = std.bytes.of_str(rows[0])
+    if first_row.len() == 0 || first_row.len() % cpp != 0 { fail .Malformed }
+    let w = first_row.len() / cpp
+    let h = rows.len()
+    if w == 0 { fail .Malformed }
+    let total = w * h
+    let pixels: Vec<u8> = Vec.filled(total * 4, 0)
+    let dst = pixels.slice_mut(0, total * 4)
+    let y: u64 = 0
+    while y < h {
+        let row = std.bytes.of_str(rows[y])
+        if row.len() != w * cpp { fail .Malformed }
+        let x: u64 = 0
+        while x < w {
+            let lo = uil_cixel_index(row[x * cpp])
+            if lo < 0 { fail .Malformed }
+            let palette_index = lo.to_u64()
+            if cpp >= 2 {
+                let hi = uil_cixel_index(row[x * cpp + 1])
+                if hi < 0 { fail .Malformed }
+                palette_index += hi.to_u64() * UIL_MAX_CIXELS
+            }
+            if palette_index >= palette.len() { fail .Malformed }
+            let c = palette[palette_index]
+            let base = (y * w + x) * 4
+            dst[base] = c.r
+            dst[base + 1] = c.g
+            dst[base + 2] = c.b
+            dst[base + 3] = c.a
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move pixels }
+}

@@ -1,0 +1,357 @@
+namespace app
+
+// ImageMagick-compatible -chop: remove a rectangle from inside the image and
+// join the remaining pixels. Matches ChopImage() geometry normalization in
+// MagickCore/transform.c.
+pub fn apply_chop(img: view image.Image, w: u32, h: u32, x: i64, y: i64) -> image.Image fails { Error } {
+    validate_image(img)?
+    let cw = w.to_i64()
+    let ch = h.to_i64()
+    let cx = x
+    let cy = y
+    if cw == 0 { cx = 0 }
+    if ch == 0 { cy = 0 }
+    if cx < 0 {
+        if cw <= -(cx + 1) { fail .BadGeometry }
+        cw -= (-(cx + 1)) + 1
+        cx = 0
+    }
+    if cy < 0 {
+        if ch <= -(cy + 1) { fail .BadGeometry }
+        ch -= (-(cy + 1)) + 1
+        cy = 0
+    }
+    if cx > img.w.to_i64() || cy > img.h.to_i64() { fail .BadGeometry }
+    if cw > img.w.to_i64() - cx { cw = img.w.to_i64() - cx }
+    if ch > img.h.to_i64() - cy { ch = img.h.to_i64() - cy }
+    if cw >= img.w.to_i64() || ch >= img.h.to_i64() { fail .BadGeometry }
+    let ow = img.w.to_i64() - cw
+    let oh = img.h.to_i64() - ch
+    let count = ow.to_u64() * oh.to_u64() * 4
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let oy: i64 = 0
+    while oy < oh {
+        let sy = if oy < cy { oy } else { oy + ch }
+        let ox: i64 = 0
+        while ox < ow {
+            let sx = if ox < cx { ox } else { ox + cw }
+            set_px(mut dst, ox.to_u32(), oy.to_u32(), ow.to_u32(), px(img, sx.to_u32(), sy.to_u32()))
+            ox += 1
+        }
+        oy += 1
+    }
+    image.Image { w: ow.to_u32(), h: oh.to_u32(), pixels: move pixels }
+}
+
+fn splice_copy_row(mut dst: [u8], out_w: u32, out_row: u32, src: view image.Image, src_row: i64, w: u32, x: i64) {
+    if src_row < 0 || src_row >= src.h.to_i64() { return }
+    let left_end = std.num.min(x, out_w.to_i64())
+    let left_count = if left_end < 0 { 0 } else { left_end }
+    let gap_end = x + w.to_i64()
+    let copy_start = std.num.max(left_count, gap_end)
+    if copy_start > out_w.to_i64() { copy_start = out_w.to_i64() }
+    let ox: i64 = 0
+    while ox < left_count {
+        if ox < src.w.to_i64() {
+            set_px(mut dst, ox.to_u32(), out_row, out_w, px(src, ox.to_u32(), src_row.to_u32()))
+        }
+        ox += 1
+    }
+    let start_ox = std.num.max(left_count, copy_start)
+    let ox2: i64 = start_ox
+    let src_col_base = left_count + (start_ox - copy_start)
+    while ox2 < out_w.to_i64() {
+        let sx = src_col_base + (ox2 - start_ox)
+        if sx >= 0 && sx < src.w.to_i64() {
+            set_px(mut dst, ox2.to_u32(), out_row, out_w, px(src, sx.to_u32(), src_row.to_u32()))
+        }
+        ox2 += 1
+    }
+}
+
+// ImageMagick-compatible -splice: insert a solid background rectangle at
+// (x, y) sized w x h, expanding the canvas. Mirrors SpliceImage() row and
+// column handling in MagickCore/transform.c.
+pub fn apply_splice(img: view image.Image, w: u32, h: u32, x: i64, y: i64, bg: Rgba) -> image.Image {
+    let out_w = img.w.to_u64() + w.to_u64()
+    let out_h = img.h.to_u64() + h.to_u64()
+    let count = out_w * out_h * 4
+    let ow = out_w.to_u32()
+    let oh = out_h.to_u32()
+    let base = blank_image(ow, oh, bg)
+    let base_pixels = base.pixels
+    let base_dst = base_pixels.slice_mut(0, count)
+    let top_end = std.num.min(y, oh.to_i64())
+    let top_count = if top_end < 0 { 0 } else { top_end }
+    let oy: i64 = 0
+    while oy < top_count {
+        splice_copy_row(mut base_dst, ow, oy.to_u32(), img, oy, w, x)
+        oy += 1
+    }
+    let bottom_start = std.num.max(y + h.to_i64(), 0)
+    let by: i64 = bottom_start
+    while by < oh.to_i64() {
+        splice_copy_row(mut base_dst, ow, by.to_u32(), img, by - h.to_i64(), w, x)
+        by += 1
+    }
+    image.Image { w: ow, h: oh, pixels: move base_pixels }
+}
+
+fn frame_lighten(base: Rgba, amount: f64) -> Rgba {
+    let a = amount / 255.0
+    let scale = 1.0 - a
+    Rgba {
+        r: clamp_channel(scale * base.r.to_f64() + a * 255.0),
+        g: clamp_channel(scale * base.g.to_f64() + a * 255.0),
+        b: clamp_channel(scale * base.b.to_f64() + a * 255.0),
+        a: base.a,
+    }
+}
+
+fn frame_darken(base: Rgba, amount: f64) -> Rgba {
+    let factor = amount / 255.0
+    Rgba {
+        r: clamp_channel(base.r.to_f64() * factor),
+        g: clamp_channel(base.g.to_f64() * factor),
+        b: clamp_channel(base.b.to_f64() * factor),
+        a: base.a,
+    }
+}
+
+// ImageMagick-compatible -frame: w and h are the border thickness on each
+// side (the `WxH` of -frame WxH+outer+inner), outer is the outer bevel width
+// and bevel is the inner bevel width. The bevel colors are derived from bg
+// using the same modulate ratios as FrameImage() in MagickCore/decorate.c.
+pub fn apply_frame(img: view image.Image, w: u32, h: u32, outer: u32, bevel: f64, bg: Rgba) -> image.Image {
+    let bw = w
+    let bh = h
+    let outer_w = outer
+    let inner_w: u32 = 0
+    if bevel > 0.0 { inner_w = std.f64.floor(bevel).to_u32() }
+    let max_bevel = std.num.min(bw, bh)
+    if outer_w > max_bevel { outer_w = max_bevel }
+    if inner_w > max_bevel - outer_w { inner_w = max_bevel - outer_w }
+    let bevel_width = outer_w + inner_w
+    let iw = img.w
+    let ih = img.h
+    let ow = iw + bw * 2
+    let oh = ih + bh * 2
+    let count = ow.to_u64() * oh.to_u64() * 4
+    let base = blank_image(ow, oh, bg)
+    let pixels = base.pixels
+    let dst = pixels.slice_mut(0, count)
+    let matte = bg
+    let accentuate = frame_lighten(bg, 80.0)
+    let highlight = frame_lighten(bg, 125.0)
+    let shadow = frame_darken(bg, 135.0)
+    let trough = frame_darken(bg, 110.0)
+    let matte_len = bw - bevel_width
+    let mid_width = ow - 2 * outer_w
+    let inner_span = iw + 2 * inner_w
+
+    let yy: u32 = 0
+    while yy < outer_w {
+        let x: u32 = 0
+        while x < ow - yy {
+            if x < yy {
+                set_px(mut dst, x, yy, ow, highlight)
+            } else {
+                set_px(mut dst, x, yy, ow, accentuate)
+            }
+            x += 1
+        }
+        while x < ow {
+            set_px(mut dst, x, yy, ow, shadow)
+            x += 1
+        }
+        yy += 1
+    }
+    let k: u32 = 0
+    while k < bh - bevel_width {
+        let ry = outer_w + k
+        let x: u32 = 0
+        while x < outer_w {
+            set_px(mut dst, x, ry, ow, highlight)
+            x += 1
+        }
+        let mid_end = x + mid_width
+        while x < mid_end {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        while x < ow {
+            set_px(mut dst, x, ry, ow, shadow)
+            x += 1
+        }
+        k += 1
+    }
+    let k2: u32 = 0
+    while k2 < inner_w {
+        let ry = outer_w + (bh - bevel_width) + k2
+        let x: u32 = 0
+        while x < outer_w {
+            set_px(mut dst, x, ry, ow, highlight)
+            x += 1
+        }
+        let matte_end = x + matte_len
+        while x < matte_end {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        let body = inner_span - k2
+        let cx: u32 = 0
+        while cx < inner_span {
+            if cx < body {
+                if cx < k2 {
+                    set_px(mut dst, x, ry, ow, shadow)
+                } else {
+                    set_px(mut dst, x, ry, ow, trough)
+                }
+            } else {
+                set_px(mut dst, x, ry, ow, highlight)
+            }
+            x += 1
+            cx += 1
+        }
+        let matte_end2 = x + matte_len
+        while x < matte_end2 {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        while x < ow {
+            set_px(mut dst, x, ry, ow, shadow)
+            x += 1
+        }
+        k2 += 1
+    }
+
+    let sy: u32 = 0
+    while sy < ih {
+        let ry = bh + sy
+        let x: u32 = 0
+        while x < outer_w {
+            set_px(mut dst, x, ry, ow, highlight)
+            x += 1
+        }
+        let matte_end = x + matte_len
+        while x < matte_end {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        let shadow_end = x + inner_w
+        while x < shadow_end {
+            set_px(mut dst, x, ry, ow, shadow)
+            x += 1
+        }
+        let interior_end = x + iw
+        while x < interior_end {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        let highlight_end = x + inner_w
+        while x < highlight_end {
+            set_px(mut dst, x, ry, ow, highlight)
+            x += 1
+        }
+        let matte_end2 = x + matte_len
+        while x < matte_end2 {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        while x < ow {
+            set_px(mut dst, x, ry, ow, shadow)
+            x += 1
+        }
+        sy += 1
+    }
+
+    let bottom_start = ih + bh
+    let k3: u32 = 0
+    while k3 < inner_w {
+        let ry = bottom_start + k3
+        let y_idx = inner_w - 1 - k3
+        let x: u32 = 0
+        while x < outer_w {
+            set_px(mut dst, x, ry, ow, highlight)
+            x += 1
+        }
+        let matte_end = x + matte_len
+        while x < matte_end {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        let cx: u32 = 0
+        while cx < inner_span {
+            if cx < y_idx {
+                set_px(mut dst, x, ry, ow, shadow)
+            } else if cx >= inner_span - y_idx {
+                set_px(mut dst, x, ry, ow, highlight)
+            } else {
+                set_px(mut dst, x, ry, ow, accentuate)
+            }
+            x += 1
+            cx += 1
+        }
+        let matte_end2 = x + matte_len
+        while x < matte_end2 {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        while x < ow {
+            set_px(mut dst, x, ry, ow, shadow)
+            x += 1
+        }
+        k3 += 1
+    }
+    let k4: u32 = 0
+    while k4 < bh - bevel_width {
+        let ry = bottom_start + inner_w + k4
+        let x: u32 = 0
+        while x < outer_w {
+            set_px(mut dst, x, ry, ow, highlight)
+            x += 1
+        }
+        let mid_end = x + mid_width
+        while x < mid_end {
+            set_px(mut dst, x, ry, ow, matte)
+            x += 1
+        }
+        while x < ow {
+            set_px(mut dst, x, ry, ow, shadow)
+            x += 1
+        }
+        k4 += 1
+    }
+    let k5: u32 = 0
+    while k5 < outer_w {
+        let ry = bottom_start + inner_w + (bh - bevel_width) + k5
+        let y_idx = outer_w - 1 - k5
+        let x: u32 = 0
+        while x < y_idx {
+            set_px(mut dst, x, ry, ow, highlight)
+            x += 1
+        }
+        while x < ow {
+            if x >= ow - y_idx {
+                set_px(mut dst, x, ry, ow, shadow)
+            } else {
+                set_px(mut dst, x, ry, ow, trough)
+            }
+            x += 1
+        }
+        k5 += 1
+    }
+
+    let sy2: u32 = 0
+    while sy2 < ih {
+        let sx: u32 = 0
+        while sx < iw {
+            let c = composite_pixel(bg, px(img, sx, sy2), .Over, true)
+            set_px(mut dst, sx + bw, sy2 + bh, ow, c)
+            sx += 1
+        }
+        sy2 += 1
+    }
+    image.Image { w: ow, h: oh, pixels: move pixels }
+}

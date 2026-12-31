@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# TIFF compression and multi-page paths.
+. "$(dirname "$0")/../../common.sh"
+tap_plan 6
+
+"$MAGICK" "$FIXTURES/checker.png" "$TMP/checker.ppm" >/dev/null 2>&1
+
+"$MAGICK" "$FIXTURES/checker.png" -compress lzw "$TMP/checker-lzw.tiff" >/dev/null 2>&1
+tap_run "LZW-compressed TIFF encodes" test -s "$TMP/checker-lzw.tiff"
+"$MAGICK" "$TMP/checker-lzw.tiff" "$TMP/checker-lzw-out.ppm" >/dev/null 2>&1
+tap_run "LZW TIFF round trips" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/checker-lzw-out.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" -compress packbits "$TMP/checker-pb.tiff" >/dev/null 2>&1
+"$MAGICK" "$TMP/checker-pb.tiff" "$TMP/checker-pb-out.ppm" >/dev/null 2>&1
+tap_run "PackBits TIFF round trips" "$MAGICK" compare "$TMP/checker.ppm" "$TMP/checker-pb-out.ppm"
+
+"$MAGICK" "$FIXTURES/checker.png" "$FIXTURES/solid-red.png" "$TMP/pages.tiff" >/dev/null 2>&1
+tap_run "multi-page TIFF encodes" test -s "$TMP/pages.tiff"
+"$MAGICK" "$TMP/pages.tiff" "$TMP/page-%d.ppm" >/dev/null 2>&1
+tap_run "multi-page TIFF decodes both pages" test -f "$TMP/page-1.ppm"
+
+tap_finish

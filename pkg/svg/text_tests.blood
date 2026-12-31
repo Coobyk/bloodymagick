@@ -1,0 +1,74 @@
+namespace svg
+
+/// A 32x16 viewport with one user unit per pixel.
+priv fn text_scene(body: str) -> Surface fails { Error } {
+    render("<svg width='32' height='16'>${body}</svg>", 0, 0)?
+}
+
+test "text paints glyph pixels from the baseline at one pixel per font pixel" {
+    let image = text_scene("<text x='0' y='7' font-size='7' fill='red'>I</text>")?
+    assert pixel(image, 1, 0) == RED
+    assert pixel(image, 2, 0) == RED
+    assert pixel(image, 3, 0) == RED
+    assert pixel(image, 2, 6) == RED
+    assert pixel(image, 1, 6) == RED
+    assert pixel(image, 0, 0) == 0
+    assert pixel(image, 2, 7) == 0
+}
+
+test "text-anchor middle and end straddle the pen position around the run width" {
+    let middle = text_scene(
+        "<text x='16' y='7' font-size='7' fill='red' text-anchor='middle'>II</text>",
+    )?
+    assert pixel(middle, 2, 0) == 0
+    assert pixel(middle, 12, 0) == RED
+    assert pixel(middle, 18, 0) == RED
+    let end = text_scene(
+        "<text x='20' y='7' font-size='7' fill='red' text-anchor='end'>II</text>",
+    )?
+    assert pixel(end, 10, 0) == RED
+    assert pixel(end, 16, 0) == RED
+    assert pixel(end, 24, 0) == 0
+}
+
+test "text inherits fill, colour and transform from its container" {
+    let image = text_scene(
+        "<g fill='blue' transform='translate(2,0)'><text x='0' y='7' font-size='7'>I</text></g>",
+    )?
+    assert pixel(image, 2, 0) == 0
+    assert pixel(image, 4, 0) == BLUE
+    let none = text_scene("<text x='0' y='7' font-size='7' fill='none'>I</text>")?
+    assert pixel(none, 2, 0) == 0
+    let hidden = text_scene(
+        "<text x='0' y='7' font-size='7' fill='red' visibility='hidden'>I</text>",
+    )?
+    assert pixel(hidden, 2, 0) == 0
+}
+
+test "text decodes entities, collapses whitespace and advances a space cell" {
+    let entity = text_scene("<text x='0' y='7' font-size='7' fill='red'>&#73;</text>")?
+    assert pixel(entity, 2, 0) == RED
+    let spaced = text_scene("<text x='0' y='7' font-size='7' fill='red'> A  B</text>")?
+    assert pixel(spaced, 1, 0) == RED
+    assert pixel(spaced, 12, 0) == RED
+    assert pixel(spaced, 6, 0) == 0
+}
+
+test "text runs inside definitions paint nothing and tspans start their own run" {
+    let defs = text_scene(
+        "<defs><text x='0' y='7' font-size='7' fill='red'>I</text></defs>",
+    )?
+    assert pixel(defs, 2, 0) == 0
+    let tspan = text_scene(
+        "<text x='0' y='7' font-size='7' fill='red'>I<tspan x='10' y='7'>I</tspan></text>",
+    )?
+    assert pixel(tspan, 2, 0) == RED
+    assert pixel(tspan, 12, 0) == RED
+}
+
+test "a text run leaves no transient drawing state behind" {
+    let ctx = svg_context_new()
+    let doc = "<svg width='16' height='8'><text x='0' y='7' font-size='7'>A</text></svg>"
+    let canvas = draw(doc, 16, 8, mut ctx)?
+    assert canvas_pixel(canvas, 1, 0) == 0xFF00_0000
+}

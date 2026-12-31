@@ -1,0 +1,217 @@
+namespace app
+
+//
+// `-evaluate OPERATOR VALUE` (ImageMagick `EvaluateImage`) and
+// `-function FUNCTION PARAMS` (ImageMagick `FunctionImage`).
+//
+// Units: `value` is expressed in 8-bit channel units (0..255), matching the
+// other operators in this port (see `apply_threshold`). ImageMagick stores the
+// constant in quantum units (0..65535 for Q16), so `value * 257.0` maps to the
+// upstream constant. Percentage CLI arguments are expected to be converted by
+// the caller (e.g. `10%` becomes 25.5).
+//
+// Channels: only R, G and B are evaluated. Alpha is copied through untouched,
+// matching ImageMagick's default update channel set (RGB, without alpha).
+//
+// Operator semantics follow `ApplyEvaluateOperator` in
+// MagickCore/statistic.c:
+// Add       channel + value
+// Subtract  channel - value
+// Multiply  channel * value
+// Divide    channel / value   (value 0 is treated as 1, as upstream does)
+// Set       value
+// Min       min(channel, value)
+// Max       max(channel, value)
+// Pow       255 * (channel / 255) ^ value   (|value| <= epsilon yields 0)
+// Threshold channel <= value ? 0 : 255
+// Modulus   channel mod value (floored, non-negative; value 0 is a no-op)
+// Abs       |channel + value|  (upstream uses `fabs(pixel + value)`)
+//
+
+@derive(Copy)
+enum EvaluateOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Set,
+    Min,
+    Max,
+    Pow,
+    Threshold,
+    Modulus,
+    Abs,
+}
+
+fn parse_evaluate_operator(name: str) -> EvaluateOperator fails { Error } {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "add" { return EvaluateOperator.Add }
+    if lower == "subtract" { return EvaluateOperator.Subtract }
+    if lower == "multiply" { return EvaluateOperator.Multiply }
+    if lower == "divide" { return EvaluateOperator.Divide }
+    if lower == "set" { return EvaluateOperator.Set }
+    if lower == "min" { return EvaluateOperator.Min }
+    if lower == "max" { return EvaluateOperator.Max }
+    if lower == "pow" { return EvaluateOperator.Pow }
+    if lower == "threshold" { return EvaluateOperator.Threshold }
+    if lower == "modulus" { return EvaluateOperator.Modulus }
+    if lower == "abs" { return EvaluateOperator.Abs }
+    fail .BadOption
+}
+
+fn evaluate_channel(op: EvaluateOperator, channel: f64, value: f64) -> f64 {
+    match op {
+        .Add => channel + value,
+        .Subtract => channel - value,
+        .Multiply => channel * value,
+        .Divide => if value == 0.0 { channel } else { channel / value },
+        .Set => value,
+        .Min => std.f64.min(channel, value),
+        .Max => std.f64.max(channel, value),
+        .Pow => {
+            if std.f64.abs(value) <= 0.000000000001 {
+                0.0
+            } else {
+                255.0 * std.f64.pow(channel / 255.0, value)
+            }
+        }
+        .Threshold => if channel <= value { 0.0 } else { 255.0 },
+        .Modulus => {
+            if value <= 0.000000000001 {
+                channel
+            } else {
+                channel - std.f64.floor(channel / value) * value
+            }
+        }
+        .Abs => std.f64.abs(channel + value),
+    }
+}
+
+pub fn apply_evaluate(img: view image.Image, operator: str, value: f64) -> image.Image fails { Error } {
+    validate_image(img)?
+    if !std.f64.is_finite(value) { fail .BadOption }
+    let op = parse_evaluate_operator(operator)?
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let at: u64 = 0
+    while at < count {
+        dst[at] = clamp_channel(evaluate_channel(op, img.pixels[at].to_f64(), value))
+        dst[at + 1] = clamp_channel(evaluate_channel(op, img.pixels[at + 1].to_f64(), value))
+        dst[at + 2] = clamp_channel(evaluate_channel(op, img.pixels[at + 2].to_f64(), value))
+        dst[at + 3] = img.pixels[at + 3]
+        at += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}
+
+//
+// `-function FUNCTION PARAMS` (ImageMagick `FunctionImage`), following
+// `ApplyFunction` in MagickCore/statistic.c. The function is evaluated on the
+// normalised channel value x = channel / 255 and rescaled by 255.
+//
+// Names are matched case-insensitively:
+// Polynomial  c0..cN, highest order first (up to 4 coefficients in IM CLI,
+// any non-empty list is accepted here).
+// Sinusoid    frequency, phase (degrees), amplitude, bias
+// defaults: 1.0, 0.0, 0.5, 0.5
+// Arcsin      width, center, range, bias
+// defaults: 1.0, 0.5, 1.0, 0.5
+// Arctan      slope, center, range, bias
+// defaults: 1.0, 0.5, 1.0, 0.5
+//
+// As with `apply_evaluate`, only R, G and B are modified; alpha is preserved.
+//
+
+@derive(Copy)
+enum FunctionKind {
+    Polynomial,
+    Sinusoid,
+    Arcsin,
+    Arctan,
+}
+
+fn parse_function_kind(name: str) -> FunctionKind fails { Error } {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "polynomial" { return FunctionKind.Polynomial }
+    if lower == "sinusoid" { return FunctionKind.Sinusoid }
+    if lower == "arcsin" { return FunctionKind.Arcsin }
+    if lower == "arctan" { return FunctionKind.Arctan }
+    fail .BadOption
+}
+
+fn function_param(params: [f64], index: u64, fallback: f64) -> f64 {
+    if index < params.len() { params[index] } else { fallback }
+}
+
+fn function_channel(kind: FunctionKind, params: [f64], channel: f64) -> f64 {
+    let x = channel / 255.0
+    match kind {
+        .Polynomial => {
+            let result: f64 = 0.0
+            let i: u64 = 0
+            while i < params.len() {
+                result = result * x + params[i]
+                i += 1
+            }
+            result * 255.0
+        }
+        .Sinusoid => {
+            let frequency = function_param(params, 0, 1.0)
+            let phase = function_param(params, 1, 0.0)
+            let amplitude = function_param(params, 2, 0.5)
+            let bias = function_param(params, 3, 0.5)
+            255.0 * (amplitude * std.f64.sin(2.0 * std.f64.PI * (frequency * x + phase / 360.0)) + bias)
+        }
+        .Arcsin => {
+            let width = function_param(params, 0, 1.0)
+            let center = function_param(params, 1, 0.5)
+            let range = function_param(params, 2, 1.0)
+            let bias = function_param(params, 3, 0.5)
+            let v = if std.f64.abs(width) <= 0.000000000001 {
+                0.0
+            } else {
+                2.0 * (x - center) / width
+            }
+            let result = if v <= -1.0 {
+                bias - range / 2.0
+            } else if v >= 1.0 {
+                bias + range / 2.0
+            } else {
+                range / std.f64.PI * std.f64.asin(v) + bias
+            }
+            result * 255.0
+        }
+        .Arctan => {
+            let slope = function_param(params, 0, 1.0)
+            let center = function_param(params, 1, 0.5)
+            let range = function_param(params, 2, 1.0)
+            let bias = function_param(params, 3, 0.5)
+            let v = std.f64.PI * slope * (x - center)
+            255.0 * (range / std.f64.PI * std.f64.atan(v) + bias)
+        }
+    }
+}
+
+pub fn apply_function(img: view image.Image, name: str, params: [f64]) -> image.Image fails { Error } {
+    validate_image(img)?
+    let kind = parse_function_kind(name)?
+    if kind is .Polynomial && params.len() == 0 { fail .BadOption }
+    let i: u64 = 0
+    while i < params.len() {
+        if !std.f64.is_finite(params[i]) { fail .BadOption }
+        i += 1
+    }
+    let count = img.pixels.len()
+    let pixels: Vec<u8> = Vec.filled(count, 0)
+    let dst = pixels.slice_mut(0, count)
+    let at: u64 = 0
+    while at < count {
+        dst[at] = clamp_channel(function_channel(kind, params, img.pixels[at].to_f64()))
+        dst[at + 1] = clamp_channel(function_channel(kind, params, img.pixels[at + 1].to_f64()))
+        dst[at + 2] = clamp_channel(function_channel(kind, params, img.pixels[at + 2].to_f64()))
+        dst[at + 3] = img.pixels[at + 3]
+        at += 4
+    }
+    image.Image { w: img.w, h: img.h, pixels: move pixels }
+}

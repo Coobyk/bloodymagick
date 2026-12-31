@@ -1,0 +1,249 @@
+namespace app
+
+priv const VIDEO_MEDIA_TYPE_VIDEO: i32 = 0
+priv const VIDEO_PIX_FMT_RGBA: i32 = 26
+priv const VIDEO_SWS_BILINEAR: i32 = 2
+priv const VIDEO_AVERROR_EAGAIN: i32 = -11
+priv const VIDEO_MAX_PIXELS: u64 = 100_000_000
+priv const VIDEO_FRAME_LINESIZE_OFFSET: u64 = 64
+priv const VIDEO_FRAME_WIDTH_OFFSET: u64 = 104
+priv const VIDEO_FRAME_HEIGHT_OFFSET: u64 = 108
+priv const VIDEO_FRAME_FORMAT_OFFSET: u64 = 116
+
+// Prefix of FFmpeg's AVCodecParameters; only its address is used.
+@repr(C)
+@derive(Copy)
+struct VideoCodecParameters {
+    pad: u8
+}
+
+// Prefix of AVStream up to `codecpar` (offsets 0/8/12/16 on x86-64).
+@repr(C)
+@derive(Copy)
+struct VideoStream {
+    av_class: std.ffi.Ptr<u8>
+    index: i32
+    id: i32
+    codecpar: std.ffi.Ptr<VideoCodecParameters>
+}
+
+// Prefix of AVFormatContext up to `streams` (offsets verified against FFmpeg 7).
+@repr(C)
+@derive(Copy)
+struct VideoFormatContext {
+    av_class: std.ffi.Ptr<u8>
+    iformat: std.ffi.Ptr<u8>
+    oformat: std.ffi.Ptr<u8>
+    priv_data: std.ffi.Ptr<u8>
+    pb: std.ffi.Ptr<u8>
+    ctx_flags: i32
+    nb_streams: u32
+    streams: std.ffi.Ptr<std.ffi.MutPtr<VideoStream>>
+}
+
+// Prefix of AVPacket through `stream_index` (offsets 0..40 on x86-64).
+@repr(C)
+@derive(Copy)
+struct VideoPacket {
+    buf: std.ffi.Ptr<u8>
+    pts: i64
+    dts: i64
+    data: std.ffi.Ptr<u8>
+    size: i32
+    stream_index: i32
+}
+
+// `const uint8_t *const planes[]` / `const int strides[]` for sws_scale.
+@repr(C)
+@derive(Copy)
+struct VideoPlanes {
+    planes: [std.ffi.Ptr<u8>; 8]
+}
+
+@repr(C)
+@derive(Copy)
+struct VideoStrides {
+    strides: [i32; 8]
+}
+
+extern service VideoFfi {
+    fn av_malloc(size: u64) -> Option<std.ffi.MutPtr<u8>> = "av_malloc"
+    fn av_free(ptr: std.ffi.MutPtr<u8>) = "av_free"
+    fn avformat_open_input(ps: std.ffi.MutPtr<u8>, url: std.ffi.CStr, ifmt: Option<std.ffi.Ptr<u8>>, options: Option<std.ffi.MutPtr<u8>>) -> i32 = "avformat_open_input"
+    fn avformat_find_stream_info(fmt: std.ffi.MutPtr<u8>, options: Option<std.ffi.MutPtr<u8>>) -> i32 = "avformat_find_stream_info"
+    fn av_find_best_stream(fmt: std.ffi.MutPtr<u8>, media_type: i32, wanted: i32, related: i32, decoder: std.ffi.MutPtr<u8>, flags: i32) -> i32 = "av_find_best_stream"
+    fn avformat_close_input(ps: std.ffi.MutPtr<u8>) = "avformat_close_input"
+    fn avcodec_alloc_context3(codec: std.ffi.Ptr<u8>) -> Option<std.ffi.MutPtr<u8>> = "avcodec_alloc_context3"
+    fn avcodec_parameters_to_context(ctx: std.ffi.MutPtr<u8>, par: std.ffi.Ptr<VideoCodecParameters>) -> i32 = "avcodec_parameters_to_context"
+    fn avcodec_open2(ctx: std.ffi.MutPtr<u8>, codec: std.ffi.Ptr<u8>, options: Option<std.ffi.MutPtr<u8>>) -> i32 = "avcodec_open2"
+    fn avcodec_free_context(ctx: std.ffi.MutPtr<u8>) = "avcodec_free_context"
+    fn av_read_frame(fmt: std.ffi.MutPtr<u8>, pkt: std.ffi.MutPtr<u8>) -> i32 = "av_read_frame"
+    fn avcodec_send_packet(ctx: std.ffi.MutPtr<u8>, pkt: Option<std.ffi.MutPtr<u8>>) -> i32 = "avcodec_send_packet"
+    fn avcodec_receive_frame(ctx: std.ffi.MutPtr<u8>, frame: std.ffi.MutPtr<u8>) -> i32 = "avcodec_receive_frame"
+    fn av_packet_alloc() -> Option<std.ffi.MutPtr<u8>> = "av_packet_alloc"
+    fn av_packet_unref(pkt: std.ffi.MutPtr<u8>) = "av_packet_unref"
+    fn av_packet_free(pkt: std.ffi.MutPtr<u8>) = "av_packet_free"
+    fn av_frame_alloc() -> Option<std.ffi.MutPtr<u8>> = "av_frame_alloc"
+    fn av_frame_get_buffer(frame: std.ffi.MutPtr<u8>, align: i32) -> i32 = "av_frame_get_buffer"
+    fn av_frame_free(frame: std.ffi.MutPtr<u8>) = "av_frame_free"
+    fn sws_getContext(src_w: i32, src_h: i32, src_fmt: i32, dst_w: i32, dst_h: i32, dst_fmt: i32, flags: i32, src_filter: Option<std.ffi.Ptr<u8>>, dst_filter: Option<std.ffi.Ptr<u8>>, param: Option<std.ffi.Ptr<f64>>) -> Option<std.ffi.MutPtr<u8>> = "sws_getContext"
+    fn sws_scale(ctx: std.ffi.MutPtr<u8>, src_slice: VideoPlanes, src_stride: VideoStrides, src_y: i32, src_h: i32, dst: VideoPlanes, dst_stride: VideoStrides) -> i32 = "sws_scale"
+    fn sws_freeContext(ctx: std.ffi.MutPtr<u8>) = "sws_freeContext"
+}
+
+pub fn decode_video(bytes: [u8]) -> image.Image needs { VideoFfi, std.sys.Fs, std.Unsafe } fails { Error } {
+    if bytes.len() == 0 { fail .Malformed }
+    let (pid, nonce) = std.sys.Fs.temp_seed("bloodymagick-video")
+    let path = "/tmp/bloodymagick-video-$pid-$nonce.bin"
+    let tmp = std.bytes.Bytes.with_capacity(bytes.len())
+    tmp.push_bytes(bytes)
+    std.sys.Fs.write(path, tmp.into_vec()) catch { _ => fail .Io }
+    defer video_remove_temp(path)?
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? fail .Malformed
+        decode_video_path(cpath)?
+    }
+}
+
+priv fn video_remove_temp(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch { _ => fail .Io }
+}
+
+priv fn video_close_input(slot: std.ffi.MutPtr<u8>, ptr: std.ffi.MutPtr<u8>) needs { VideoFfi, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(slot.raw()).write(ptr.raw())
+    VideoFfi.avformat_close_input(slot)
+}
+
+priv fn video_free_context(slot: std.ffi.MutPtr<u8>, ptr: std.ffi.MutPtr<u8>) needs { VideoFfi, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(slot.raw()).write(ptr.raw())
+    VideoFfi.avcodec_free_context(slot)
+}
+
+priv fn video_free_packet(slot: std.ffi.MutPtr<u8>, ptr: std.ffi.MutPtr<u8>) needs { VideoFfi, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(slot.raw()).write(ptr.raw())
+    VideoFfi.av_packet_free(slot)
+}
+
+priv fn video_free_frame(slot: std.ffi.MutPtr<u8>, ptr: std.ffi.MutPtr<u8>) needs { VideoFfi, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(slot.raw()).write(ptr.raw())
+    VideoFfi.av_frame_free(slot)
+}
+
+priv fn decode_video_path(path: std.ffi.CStr) -> image.Image needs { VideoFfi, std.Unsafe } fails { Error } {
+    let fmt_slot = VideoFfi.av_malloc(8) ?? fail .Malformed
+    defer VideoFfi.av_free(fmt_slot)
+    let fmt_slot_u64 = std.ffi.MutPtr.from_raw<u64>(fmt_slot.raw())
+    fmt_slot_u64.write(0u64)
+    if VideoFfi.avformat_open_input(fmt_slot, path, Option.None, Option.None) < 0 { fail .Malformed }
+    let fmt_addr = fmt_slot_u64.read()
+    if fmt_addr == 0 { fail .Malformed }
+    let fmt = std.ffi.MutPtr.from_raw<u8>(fmt_addr)
+    defer video_close_input(fmt_slot, fmt)
+    if VideoFfi.avformat_find_stream_info(fmt, Option.None) < 0 { fail .Malformed }
+
+    let codec_slot = VideoFfi.av_malloc(8) ?? fail .Malformed
+    defer VideoFfi.av_free(codec_slot)
+    let codec_slot_u64 = std.ffi.MutPtr.from_raw<u64>(codec_slot.raw())
+    codec_slot_u64.write(0u64)
+    let stream_index = VideoFfi.av_find_best_stream(fmt, VIDEO_MEDIA_TYPE_VIDEO, -1, -1, codec_slot, 0)
+    if stream_index < 0 { fail .Malformed }
+    let codec_addr = codec_slot_u64.read()
+    if codec_addr == 0 { fail .Malformed }
+    let codec = std.ffi.Ptr.from_raw<u8>(codec_addr)
+
+    let fmt_view = std.ffi.MutPtr.from_raw<VideoFormatContext>(fmt.raw()).read()
+    let stream_index_u64 = stream_index.to_u64()
+    if stream_index_u64 >= fmt_view.nb_streams.to_u64() { fail .Malformed }
+    let stream_ptr = fmt_view.streams.add(stream_index_u64).read()
+    let stream = stream_ptr.read()
+    if stream.codecpar.is_null() { fail .Malformed }
+
+    let ctx_slot = VideoFfi.av_malloc(8) ?? fail .Malformed
+    defer VideoFfi.av_free(ctx_slot)
+    let ctx = VideoFfi.avcodec_alloc_context3(codec) ?? fail .Malformed
+    defer video_free_context(ctx_slot, ctx)
+    if VideoFfi.avcodec_parameters_to_context(ctx, stream.codecpar) < 0 { fail .Malformed }
+    if VideoFfi.avcodec_open2(ctx, codec, Option.None) < 0 { fail .Malformed }
+
+    let pkt_slot = VideoFfi.av_malloc(8) ?? fail .Malformed
+    defer VideoFfi.av_free(pkt_slot)
+    let pkt = VideoFfi.av_packet_alloc() ?? fail .Malformed
+    defer video_free_packet(pkt_slot, pkt)
+    let frame_slot = VideoFfi.av_malloc(8) ?? fail .Malformed
+    defer VideoFfi.av_free(frame_slot)
+    let frame = VideoFfi.av_frame_alloc() ?? fail .Malformed
+    defer video_free_frame(frame_slot, frame)
+
+    let got_frame = false
+    let eof = false
+    while !got_frame {
+        if !eof {
+            let read_rc = VideoFfi.av_read_frame(fmt, pkt)
+            if read_rc < 0 {
+                eof = true
+                if VideoFfi.avcodec_send_packet(ctx, Option.None) < 0 { fail .Malformed }
+            } else {
+                let packet = std.ffi.MutPtr.from_raw<VideoPacket>(pkt.raw()).read()
+                if packet.stream_index == stream_index {
+                    if VideoFfi.avcodec_send_packet(ctx, Option.Some(pkt)) < 0 {
+                        VideoFfi.av_packet_unref(pkt)
+                        fail .Malformed
+                    }
+                }
+                VideoFfi.av_packet_unref(pkt)
+            }
+        }
+        let recv_rc = VideoFfi.avcodec_receive_frame(ctx, frame)
+        if recv_rc == 0 {
+            got_frame = true
+        } else if recv_rc == VIDEO_AVERROR_EAGAIN {
+            if eof { fail .Malformed }
+        } else {
+            fail .Malformed
+        }
+    }
+
+    let src_planes = std.ffi.Ptr.from_raw<VideoPlanes>(frame.raw()).read()
+    let src_strides = std.ffi.Ptr.from_raw<VideoStrides>(frame.raw() + VIDEO_FRAME_LINESIZE_OFFSET).read()
+    let src_w = std.ffi.Ptr.from_raw<i32>(frame.raw() + VIDEO_FRAME_WIDTH_OFFSET).read()
+    let src_h = std.ffi.Ptr.from_raw<i32>(frame.raw() + VIDEO_FRAME_HEIGHT_OFFSET).read()
+    let src_fmt = std.ffi.Ptr.from_raw<i32>(frame.raw() + VIDEO_FRAME_FORMAT_OFFSET).read()
+    if src_w <= 0 || src_h <= 0 || src_fmt < 0 { fail .Malformed }
+    let width = src_w.to_u64()
+    let height = src_h.to_u64()
+    if width > VIDEO_MAX_PIXELS || height > VIDEO_MAX_PIXELS || width * height > VIDEO_MAX_PIXELS { fail .PixelLimit }
+
+    let sws = VideoFfi.sws_getContext(src_w, src_h, src_fmt, src_w, src_h, VIDEO_PIX_FMT_RGBA, VIDEO_SWS_BILINEAR, Option.None, Option.None, Option.None) ?? fail .Malformed
+    defer VideoFfi.sws_freeContext(sws)
+
+    let dst_slot = VideoFfi.av_malloc(8) ?? fail .Malformed
+    defer VideoFfi.av_free(dst_slot)
+    let dst = VideoFfi.av_frame_alloc() ?? fail .Malformed
+    defer video_free_frame(dst_slot, dst)
+    std.ffi.MutPtr.from_raw<i32>(dst.raw() + VIDEO_FRAME_WIDTH_OFFSET).write(src_w)
+    std.ffi.MutPtr.from_raw<i32>(dst.raw() + VIDEO_FRAME_HEIGHT_OFFSET).write(src_h)
+    std.ffi.MutPtr.from_raw<i32>(dst.raw() + VIDEO_FRAME_FORMAT_OFFSET).write(VIDEO_PIX_FMT_RGBA)
+    if VideoFfi.av_frame_get_buffer(dst, 32) < 0 { fail .Malformed }
+    let dst_planes = std.ffi.Ptr.from_raw<VideoPlanes>(dst.raw()).read()
+    let dst_strides = std.ffi.Ptr.from_raw<VideoStrides>(dst.raw() + VIDEO_FRAME_LINESIZE_OFFSET).read()
+    if dst_planes.planes[0].is_null() { fail .Malformed }
+
+    let scaled = VideoFfi.sws_scale(sws, src_planes, src_strides, 0, src_h, dst_planes, dst_strides)
+    if scaled != src_h { fail .Malformed }
+
+    let pixels: Vec<u8> = Vec.zeroed_u8(width * height * 4)
+    let out = pixels.slice_mut(0, pixels.len())
+    let stride = dst_strides.strides[0].to_u64()
+    let row_span = width * 4
+    let y: u64 = 0
+    while y < height {
+        let row = dst_planes.planes[0].add(y * stride)
+        let x: u64 = 0
+        while x < row_span {
+            out[y * row_span + x] = row.read_at(x)
+            x += 1
+        }
+        y += 1
+    }
+    image.Image { w: src_w.to_u32(), h: src_h.to_u32(), pixels: move pixels }
+}

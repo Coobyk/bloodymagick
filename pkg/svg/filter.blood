@@ -1,0 +1,666 @@
+/// SVG `<filter>` primitive chain: definition storage, attribute parsing, and
+/// layer-based filter application for blur, offset, color matrix, flood,
+/// composite, blend, morphology, and merge.
+namespace svg
+
+priv const NO_FILTER: u64 = std.u64.MAX
+priv const MAX_MERGE_NODES: u64 = 16
+priv const MAX_MORPH_RADIUS: i64 = 64
+
+@derive(Copy, Eq)
+priv enum FilterOp {
+    GaussianBlur,
+    Offset,
+    ColorMatrix,
+    Flood,
+    Composite,
+    Blend,
+    Morphology,
+    Merge,
+}
+
+@derive(Copy, Eq)
+priv enum CompositeOp {
+    Over,
+    In,
+    Out,
+    Atop,
+    Xor,
+}
+
+@derive(Copy, Eq)
+priv enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+}
+
+@derive(Copy, Eq)
+priv enum MorphOp {
+    Erode,
+    Dilate,
+}
+
+@derive(Copy)
+priv struct FilterPrim {
+    priv op: FilterOp,
+    priv input: Span,
+    priv input2: Span,
+    priv result: Span,
+    priv mode: BlendMode,
+    priv composite: CompositeOp,
+    priv morph: MorphOp,
+    priv a: f64,
+    priv b: f64,
+    priv matrix: [f64; 20],
+    priv flood: Rgba8,
+    priv flood_opacity: f64,
+    priv nodes: [Span; 16],
+    priv node_count: u8,
+}
+
+/// A `<filter>` definition with its ordered chain of primitive operations.
+pub struct FilterDef {
+    priv id: Span,
+    priv prims: Vec<FilterPrim>,
+}
+
+priv fn filter_identity_matrix() -> [f64; 20] {
+    let m: [f64; 20] = [0.0; 20]
+    m[0] = 1.0
+    m[6] = 1.0
+    m[12] = 1.0
+    m[18] = 1.0
+    m
+}
+
+priv fn filter_prim_new(op: FilterOp, data: [u8], attrs: [XmlAttr]) -> FilterPrim {
+    FilterPrim {
+        op,
+        input: find_attr(data, attrs, "in") ?? span_empty(),
+        input2: find_attr(data, attrs, "in2") ?? span_empty(),
+        result: find_attr(data, attrs, "result") ?? span_empty(),
+        mode: .Normal,
+        composite: .Over,
+        morph: .Erode,
+        a: 0.0,
+        b: 0.0,
+        matrix: filter_identity_matrix(),
+        flood: rgba_black(),
+        flood_opacity: 1.0,
+        nodes: [span_empty(); 16],
+        node_count: 0u8,
+    }
+}
+
+priv fn filter_parse_blend_mode(data: [u8], mode: Span) -> BlendMode {
+    if span_eq_ascii_lower(data, mode, "multiply") { .Multiply }
+    else if span_eq_ascii_lower(data, mode, "screen") { .Screen }
+    else if span_eq_ascii_lower(data, mode, "overlay") { .Overlay }
+    else if span_eq_ascii_lower(data, mode, "darken") { .Darken }
+    else if span_eq_ascii_lower(data, mode, "lighten") { .Lighten }
+    else if span_eq_ascii_lower(data, mode, "color-dodge") { .ColorDodge }
+    else if span_eq_ascii_lower(data, mode, "color-burn") { .ColorBurn }
+    else if span_eq_ascii_lower(data, mode, "hard-light") { .HardLight }
+    else if span_eq_ascii_lower(data, mode, "soft-light") { .SoftLight }
+    else if span_eq_ascii_lower(data, mode, "difference") { .Difference }
+    else if span_eq_ascii_lower(data, mode, "exclusion") { .Exclusion }
+    else { .Normal }
+}
+
+/// Parses one filter primitive element into its `FilterPrim`, or `.None` when the tag is not a
+/// supported primitive.
+priv fn parse_filter_prim(data: [u8], tag: Span, attrs: [XmlAttr]) -> Option<FilterPrim> {
+    let op = if span_eq(data, tag, "feGaussianBlur") { FilterOp.GaussianBlur }
+        else if span_eq(data, tag, "feOffset") { FilterOp.Offset }
+        else if span_eq(data, tag, "feColorMatrix") { FilterOp.ColorMatrix }
+        else if span_eq(data, tag, "feFlood") { FilterOp.Flood }
+        else if span_eq(data, tag, "feComposite") { FilterOp.Composite }
+        else if span_eq(data, tag, "feBlend") { FilterOp.Blend }
+        else if span_eq(data, tag, "feMorphology") { FilterOp.Morphology }
+        else if span_eq(data, tag, "feMerge") { FilterOp.Merge }
+        else { return .None }
+    let p = filter_prim_new(op, data, attrs)
+    match op {
+        .GaussianBlur => {
+            if find_attr(data, attrs, "stdDeviation") is .Some(sd) {
+                let s = trim_span(data, sd)
+                if parse_f64_at(data, s.start, s.end) is .Some(p0) {
+                    let v0 = std.f64.abs(p0.0)
+                    let idx1 = skip_ws_comma(data, p0.1, s.end)
+                    let v1 = if parse_f64_at(data, idx1, s.end) is .Some(p1) {
+                        std.f64.abs(p1.0)
+                    } else {
+                        v0
+                    }
+                    p.a = std.f64.max(v0, v1)
+                }
+            }
+        },
+        .Offset => {
+            if find_attr(data, attrs, "dx") is .Some(v) { p.a = parse_f64_span(data, v, 0.0) }
+            if find_attr(data, attrs, "dy") is .Some(v) { p.b = parse_f64_span(data, v, 0.0) }
+        },
+        .ColorMatrix => {
+            let kind = 0u8
+            if find_attr(data, attrs, "type") is .Some(t) {
+                let tv = trim_span(data, t)
+                if span_eq_ascii_lower(data, tv, "saturate") { kind = 1u8 }
+                else if span_eq_ascii_lower(data, tv, "luminancetoalpha") { kind = 2u8 }
+            }
+            if kind == 1u8 {
+                let sp_val = match find_attr(data, attrs, "values") {
+                    .Some(v) => parse_f64_span(data, v, 1.0),
+                    .None => 1.0,
+                }
+                let s = sp_val
+                let m: [f64; 20] = [0.0; 20]
+                m[0] = 0.213 + 0.787 * s
+                m[1] = 0.715 - 0.715 * s
+                m[2] = 0.072 - 0.072 * s
+                m[5] = 0.213 - 0.213 * s
+                m[6] = 0.715 + 0.285 * s
+                m[7] = 0.072 - 0.072 * s
+                m[10] = 0.213 - 0.213 * s
+                m[11] = 0.715 - 0.715 * s
+                m[12] = 0.072 + 0.928 * s
+                m[18] = 1.0
+                p.matrix = m
+            } else if kind == 2u8 {
+                let m: [f64; 20] = [0.0; 20]
+                m[15] = 0.2125
+                m[16] = 0.7154
+                m[17] = 0.0721
+                p.matrix = m
+            } else if find_attr(data, attrs, "values") is .Some(v) {
+                let vs = trim_span(data, v)
+                let m: [f64; 20] = [0.0; 20]
+                let pos = vs.start
+                let count = 0u64
+                while pos < vs.end && count < 20u64 {
+                    let i = skip_ws_comma(data, pos, vs.end)
+                    if i >= vs.end { break }
+                    let .Some(pair) = parse_f64_at(data, i, vs.end) else { break }
+                    m[count] = pair.0
+                    count += 1u64
+                    pos = pair.1
+                }
+                if count > 0u64 { p.matrix = m }
+            }
+        },
+        .Flood => {
+            if find_attr(data, attrs, "flood-color") is .Some(v) {
+                if parse_color(data, trim_span(data, v)) is .Some(col) { p.flood = col }
+            }
+            if find_attr(data, attrs, "flood-opacity") is .Some(v) {
+                p.flood_opacity = parse_opacity_span(data, v, 1.0)
+            }
+        },
+        .Composite => {
+            if find_attr(data, attrs, "operator") is .Some(v) {
+                let ov = trim_span(data, v)
+                if span_eq_ascii_lower(data, ov, "in") { p.composite = .In }
+                else if span_eq_ascii_lower(data, ov, "out") { p.composite = .Out }
+                else if span_eq_ascii_lower(data, ov, "atop") { p.composite = .Atop }
+                else if span_eq_ascii_lower(data, ov, "xor") { p.composite = .Xor }
+            }
+        },
+        .Blend => {
+            if find_attr(data, attrs, "mode") is .Some(v) {
+                p.mode = filter_parse_blend_mode(data, trim_span(data, v))
+            }
+        },
+        .Morphology => {
+            if find_attr(data, attrs, "operator") is .Some(v) {
+                let ov = trim_span(data, v)
+                if span_eq_ascii_lower(data, ov, "dilate") { p.morph = .Dilate }
+                else if span_eq_ascii_lower(data, ov, "erode") { p.morph = .Erode }
+            }
+            if find_attr(data, attrs, "radius") is .Some(v) {
+                let rs = trim_span(data, v)
+                if parse_f64_at(data, rs.start, rs.end) is .Some(p0) {
+                    let rx = std.f64.abs(p0.0)
+                    let idx1 = skip_ws_comma(data, p0.1, rs.end)
+                    let ry = if parse_f64_at(data, idx1, rs.end) is .Some(p1) {
+                        std.f64.abs(p1.0)
+                    } else {
+                        rx
+                    }
+                    p.a = rx
+                    p.b = ry
+                }
+            }
+        },
+        .Merge => {},
+    }
+    .Some(p)
+}
+
+/// Resolves an element's `filter="url(#id)"` attribute to its definition index.
+priv fn resolve_filter_index(
+    data: [u8], attrs: [XmlAttr], filters: [FilterDef], id_index: [u64],
+) -> u64 {
+    let .Some(raw) = find_attr(data, attrs, "filter") else { return NO_FILTER }
+    let .Some(fid) = parse_url_href(data, raw) else { return NO_FILTER }
+    let .Some(fi) = find_span_index(data, filters, id_index, fid, { f => f.id }) else {
+        return NO_FILTER
+    }
+    if filters[fi].prims.is_empty() { NO_FILTER } else { fi }
+}
+
+priv fn filter_clone_canvas(src: Canvas) -> Canvas {
+    Canvas {
+        width: src.width,
+        height: src.height,
+        pixels: src.pixels.view_of().to_vec(),
+    }
+}
+
+priv fn filter_alloc(width: u64, height: u64) -> Canvas {
+    Canvas {
+        width,
+        height,
+        pixels: Vec.filled<u8>(width * height * 4u64, 0),
+    }
+}
+
+priv struct NamedLayer {
+    priv name: Span,
+    priv canvas: Canvas,
+}
+
+priv fn filter_source_alpha(src: Canvas) -> Canvas {
+    let out = filter_clone_canvas(src)
+    let n = out.width * out.height
+    let i = 0u64
+    while i < n {
+        let off = i * 4u64
+        let px = std.bytes.load_u32_le(out.pixels, off)
+        std.bytes.store_u32_le_slice(mut out.pixels, off, px & 0xFF00_0000u32)
+        i += 1u64
+    }
+    out
+}
+
+priv fn filter_resolve_input(
+    data: [u8], name: Span, source: Canvas, current: Canvas, named: [NamedLayer],
+    has_prev: bool,
+) -> Canvas {
+    if name.is_empty() {
+        if has_prev { return filter_clone_canvas(current) }
+        return filter_clone_canvas(source)
+    }
+    if span_eq_ascii_lower(data, name, "sourcegraphic") { return filter_clone_canvas(source) }
+    if span_eq_ascii_lower(data, name, "sourcealpha") { return filter_source_alpha(source) }
+    for nl in named {
+        if spans_eq(data, nl.name, name) { return filter_clone_canvas(nl.canvas) }
+    }
+    filter_clone_canvas(source)
+}
+
+priv fn filter_pack_f(r: f64, g: f64, b: f64, a: f64) -> u32 {
+    let rv = (clamp_f64(r, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    let gv = (clamp_f64(g, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    let bv = (clamp_f64(b, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    let av = (clamp_f64(a, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    rv | (gv << 8u32) | (bv << 16u32) | (av << 24u32)
+}
+
+priv fn filter_offset(src: Canvas, dx: f64, dy: f64) -> Canvas {
+    let out = filter_alloc(src.width, src.height)
+    if src.width == 0u64 || src.height == 0u64 { return out }
+    let dix = if dx.is_finite() { std.f64.floor(dx + 0.5).to_i64() } else { 0i64 }
+    let diy = if dy.is_finite() { std.f64.floor(dy + 0.5).to_i64() } else { 0i64 }
+    if dix == 0i64 && diy == 0i64 { return filter_clone_canvas(src) }
+    let w = src.width
+    let h = src.height
+    let y = 0u64
+    while y < h {
+        let sy = y.to_i64() - diy
+        if sy >= 0i64 && sy < h.to_i64() {
+            let x = 0u64
+            while x < w {
+                let sx = x.to_i64() - dix
+                if sx >= 0i64 && sx < w.to_i64() {
+                    let px = std.bytes.load_u32_le(
+                        src.pixels, (sy.to_u64() * w + sx.to_u64()) * 4u64,
+                    )
+                    if px != 0u32 {
+                        std.bytes.store_u32_le_slice(mut out.pixels, (y * w + x) * 4u64, px)
+                    }
+                }
+                x += 1u64
+            }
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn filter_color_matrix(src: Canvas, m: [f64; 20]) -> Canvas {
+    let out = filter_clone_canvas(src)
+    let n = out.width * out.height
+    let i = 0u64
+    while i < n {
+        let off = i * 4u64
+        let px = std.bytes.load_u32_le(out.pixels, off)
+        if px != 0u32 {
+            let ur = unpremul_word(px)
+            let r = (ur & 255u32).to_f64() / 255.0
+            let g = ((ur >> 8u32) & 255u32).to_f64() / 255.0
+            let b = ((ur >> 16u32) & 255u32).to_f64() / 255.0
+            let a = (ur >> 24u32).to_f64() / 255.0
+            let nr = m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4]
+            let ng = m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9]
+            let nb = m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14]
+            let na = m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19]
+            std.bytes.store_u32_le_slice(mut out.pixels, off, filter_pack_f(nr, ng, nb, na))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn filter_composite(src: Canvas, dst: Canvas, op: CompositeOp) -> Canvas {
+    let out = filter_alloc(src.width, src.height)
+    let n = src.width * src.height
+    let i = 0u64
+    while i < n {
+        let off = i * 4u64
+        let sp = std.bytes.load_u32_le(src.pixels, off)
+        let dp = std.bytes.load_u32_le(dst.pixels, off)
+        if sp == 0u32 && dp == 0u32 {
+            i += 1u64
+            continue
+        }
+        let sr = (sp & 255u32).to_f64() / 255.0
+        let sg = ((sp >> 8u32) & 255u32).to_f64() / 255.0
+        let sb = ((sp >> 16u32) & 255u32).to_f64() / 255.0
+        let sa = (sp >> 24u32).to_f64() / 255.0
+        let dr = (dp & 255u32).to_f64() / 255.0
+        let dg = ((dp >> 8u32) & 255u32).to_f64() / 255.0
+        let db = ((dp >> 16u32) & 255u32).to_f64() / 255.0
+        let da = (dp >> 24u32).to_f64() / 255.0
+        let or = 0.0
+        let og = 0.0
+        let ob = 0.0
+        let oa = 0.0
+        match op {
+            .Over => {
+                or = sr + dr * (1.0 - sa)
+                og = sg + dg * (1.0 - sa)
+                ob = sb + db * (1.0 - sa)
+                oa = sa + da * (1.0 - sa)
+            },
+            .In => {
+                or = sr * da
+                og = sg * da
+                ob = sb * da
+                oa = sa * da
+            },
+            .Out => {
+                or = sr * (1.0 - da)
+                og = sg * (1.0 - da)
+                ob = sb * (1.0 - da)
+                oa = sa * (1.0 - da)
+            },
+            .Atop => {
+                or = sr * da + dr * (1.0 - sa)
+                og = sg * da + dg * (1.0 - sa)
+                ob = sb * da + db * (1.0 - sa)
+                oa = sa * da + da * (1.0 - sa)
+            },
+            .Xor => {
+                or = sr * (1.0 - da) + dr * (1.0 - sa)
+                og = sg * (1.0 - da) + dg * (1.0 - sa)
+                ob = sb * (1.0 - da) + db * (1.0 - sa)
+                oa = sa * (1.0 - da) + da * (1.0 - sa)
+            },
+        }
+        std.bytes.store_u32_le_slice(mut out.pixels, off, filter_pack_f(or, og, ob, oa))
+        i += 1u64
+    }
+    out
+}
+
+priv fn filter_blend_channel(mode: BlendMode, cb: f64, cs: f64) -> f64 {
+    match mode {
+        .Normal => cs,
+        .Multiply => cb * cs,
+        .Screen => cb + cs - cb * cs,
+        .Overlay => if cb <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) },
+        .Darken => if cb < cs { cb } else { cs },
+        .Lighten => if cb > cs { cb } else { cs },
+        .ColorDodge => {
+            if cb <= 0.0 { 0.0 }
+            else if cs >= 1.0 { 1.0 }
+            else {
+                let r = cb / (1.0 - cs)
+                if r > 1.0 { 1.0 } else { r }
+            }
+        },
+        .ColorBurn => {
+            if cb >= 1.0 { 1.0 }
+            else if cs <= 0.0 { 0.0 }
+            else {
+                let r = (1.0 - cb) / cs
+                if r > 1.0 { 0.0 } else { 1.0 - r }
+            }
+        },
+        .HardLight => if cs <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) },
+        .SoftLight => {
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                let d = if cb <= 0.25 {
+                    ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                } else {
+                    std.f64.sqrt(cb)
+                }
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
+        },
+        .Difference => {
+            let d = cb - cs
+            if d < 0.0 { -d } else { d }
+        },
+        .Exclusion => cb + cs - 2.0 * cb * cs,
+    }
+}
+
+priv fn filter_blend(src: Canvas, dst: Canvas, mode: BlendMode) -> Canvas {
+    let out = filter_alloc(src.width, src.height)
+    let n = src.width * src.height
+    let i = 0u64
+    while i < n {
+        let off = i * 4u64
+        let sp = std.bytes.load_u32_le(src.pixels, off)
+        let dp = std.bytes.load_u32_le(dst.pixels, off)
+        if sp == 0u32 && dp == 0u32 {
+            i += 1u64
+            continue
+        }
+        let sr = (sp & 255u32).to_f64() / 255.0
+        let sg = ((sp >> 8u32) & 255u32).to_f64() / 255.0
+        let sb = ((sp >> 16u32) & 255u32).to_f64() / 255.0
+        let sa = (sp >> 24u32).to_f64() / 255.0
+        let dr = (dp & 255u32).to_f64() / 255.0
+        let dg = ((dp >> 8u32) & 255u32).to_f64() / 255.0
+        let db = ((dp >> 16u32) & 255u32).to_f64() / 255.0
+        let da = (dp >> 24u32).to_f64() / 255.0
+        let cs_r = if sa > 0.0 { sr / sa } else { 0.0 }
+        let cs_g = if sa > 0.0 { sg / sa } else { 0.0 }
+        let cs_b = if sa > 0.0 { sb / sa } else { 0.0 }
+        let cb_r = if da > 0.0 { dr / da } else { 0.0 }
+        let cb_g = if da > 0.0 { dg / da } else { 0.0 }
+        let cb_b = if da > 0.0 { db / da } else { 0.0 }
+        let br = filter_blend_channel(mode, cb_r, cs_r)
+        let bg = filter_blend_channel(mode, cb_g, cs_g)
+        let bb = filter_blend_channel(mode, cb_b, cs_b)
+        let inv_sa = 1.0 - sa
+        let inv_da = 1.0 - da
+        let or = inv_da * sa * cs_r + sa * da * br + inv_sa * da * cb_r
+        let og = inv_da * sa * cs_g + sa * da * bg + inv_sa * da * cb_g
+        let ob = inv_da * sa * cs_b + sa * da * bb + inv_sa * da * cb_b
+        let oa = sa + da - sa * da
+        std.bytes.store_u32_le_slice(mut out.pixels, off, filter_pack_f(or, og, ob, oa))
+        i += 1u64
+    }
+    out
+}
+
+priv fn filter_radius_i(v: f64) -> i64 {
+    if !v.is_finite() || !(v > 0.0) { return 0i64 }
+    let f = std.f64.floor(v + 0.5)
+    if f <= 0.0 { return 0i64 }
+    if f > MAX_MORPH_RADIUS.to_f64() { return MAX_MORPH_RADIUS }
+    f.to_i64()
+}
+
+priv fn filter_morphology(src: Canvas, rx: i64, ry: i64, morph: MorphOp) -> Canvas {
+    let out = filter_alloc(src.width, src.height)
+    if src.width == 0u64 || src.height == 0u64 { return out }
+    if rx == 0i64 && ry == 0i64 { return filter_clone_canvas(src) }
+    let w = src.width
+    let h = src.height
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let dilate = morph is .Dilate
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let best_a = if dilate { -1i64 } else { 256i64 }
+            let best_px = 0u32
+            let dy = -ry
+            while dy <= ry {
+                let sy = y.to_i64() + dy
+                if sy >= 0i64 && sy < hi {
+                    let dx = -rx
+                    while dx <= rx {
+                        let sx = x.to_i64() + dx
+                        if sx >= 0i64 && sx < wi {
+                            let px = std.bytes.load_u32_le(
+                                src.pixels, (sy.to_u64() * w + sx.to_u64()) * 4u64,
+                            )
+                            let a = (px >> 24u32).to_i64()
+                            let better = if dilate { a > best_a } else { a < best_a }
+                            if better {
+                                best_a = a
+                                best_px = px
+                            }
+                        }
+                        dx += 1i64
+                    }
+                }
+                dy += 1i64
+            }
+            if best_px != 0u32 {
+                std.bytes.store_u32_le_slice(mut out.pixels, (y * w + x) * 4u64, best_px)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn filter_merge_over(mut dst: Canvas, src: Canvas) {
+    let n = dst.width * dst.height
+    let i = 0u64
+    while i < n {
+        let off = i * 4u64
+        let sp = std.bytes.load_u32_le(src.pixels, off)
+        if sp != 0u32 {
+            let dp = std.bytes.load_u32_le(dst.pixels, off)
+            std.bytes.store_u32_le_slice(mut dst.pixels, off, blend_over(dp, sp))
+        }
+        i += 1u64
+    }
+}
+
+priv fn apply_filter_prim(
+    data: [u8], p: FilterPrim, source: Canvas, current: Canvas, named: [NamedLayer],
+    has_prev: bool, mut input1: Canvas,
+) -> Canvas {
+    match p.op {
+        .GaussianBlur => {
+            blur_layer(mut input1, p.a)
+            input1
+        },
+        .Offset => filter_offset(input1, p.a, p.b),
+        .ColorMatrix => filter_color_matrix(input1, p.matrix),
+        .Flood => {
+            let out = filter_alloc(source.width, source.height)
+            canvas_clear(mut out, pack_premul(p.flood, p.flood_opacity))
+            out
+        },
+        .Composite => {
+            let input2 = filter_resolve_input(
+                data, p.input2, source, current, named, has_prev,
+            )
+            filter_composite(input1, input2, p.composite)
+        },
+        .Blend => {
+            let input2 = filter_resolve_input(
+                data, p.input2, source, current, named, has_prev,
+            )
+            filter_blend(input1, input2, p.mode)
+        },
+        .Morphology => filter_morphology(
+            input1, filter_radius_i(p.a), filter_radius_i(p.b), p.morph,
+        ),
+        .Merge => {
+            let out = filter_alloc(source.width, source.height)
+            let count = p.node_count.to_u64()
+            let ni = 0u64
+            while ni < count {
+                let layer = filter_resolve_input(
+                    data, p.nodes[ni], source, current, named, has_prev,
+                )
+                filter_merge_over(mut out, layer)
+                ni += 1u64
+            }
+            out
+        },
+    }
+}
+
+/// Applies a `<filter>` definition's primitive chain to an isolated premultiplied layer.
+priv fn apply_filter_layer(
+    data: [u8], filters: [FilterDef], filter_idx: u64, mut canvas: Canvas,
+) {
+    if filter_idx >= filters.len() { return }
+    let prims = filters[filter_idx].prims.view_of()
+    if prims.len() == 0u64 { return }
+    let source = filter_clone_canvas(canvas)
+    let current = filter_clone_canvas(canvas)
+    let named: Vec<NamedLayer> = Vec.with_capacity<NamedLayer>(4)
+    let has_prev = false
+    let pi = 0u64
+    while pi < prims.len() {
+        let p = prims[pi]
+        let input1 = filter_resolve_input(
+            data, p.input, source, current, named.view_of(), has_prev,
+        )
+        let output = apply_filter_prim(
+            data, p, source, current, named.view_of(), has_prev, mut input1,
+        )
+        if !p.result.is_empty() {
+            named.push(NamedLayer { name: p.result, canvas: filter_clone_canvas(output) })
+        }
+        current = output
+        has_prev = true
+        pi += 1u64
+    }
+    canvas = current
+}

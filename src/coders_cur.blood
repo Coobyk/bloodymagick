@@ -1,0 +1,92 @@
+namespace app
+
+// Windows cursor (.cur): same container as ICO, with type 2 and per-entry
+// hot-spot coordinates stored in the planes/bitcount fields.
+
+const CUR_TYPE: u16 = 2
+const CUR_HEADER_SIZE: u64 = 6
+const CUR_ENTRY_SIZE: u64 = 16
+const CUR_HOTSPOT_X: u64 = 4
+const CUR_HOTSPOT_Y: u64 = 6
+
+pub fn decode_cur_hotspot(bytes: [u8]) -> Option<(u16, u16)> {
+    if bytes.len() < CUR_HEADER_SIZE + CUR_ENTRY_SIZE { return Option.None }
+    if ico_u16(bytes, 0) != 0 || ico_u16(bytes, 2) != CUR_TYPE { return Option.None }
+    if ico_u16(bytes, 4) == 0 { return Option.None }
+    let entry = CUR_HEADER_SIZE
+    Option.Some((ico_u16(bytes, entry + CUR_HOTSPOT_X), ico_u16(bytes, entry + CUR_HOTSPOT_Y)))
+}
+
+pub fn decode_cur(bytes: [u8]) -> image.Image fails { Error } {
+    if bytes.len() < CUR_HEADER_SIZE || ico_u16(bytes, 0) != 0 || ico_u16(bytes, 2) != CUR_TYPE { fail .Malformed }
+    let count = ico_u16(bytes, 4).to_u64()
+    if count == 0 || CUR_HEADER_SIZE + count * CUR_ENTRY_SIZE > bytes.len() { fail .Malformed }
+    let i: u64 = 0
+    while i < count {
+        let entry = CUR_HEADER_SIZE + i * CUR_ENTRY_SIZE
+        let size = ico_u32(bytes, entry + 8).to_u64()
+        let offset = ico_u32(bytes, entry + 12).to_u64()
+        if size > 0 && offset <= bytes.len() && size <= bytes.len() - offset {
+            return decode_ico_image(bytes, offset, size)?
+        }
+        i += 1
+    }
+    fail .Malformed
+}
+
+pub fn encode_cur(img: view image.Image) -> Vec<u8> fails { Error } {
+    validate_image(img)?
+    let row_bytes = ico_stride(img.w, 32)
+    let xor_bytes = row_bytes * img.h.to_u64()
+    let mask_row = ((img.w.to_u64() + 31) / 32) * 4
+    let mask_bytes = mask_row * img.h.to_u64()
+    let image_bytes = 40 + xor_bytes + mask_bytes
+    let out = std.bytes.Bytes.with_capacity(22 + image_bytes)
+    out.push_u16_le(0)
+    out.push_u16_le(CUR_TYPE)
+    out.push_u16_le(1)
+    out.push_byte(if img.w >= 256 { 0 } else { img.w.to_u8() })
+    out.push_byte(if img.h >= 256 { 0 } else { img.h.to_u8() })
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(image_bytes.to_u32())
+    out.push_u32_le(22)
+    out.push_u32_le(40)
+    out.push_u32_le(img.w)
+    out.push_u32_le(img.h * 2)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(0)
+    out.push_u32_le(xor_bytes.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    let xor: Vec<u8> = Vec.filled(xor_bytes, 0)
+    let xdst = xor.slice_mut(0, xor.len())
+    let mask: Vec<u8> = Vec.filled(mask_bytes, 0)
+    let mdst = mask.slice_mut(0, mask.len())
+    let y: u32 = 0
+    while y < img.h {
+        let row = img.h.to_u64() - 1 - y.to_u64()
+        let x: u32 = 0
+        while x < img.w {
+            let base = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            let pos = row * row_bytes + x.to_u64() * 4
+            xdst[pos] = img.pixels[base + 2]
+            xdst[pos + 1] = img.pixels[base + 1]
+            xdst[pos + 2] = img.pixels[base]
+            xdst[pos + 3] = img.pixels[base + 3]
+            if img.pixels[base + 3] == 0 {
+                mdst[row * mask_row + x.to_u64() / 8] = mdst[row * mask_row + x.to_u64() / 8] | (128 >> (x % 8)).to_u8()
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out.push_bytes(xor)
+    out.push_bytes(mask)
+    out.into_vec()
+}
