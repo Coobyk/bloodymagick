@@ -60,14 +60,14 @@ jobs:
   release:
     name: Publish release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Download build artifact
         uses: actions/download-artifact@v4
@@ -75,13 +75,15 @@ jobs:
           path: artifacts
 
       - name: Prepare release files
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p release
-          tag="${GITHUB_REF_NAME}"
-          cp artifacts/bloodymagick-linux-x86_64/bloodymagick "release/bloodymagick-${tag}-linux-x86_64"
-          chmod +x "release/bloodymagick-${tag}-linux-x86_64"
+          cp artifacts/bloodymagick-linux-x86_64/bloodymagick "release/bloodymagick-${TAG}-linux-x86_64"
+          chmod +x "release/bloodymagick-${TAG}-linux-x86_64"
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release create "$TAG" release/* --title "$TAG" --generate-notes
