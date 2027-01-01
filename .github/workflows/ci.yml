@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libheif-dev \
+            libraw-dev \
+            libavformat-dev \
+            libavcodec-dev \
+            libavutil-dev \
+            libswscale-dev
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test --show-output
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: make build
+
+      - name: Smoke test
+        run: scripts/smoke.sh
+
+      - name: Upstream CLI tests
+        run: make upstream-tests
