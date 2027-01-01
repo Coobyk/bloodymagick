@@ -2421,7 +2421,7 @@ fn usage_text() -> str {
 }
 
 fn version_text() -> str {
-    "bloodymagick 0.2.0 (ImageMagick-compatible CLI, pure Blood)\nFormats: PNG JPEG GIF WEBP BMP BMP2 BMP3 QOI PPM PGM PBM PAM TGA TIFF SUN PCX FARBFELD ICO VIFF PSD SVG TXT XPM XBM RGB RGBA BGR BGRA GRAY GRAYA RGBO YUV\n"
+    "bloodymagick 0.2.1 (ImageMagick-compatible CLI, pure Blood)\nFormats: PNG JPEG GIF WEBP BMP BMP2 BMP3 QOI PPM PGM PBM PAM TGA TIFF SUN PCX FARBFELD ICO VIFF PSD SVG TXT XPM XBM RGB RGBA BGR BGRA GRAY GRAYA RGBO YUV\n"
 }
 
 fn program_basename(path: str) -> str {

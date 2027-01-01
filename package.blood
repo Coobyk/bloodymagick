@@ -1,7 +1,7 @@
 /// bloodymagick: an ImageMagick-compatible image processing CLI in pure Blood.
 Package {
     name: "bloodymagick"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "app.main"
     deps: [
         Dep { name: "image", source: .Blood }
@@ -10,6 +10,9 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["heif_*", "libraw_*", "av_*", "avcodec_*", "avformat_*", "avutil_*", "swscale_*", "sws_*"]
-        common: Link { libs: ["heif", "raw", "avformat", "avcodec", "avutil", "swscale"] }
+        common: Link {
+            libs: ["heif", "raw", "avformat", "avcodec", "avutil", "swscale", "stdc++"]
+            ld_flags: ["-L/usr/local/lib"]
+        }
     }
 }

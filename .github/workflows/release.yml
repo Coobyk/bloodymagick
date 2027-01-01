@@ -22,21 +22,35 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Install system dependencies
+      - name: Install build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
             clang \
-            libheif-dev \
-            libheif-plugin-aomenc \
-            libheif-plugin-dav1d \
-            libheif-plugin-libde265 \
-            libheif-plugin-x265 \
-            libraw-dev \
-            libavformat-dev \
-            libavcodec-dev \
-            libavutil-dev \
-            libswscale-dev
+            cmake \
+            nasm \
+            pkg-config
+
+      - name: Cache static dependencies
+        id: static-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/static-deps
+          key: bloodymagick-static-deps-${{ hashFiles('scripts/build_static_deps.sh') }}
+
+      - name: Build static dependencies
+        if: steps.static-cache.outputs.cache-hit != 'true'
+        env:
+          PREFIX: ${{ runner.temp }}/static-deps
+        run: JOBS="$(nproc)" ./scripts/build_static_deps.sh
+
+      - name: Install static dependencies
+        env:
+          PREFIX: ${{ runner.temp }}/static-deps
+        run: |
+          test -f "$PREFIX/.complete"
+          sudo cp "$PREFIX"/lib/*.a /usr/local/lib/
 
       - name: Install Blood 0.0.28
         run: |
@@ -49,6 +63,14 @@ jobs:
 
       - name: Build
         run: make build
+
+      - name: Verify binary is self-contained
+        run: |
+          ldd bin/bloodymagick | tee /tmp/ldd.txt
+          if grep -E 'libraw|libheif|libav|libswscale|libde265|libx265|libdav1d|libSvt|libjpeg' /tmp/ldd.txt; then
+            echo "release binary still depends on a bundled-away shared library" >&2
+            exit 1
+          fi
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
